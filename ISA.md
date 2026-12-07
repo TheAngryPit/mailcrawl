@@ -149,7 +149,7 @@ Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of 
 | ISC-6 | manual | real Takeout import errors | 0 | owner's run record, 2026-10-11 |
 | ISC-7 | manual | second import new messages | 0 | owner's run record, 2026-10-11 |
 | ISC-10 | bash | empty, blank or unknown door refused on insert and update; both importers write `owner-export` | pass | `python3 -m unittest tests.test_intake_door` |
-| ISC-11 | bash | a v11 archive with rows migrates to v12, every row `owner-export` | pass | `python3 -m unittest tests.test_intake_door.IntakeDoorTest.test_v11_archive_rows_migrate_to_owner_export` |
+| ISC-11 | bash | a v11 archive with rows migrates to v12, every row `owner-export`, also when two commands open it at once | pass | `python3 -m unittest tests.test_intake_door.IntakeDoorTest.test_v11_archive_rows_migrate_to_owner_export tests.test_intake_door.IntakeDoorTest.test_two_commands_opening_a_v11_archive_together_both_succeed` |
 
 ## Harness
 
@@ -172,3 +172,4 @@ teardown: rm -rf "$ARCHIVE"
 - 2026-12-07: Executor is the only path for agent fetch (ADR 0002, proposed).
 - 2026-12-07: L3 and L2 drafted by Adam and confirmed by the owner ("Confirmo").
 - 2026-12-07: the door has no default. Triggers refuse an empty or unknown door from any writer, so a forgotten door fails loudly. ISC-12 (provider-neutral key) waits for the first non-Gmail or agent-fetch row, which is when it is first needed.
+- 2026-12-07: Aegis's review found that two commands opening a v11 archive at once could both add the door column (5 of 12 pairs failed). The v11 step now takes the write lock and re-reads `user_version` under it (commit 9af77b6). The older steps (v1 to v10) have the same pattern without a lock. They are left alone because only archives older than v11 reach them, and they are named here as a known gap.
