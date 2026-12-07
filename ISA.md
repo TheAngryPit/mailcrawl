@@ -1,0 +1,171 @@
+---
+phase: climbing
+progress: 7/24
+name: "mailcrawl"
+task: "Own every inbox locally, readable by any agent"
+slug: 20261207-mailcrawl
+started: 2026-12-07T23:30:00Z
+updated: 2026-12-07T23:55:00Z
+---
+
+# mailcrawl
+
+## Ideal State
+
+### L3 · One sentence
+
+Every inbox the owner has, from any provider and every year, lives in one private archive on their own machine, and any of their agents can read it instantly and safely, so mail becomes knowledge without ever handing the mailbox to someone else.
+
+### L2 · Summary
+
+The owner's whole mail history is theirs, local and searchable, and agents learn from it under rules that stay ahead of the providers.
+
+- **Every provider, every year.** Gmail first, then Outlook and IMAP, through owner exports for history and Executor for the recent tail, in one provider-neutral archive.
+- **Private by construction.** No credentials, no provider writes, no network on the read path, and each message knows which door it came through and which rules follow from that.
+- **Agents read it like a library.** A read-only surface (CLI now, MCP next) lets OpenClaw's Knowledge scribe, LifeOS and Almanac learn from mail without touching the mailbox.
+- **Ahead of the rules.** Google's agent terms from 1 February 2027, and whatever other providers bring next, are met by design: retention, doors and provenance are enforced in code.
+
+### L1 · Full articulation
+
+Today the owner's mail is spread across several Gmail accounts, and every agent that wants to know something from it has to open the mailbox itself, with its own credentials, its own copy and its own rules. Google has just made that worse for agents: from 1 February 2027 they must go through Google's MCP servers or `gwscli`, derived data such as embeddings is capped at 30 days, and raw MIME is no longer guaranteed.
+
+mailcrawl is the answer to that. The owner's history comes in once, from their own exports, with the original bytes kept and hashed. The recent tail comes in through Executor, which holds the account and the approvals, so mailcrawl never touches a credential. Every message carries its door, and the rules that follow from the door are enforced by code: what may be embedded, for how long, and what must be deleted.
+
+On top sits one read surface. An agent asks for threads changed since a time, or reads one thread, and gets the same normalized shape that OpenClaw's Knowledge source-ingest already understands. The Knowledge scribe then does what it does well: triage, decisions, commitments, people. mailcrawl stays the library and never becomes the librarian.
+
+The owner never has to think about which account, which provider or which policy. They see one archive, they know nothing left the machine without their say, and their agents simply know what was said in their mail.
+
+## Problem
+
+- Mail lives in the providers. Each agent that needs it opens the mailbox with its own credentials and makes its own copy.
+- mailcrawl is tied to Google exports and to manual imports, and its key is the Gmail message id.
+- Google's Workspace AI Tools Addendum (effective 1 February 2027) changes how agents may reach and keep Gmail data. The archive does not yet know how a message arrived, so it cannot apply the right rule.
+- Nothing reads the archive yet: the MCP is a later phase and no consumer is connected.
+
+## Vision
+
+The owner asks an agent "what did I promise the town hall in October?" and gets the answer with the thread cited, in seconds, while the mailbox was never opened and nothing left the machine.
+
+## Out of Scope
+
+- Writing to any mail provider: labels, archiving, sending, deleting. That belongs to the agent stack through Executor approvals.
+- Turning mail into knowledge pages. That is the OpenClaw Knowledge scribe's job.
+- A hosted or multi-user service.
+
+## Principles
+
+- The archive is the owner's. Nothing leaves the machine without explicit config.
+- Fail closed: an unknown shape is refused, never guessed.
+- Derived data follows the strictest rule of its source messages.
+
+## Constraints
+
+- No credentials in mailcrawl, ever (ADR 0002).
+- Agent fetch for Google Workspace uses Google's MCP server or `gwscli` (ADR 0001).
+- Python stays the language until the archive contract settles; the planned Go port comes after.
+
+## Features
+
+### F0 · Cross-cutting
+
+Why: the privacy floor that makes the archive safe to own.
+
+- [x] ISC-1: Anti: no code path writes to any mail provider
+- [x] ISC-2: Anti: no model call runs outside a declared inference point
+- [x] ISC-3: Archive database files are created with mode 0600
+- [x] ISC-4: An unverified export layout exits with error `unsupported_schema`
+- [ ] ISC-5: Anti: no provider or Executor credential appears in the archive
+
+### F1 · Owner-export intake
+
+Why: the owner's full history comes in from their own exports, with original bytes.
+
+Reach: `mailcrawl import mbox` and `mailcrawl import gog-export`.
+
+- [x] ISC-6: A real 2,055-message Takeout imports with zero errors
+- [x] ISC-7: A second import of the same Takeout adds zero messages
+- [ ] ISC-8: One full multi-year Gmail account imports with zero errors
+- [ ] ISC-9: README status matches what the archive has proven
+
+### F2 · Intake doors
+
+Why: each message knows how it arrived, so the right rules apply (ADR 0001).
+
+- [ ] ISC-10: Every stored message has a non-null intake door
+- [ ] ISC-11: Existing Gmail rows migrate to door `owner-export` in place
+- [ ] ISC-12: Archive key is `provider:account/message-id` for new rows
+
+### F3 · Agent fetch through Executor
+
+Why: the recent tail arrives without manual exports and without credentials (ADR 0002).
+
+Reach: a `mailcrawl fetch` command that calls one Executor app.
+
+- [ ] ISC-13: Gmail Executor app returns messages in the published neutral shape
+- [ ] ISC-14: An unrecognised Executor payload exits with `unsupported_schema`
+- [ ] ISC-15: Anti: agent fetch never calls a Google REST endpoint directly
+- [ ] ISC-16: Intake module is the only module that reaches Executor
+
+### F4 · Derived-data retention
+
+Why: embeddings and decisions respect the terms of the door their messages came through.
+
+- [ ] ISC-17: Derived rows from agent-fetch messages expire after 30 days
+- [ ] ISC-18: Derived rows from owner-export messages carry no expiry
+- [ ] ISC-19: Anti: an expired derived row is still readable after expiry
+
+### F5 · Read surface
+
+Why: agents read the archive without touching the mailbox.
+
+Reach: `mailcrawl threads --changed-since` and `mailcrawl thread --id`, then a read-only MCP.
+
+- [ ] ISC-20: Thread read output validates against Knowledge `gmail-normalize` message shape
+- [ ] ISC-21: Changed-since listing returns threads oldest change first
+- [ ] ISC-22: Read-only MCP exposes search and thread read only
+
+### F6 · Knowledge scribe source
+
+Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of Composio.
+
+- [ ] ISC-23: A mailcrawl reader script feeds `source-manifest.mjs snapshot` without errors
+- [ ] ISC-24: A scribe run on ten real threads publishes pages and checkpoint
+
+## Not yet specified
+
+- fog: does the AI Tools Addendum treat a personal local archive as a GWS access tool — needs the owner's call or legal advice
+- fog: what Microsoft and other providers require of agents reading mail — needs a provider survey before the second provider
+- fog: whether agent fetch uses Google's MCP through Executor or `gwscli` — needs a prototype of each on one account
+- fog: whether the reader for the scribe ships upstream in OpenClaw or as our own skill — needs the owner's call after a local run
+
+## Test Strategy
+
+| isc | type | check | threshold | tool |
+|---|---|---|---|---|
+| ISC-1 | bash | network and process imports refused outside owners | pass | `python3 -m unittest tests.test_inference_boundary` |
+| ISC-2 | bash | model calls only at declared points | pass | `python3 -m unittest tests.test_inference_boundary tests.test_zz_no_model_import` |
+| ISC-3 | bash | new archive and sidecars are private | pass | `python3 -m unittest tests.test_private_files` |
+| ISC-4 | bash | unknown layout refused | pass | `python3 -m unittest tests.test_cli tests.test_gog_native` |
+| ISC-6 | manual | real Takeout import errors | 0 | owner's run record, 2026-10-11 |
+| ISC-7 | manual | second import new messages | 0 | owner's run record, 2026-10-11 |
+
+## Harness
+
+```yaml
+surface: cli
+launch: python3 -m mailcrawl --home "$ARCHIVE" --json init --account demo --email ada@example.com
+ready: python3 -m mailcrawl --home "$ARCHIVE" --json stats --account demo
+doctor: make check
+drive: python3 -m mailcrawl --home "$ARCHIVE" --json import gog-export --account demo --dir testdata/fixtures/gog-export/native
+seed: testdata/fixtures/gog-export/native
+isolation: ARCHIVE is a fresh mktemp -d directory per run
+evidence: the JSON lines each command prints
+teardown: rm -rf "$ARCHIVE"
+```
+
+## Decisions
+
+- 2026-12-07: mailcrawl is the archive and read surface. The OpenClaw Knowledge scribe stays the consumer that turns mail into knowledge.
+- 2026-12-07: two intake doors with their own rules (ADR 0001, proposed).
+- 2026-12-07: Executor is the only path for agent fetch (ADR 0002, proposed).
+- 2026-12-07: L3 and L2 drafted by Adam and confirmed by the owner ("Confirmo").

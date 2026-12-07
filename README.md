@@ -5,6 +5,8 @@ Local-first archive for mail you already exported. Pulls a local export into one
 
 mailcrawl is pre-alpha. This revision is schema v11, cleaned body text, the attachment interface, rules 0 to 8, and `stats` and `dry-run` counts. It also ships `embed`, `knn`, `jev`, `review`, `decide`, `bench`, and `from-me`. The embedding, Jev, and review commands stay off until config turns them on. [The spec](docs/SPEC.md) is the behavior contract.
 
+A real Takeout of 2,055 messages imported with 0 errors, a second import added none, and a gog export over it reconciled cleanly. A full multi-year mailbox, a second provider, agent fetch, and the read-only MCP do not exist yet. Where the project is going, and why Google's 2027 rules for agents shape it, is in [CONTEXT.md](CONTEXT.md), [ISA.md](ISA.md), and [docs/adr](docs/adr).
+
 ## Why it exists
 
 Mail stays in Gmail. A tool that opens Gmail can also write to Gmail. mailcrawl copies a local export into a SQLite index on this machine. It does not talk to Gmail. It does not run `gog`. It does not call a language model on the crawl path.
@@ -71,7 +73,7 @@ The native reader matches the gogcli exporter and the synthetic fixture in `test
 python3 -m mailcrawl --json import mbox <file> --alias personal [--labels <labels.json>] [--taxonomy <catalogue.json>]
 ```
 
-`--alias` and `--account` mean the same thing. The key is the Gmail message id in lowercase hex, read from the Takeout headers or the `From` line. A message with no Gmail id is keyed on its `Message-ID`. A message with neither is refused and counted in `n_refused`. A later gog import of the same id keeps the row, refreshes its labels, and replaces the provisional `mbox:` label and thread ids. The Takeout format is not verified on real mail yet. [The spec](docs/SPEC.md) section 4.1 has the rules.
+`--alias` and `--account` mean the same thing. The key is the Gmail message id in lowercase hex, read from the Takeout headers or the `From` line. A message with no Gmail id is keyed on its `Message-ID`. A message with neither is refused and counted in `n_refused`. A later gog import of the same id keeps the row, refreshes its labels, and replaces the provisional `mbox:` label and thread ids. The Takeout reader has imported one real 2,055-message Takeout with 0 errors, so it is verified on real mail but not yet on a full multi-year mailbox. [The spec](docs/SPEC.md) section 4.1 has the rules.
 
 Each import run has aggregate budgets of 512 MiB read, 256 MiB of new image storage, 64 MiB of extracted text, and 100,000 records. A Takeout file over 512 MiB needs `--max-import-mib`, which scales the four budgets together. For example, `--max-import-mib 4096` suits a 3 GiB file. It takes 1 to 65536 and `import gog-export` accepts it too. The per-line, per-message, and per-part limits do not change. Input, extraction, and record budgets stop the run and roll it back, with the reason in the error. A message whose images would pass the image budget is refused and counted in `n_refused`. A rerun skips messages that are already stored.
 
