@@ -3,7 +3,11 @@
 
 import io
 import json
+import os
+import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -105,6 +109,58 @@ class IntakeDoorTest(unittest.TestCase):
             [tuple(row) for row in doors],
             [("owner-export", int(gog["n_new"]) + int(mbox["n_new"]))],
         )
+
+    def test_two_commands_opening_a_v11_archive_together_both_succeed(self) -> None:
+        source = self._v11_archive()
+        env = {**os.environ, "http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9"}
+        failures = []
+        for pair in range(12):
+            home = self.home / f"pair-{pair}"
+            home.mkdir(mode=0o700)
+            shutil.copy2(source, home / "personal.db")
+            command = [sys.executable, "-m", "mailcrawl", "--json", "--home", str(home), "stats", "--account", "personal"]
+            procs = [
+                subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for _ in range(2)
+            ]
+            for proc in procs:
+                out, err = proc.communicate(timeout=60)
+                if proc.returncode != 0:
+                    failures.append((pair, proc.returncode, out.strip(), err.strip()[-200:]))
+            conn = connect(home / "personal.db")
+            try:
+                doors = conn.execute("SELECT door FROM messages").fetchall()
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(version, 12)
+            self.assertEqual({row[0] for row in doors}, {"owner-export"})
+        self.assertEqual(failures, [])
+
+    def _v11_archive(self) -> Path:
+        home = self.home / "source"
+        home.mkdir(mode=0o700)
+        db = init_account(home, "personal", "ada@example.com")
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute("DROP TRIGGER messages_door_insert")
+            conn.execute("DROP TRIGGER messages_door_update")
+            conn.execute("ALTER TABLE messages DROP COLUMN door")
+            conn.execute("PRAGMA user_version = 11")
+            conn.execute("INSERT INTO threads(account_id, gmail_thread_id) VALUES (1, 't1')")
+            conn.execute(
+                """
+                INSERT INTO messages(
+                  account_id, gmail_message_id, thread_pk, raw_sha256,
+                  provenance_hash, imported_at
+                ) VALUES (1, 'm1', 1, 'raw', 'prov', 1)
+                """
+            )
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
+        return db
 
     def _json(self, args: list[str]) -> dict[str, object]:
         buf = io.StringIO()

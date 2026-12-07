@@ -315,6 +315,11 @@ def _migrate_v10(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_v11(conn: sqlite3.Connection) -> None:
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    if int(conn.execute("PRAGMA user_version").fetchone()[0]) != 11:
+        conn.rollback()
+        return
     names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if "messages" in names:
         columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(messages)")}
