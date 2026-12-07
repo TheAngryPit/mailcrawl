@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mailcrawl.clock import as_of
 from mailcrawl.paths import UsageError, canonical_alias, ensure_private_directory, refuse_protected_path
-from mailcrawl.schema import FTS_SQL, JEV_SQL, SCHEMA_SQL, TRIGRAM_SQL, USER_VERSION, V2_TABLES_SQL
+from mailcrawl.schema import DOOR_SQL, FTS_SQL, JEV_SQL, SCHEMA_SQL, TRIGRAM_SQL, USER_VERSION, V2_TABLES_SQL
 from mailcrawl.takeout_repair import repair_takeout
 from mailcrawl.textnorm import clean_body
 from mailcrawl.threads import mark_image_only
@@ -70,6 +70,9 @@ def migrate(conn: sqlite3.Connection) -> None:
         version = 10
     if version == 10:
         _migrate_v10(conn)
+        version = 11
+    if version == 11:
+        _migrate_v11(conn)
         return
     raise UnsupportedSchema(f"user_version {version}")
 
@@ -307,6 +310,18 @@ def _migrate_v10(conn: sqlite3.Connection) -> None:
         columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(messages)")}
         if "from_me_origin" not in columns:
             conn.execute("ALTER TABLE messages ADD COLUMN from_me_origin TEXT")
+    conn.execute("PRAGMA user_version = 11")
+    conn.commit()
+
+
+def _migrate_v11(conn: sqlite3.Connection) -> None:
+    names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "messages" in names:
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(messages)")}
+        if "door" not in columns:
+            conn.execute("ALTER TABLE messages ADD COLUMN door TEXT")
+        conn.execute("UPDATE messages SET door = 'owner-export' WHERE door IS NULL")
+        _execute_statements(conn, DOOR_SQL)
     conn.execute(f"PRAGMA user_version = {USER_VERSION}")
     conn.commit()
 

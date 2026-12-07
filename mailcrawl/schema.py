@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """SQLite tables for one account archive."""
 
-USER_VERSION = 11
+USER_VERSION = 12
 
 TABLES = (
     "accounts",
@@ -121,6 +121,7 @@ CREATE TABLE IF NOT EXISTS messages (
   auth_results TEXT,
   provenance_hash TEXT NOT NULL,
   imported_at INTEGER NOT NULL,
+  door TEXT,
   UNIQUE (account_id, gmail_message_id)
 );
 CREATE INDEX IF NOT EXISTS msg_thread ON messages(thread_pk, internal_date);
@@ -310,4 +311,19 @@ CREATE TABLE IF NOT EXISTS jev_rerank (
 );
 """
 
-SCHEMA_SQL = _SCHEMA_PREFIX + V2_TABLES_SQL + FTS_SQL + TRIGRAM_SQL + JEV_SQL
+DOORS = ("owner-export", "agent-fetch")
+
+_DOOR_LIST = ", ".join(f"'{door}'" for door in DOORS)
+
+DOOR_SQL = f"""
+CREATE TRIGGER IF NOT EXISTS messages_door_insert
+BEFORE INSERT ON messages
+WHEN NEW.door IS NULL OR NEW.door NOT IN ({_DOOR_LIST})
+BEGIN SELECT RAISE(ABORT, 'unknown intake door'); END;
+CREATE TRIGGER IF NOT EXISTS messages_door_update
+BEFORE UPDATE OF door ON messages
+WHEN NEW.door IS NULL OR NEW.door NOT IN ({_DOOR_LIST})
+BEGIN SELECT RAISE(ABORT, 'unknown intake door'); END;
+"""
+
+SCHEMA_SQL = _SCHEMA_PREFIX + DOOR_SQL + V2_TABLES_SQL + FTS_SQL + TRIGRAM_SQL + JEV_SQL

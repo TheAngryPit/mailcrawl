@@ -385,6 +385,9 @@ def _upsert_label(
         )
 
 
+DOOR_BY_SOURCE = {"mbox": "owner-export", "gog-export": "owner-export"}
+
+
 def _upsert_message(
     conn: sqlite3.Connection,
     *,
@@ -402,6 +405,7 @@ def _upsert_message(
     refreshes its labels, and moves it off a provisional thread. An mbox import
     never touches a row that came from another source.
     """
+    door = DOOR_BY_SOURCE[source]
     thread_pk = _ensure_thread(conn, account_id, message.gmail_thread_id)
     sender_id, _address = _ensure_sender(conn, account_id, message.from_hdr)
     verdict = classify_from_me(
@@ -422,8 +426,8 @@ def _upsert_message(
           rfc822_message_id, in_reply_to, references_hdr, sender_id,
           from_hdr, to_hdr, cc_hdr, bcc_hdr, reply_to_hdr,
           subject, snippet, body_text_raw, body_text, size_bytes, is_from_me, from_me_origin, date_trusted,
-          raw_path, raw_sha256, raw_json, auth_results, provenance_hash, imported_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          raw_path, raw_sha256, raw_json, auth_results, provenance_hash, imported_at, door
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(account_id, gmail_message_id) DO NOTHING
         RETURNING msg_pk
         """,
@@ -456,6 +460,7 @@ def _upsert_message(
             message.auth_results,
             prov,
             as_of(None),
+            door,
         ),
     ).fetchone()
     if inserted is not None:

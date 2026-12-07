@@ -401,8 +401,8 @@ def add(number: int, body: str, starred: bool) -> None:
         """
         INSERT INTO messages(
           account_id, gmail_message_id, thread_pk, internal_date, sender_id,
-          body_text, is_from_me, raw_sha256, provenance_hash, imported_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 0, 'raw', 'prov', ?)
+          body_text, is_from_me, raw_sha256, provenance_hash, imported_at, door
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, 'raw', 'prov', ?, 'owner-export')
         """,
         (account, f"rules-msg-{number}", thread, now - 86400, sender, body, now),
     )

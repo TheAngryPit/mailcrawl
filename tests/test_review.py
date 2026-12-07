@@ -1031,8 +1031,8 @@ def _insert_decision(
             """
             INSERT INTO messages(
               account_id, gmail_message_id, thread_pk, internal_date, subject,
-              body_text, raw_sha256, provenance_hash, imported_at
-            ) VALUES (?, ?, ?, 1, 'Synthetic', 'gap', ?, 'prov', 1)
+              body_text, raw_sha256, provenance_hash, imported_at, door
+            ) VALUES (?, ?, ?, 1, 'Synthetic', 'gap', ?, 'prov', 1, 'owner-export')
             """,
             (account_id, f"m-{thread_id}", thread_pk, f"sha-{thread_id}"),
         )
@@ -1132,8 +1132,8 @@ def _seed(db: Path) -> None:
                 """
                 INSERT INTO messages(
                   account_id, gmail_message_id, thread_pk, internal_date, subject,
-                  body_text, raw_sha256, provenance_hash, imported_at
-                ) VALUES (?, ?, ?, 1, 'Synthetic', ?, ?, ?, 1)
+                  body_text, raw_sha256, provenance_hash, imported_at, door
+                ) VALUES (?, ?, ?, 1, 'Synthetic', ?, ?, ?, 1, 'owner-export')
                 """,
                 (
                     account_id,
@@ -2198,8 +2198,8 @@ def _thread(conn, account: int, thread_id: str, when: int, state: str, people) -
             """
             INSERT INTO messages(
               account_id, gmail_message_id, thread_pk, internal_date, from_hdr,
-              subject, body_text, is_from_me, date_trusted, raw_sha256, provenance_hash, imported_at
-            ) VALUES (?, ?, ?, ?, ?, 'synthetic subject', ?, ?, 1, ?, 'prov', 1)
+              subject, body_text, is_from_me, date_trusted, raw_sha256, provenance_hash, imported_at, door
+            ) VALUES (?, ?, ?, ?, ?, 'synthetic subject', ?, ?, 1, ?, 'prov', 1, 'owner-export')
             """,
             (
                 account,
@@ -2280,8 +2280,8 @@ def _plain_thread(conn, account: int, thread_id: str, when: int, header: str, bo
         INSERT INTO messages(
           account_id, gmail_message_id, thread_pk, internal_date, from_hdr,
           sender_id, subject, body_text, is_from_me, date_trusted, raw_sha256,
-          provenance_hash, imported_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'synthetic subject', ?, 0, 1, ?, 'prov', 1)
+          provenance_hash, imported_at, door
+        ) VALUES (?, ?, ?, ?, ?, ?, 'synthetic subject', ?, 0, 1, ?, 'prov', 1, 'owner-export')
         """,
         (account, f"m-{thread_id}", thread_pk, when, header, sender_id, body, f"sha-{thread_id}"),
     )
@@ -2658,8 +2658,8 @@ def _add_message(
             """
             INSERT INTO messages(
               account_id, gmail_message_id, thread_pk, internal_date, from_hdr,
-              subject, body_text, is_from_me, date_trusted, raw_sha256, provenance_hash, imported_at
-            ) VALUES (?, ?, ?, ?, ?, 'synthetic subject', ?, 0, ?, ?, 'prov', ?)
+              subject, body_text, is_from_me, date_trusted, raw_sha256, provenance_hash, imported_at, door
+            ) VALUES (?, ?, ?, ?, ?, 'synthetic subject', ?, 0, ?, ?, 'prov', ?, 'owner-export')
             """,
             (
                 account,

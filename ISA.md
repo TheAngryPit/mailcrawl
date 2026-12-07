@@ -1,11 +1,11 @@
 ---
 phase: climbing
-progress: 7/24
+progress: 9/24
 name: "mailcrawl"
 task: "Own every inbox locally, readable by any agent"
 slug: 20261207-mailcrawl
 started: 2026-12-07T23:30:00Z
-updated: 2026-12-07T23:55:00Z
+updated: 2026-12-07T23:28:25Z
 ---
 
 # mailcrawl
@@ -91,8 +91,8 @@ Reach: `mailcrawl import mbox` and `mailcrawl import gog-export`.
 
 Why: each message knows how it arrived, so the right rules apply (ADR 0001).
 
-- [ ] ISC-10: Every stored message has a non-null intake door
-- [ ] ISC-11: Existing Gmail rows migrate to door `owner-export` in place
+- [x] ISC-10: Every stored message has a non-null intake door
+- [x] ISC-11: Existing Gmail rows migrate to door `owner-export` in place
 - [ ] ISC-12: Archive key is `provider:account/message-id` for new rows
 
 ### F3 · Agent fetch through Executor
@@ -148,15 +148,17 @@ Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of 
 | ISC-4 | bash | unknown layout refused | pass | `python3 -m unittest tests.test_cli tests.test_gog_native` |
 | ISC-6 | manual | real Takeout import errors | 0 | owner's run record, 2026-10-11 |
 | ISC-7 | manual | second import new messages | 0 | owner's run record, 2026-10-11 |
+| ISC-10 | bash | empty, blank or unknown door refused on insert and update; both importers write `owner-export` | pass | `python3 -m unittest tests.test_intake_door` |
+| ISC-11 | bash | a v11 archive with rows migrates to v12, every row `owner-export` | pass | `python3 -m unittest tests.test_intake_door.IntakeDoorTest.test_v11_archive_rows_migrate_to_owner_export` |
 
 ## Harness
 
 ```yaml
 surface: cli
-launch: python3 -m mailcrawl --home "$ARCHIVE" --json init --account demo --email ada@example.com
-ready: python3 -m mailcrawl --home "$ARCHIVE" --json stats --account demo
+launch: python3 -m mailcrawl --home "$ARCHIVE" --json init --account personal --email ada@example.com
+ready: python3 -m mailcrawl --home "$ARCHIVE" --json stats --account personal
 doctor: make check
-drive: python3 -m mailcrawl --home "$ARCHIVE" --json import gog-export --account demo --dir testdata/fixtures/gog-export/native
+drive: python3 -m mailcrawl --home "$ARCHIVE" --json import gog-export --account personal --dir testdata/fixtures/gog-export/native
 seed: testdata/fixtures/gog-export/native
 isolation: ARCHIVE is a fresh mktemp -d directory per run
 evidence: the JSON lines each command prints
@@ -169,3 +171,4 @@ teardown: rm -rf "$ARCHIVE"
 - 2026-12-07: two intake doors with their own rules (ADR 0001, proposed).
 - 2026-12-07: Executor is the only path for agent fetch (ADR 0002, proposed).
 - 2026-12-07: L3 and L2 drafted by Adam and confirmed by the owner ("Confirmo").
+- 2026-12-07: the door has no default. Triggers refuse an empty or unknown door from any writer, so a forgotten door fails loudly. ISC-12 (provider-neutral key) waits for the first non-Gmail or agent-fetch row, which is when it is first needed.

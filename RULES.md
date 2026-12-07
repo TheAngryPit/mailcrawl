@@ -14,12 +14,12 @@ A rule lives at the highest level that holds it: architecture first, then types,
 | R6 | Importing the same export twice adds nothing. | Tests: `tests/test_ingest.py` `test_import_is_idempotent_and_keeps_body`, `tests/test_mbox.py` `test_gog_reimport_counts_the_same_rows_as_reconciled_again` | Owner's real Takeout run, 2026-10-11: second import added 0 of 2,055 |
 | R7 | No real mail, credentials, keys or databases are tracked. Fixtures use `example.com`. | Check: `scripts/hygiene.sh` (forbidden file types, secret shapes, ignore rules) | `docs/READINESS.md` must-fix 3: registered domains in test blobs |
 | R8 | Import refuses symlinks, FIFOs and paths that leave the export root. | Tests: `tests/test_import_security.py`, `tests/test_protected_path.py` | Commit `c0d9ca5`, a protected name reached through a symlink |
+| R9 | Every stored message records its intake door, `owner-export` or `agent-fetch` (ADR 0001). | Schema: triggers `messages_door_insert` and `messages_door_update` in `mailcrawl/schema.py` refuse an empty or unknown door, from any writer. Architecture: `ingest.DOOR_BY_SOURCE` maps each importer to its door, and an unknown source has no door. Tests: `tests/test_intake_door.py` | `test_missing_or_unknown_door_is_refused` plants an empty, blank and unknown door. On introduction the triggers refused 94 existing test fixtures that wrote messages with no door |
 
 ## Rules proposed by ADR 0001 and 0002, not enforced yet
 
 | # | Rule | Planned enforcement |
 |---|---|---|
-| P1 | Every stored message records its intake door. | Schema: a non-null door column, with a migration test |
 | P2 | Derived data built only from agent-fetch messages is deleted after 30 days. | Test with an injected clock that runs expiry and reads the table back |
 | P3 | Agent fetch for Google Workspace uses Google's MCP server or `gwscli`, never direct REST. | Architecture: the intake module talks only to Executor; a boundary test refuses a Google REST host |
 | P4 | mailcrawl never stores, reads or logs a provider or Executor credential. | Test: a planted token in config or environment never appears in the archive or output |

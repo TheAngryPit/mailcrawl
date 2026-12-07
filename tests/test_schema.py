@@ -63,8 +63,8 @@ class SchemaV1Test(unittest.TestCase):
                     """
                     INSERT INTO messages(
                       account_id, gmail_message_id, thread_pk, raw_sha256,
-                      provenance_hash, imported_at, subject, body_text, from_hdr
-                    ) VALUES (1, 'm1', 1, 'raw', 'prov', 1, 'Reunião', 'A reunião', 'ada@example.com')
+                      provenance_hash, imported_at, subject, body_text, from_hdr, door
+                    ) VALUES (1, 'm1', 1, 'raw', 'prov', 1, 'Reunião', 'A reunião', 'ada@example.com', 'owner-export')
                     """
                 )
                 conn.execute(
@@ -97,10 +97,10 @@ class SchemaV1Test(unittest.TestCase):
     def test_later_user_version_fails_closed(self) -> None:
         conn = sqlite3.connect(":memory:")
         try:
-            conn.execute("PRAGMA user_version = 12")
+            conn.execute(f"PRAGMA user_version = {USER_VERSION + 1}")
             with self.assertRaises(UnsupportedSchema):
                 migrate(conn)
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 12)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], USER_VERSION + 1)
             names = {
                 row[0]
                 for row in conn.execute(

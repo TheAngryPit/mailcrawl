@@ -1036,8 +1036,8 @@ class TimeFactsTest(unittest.TestCase):
                     """
                     INSERT INTO messages(
                       account_id, gmail_message_id, thread_pk, internal_date, is_from_me,
-                      raw_sha256, provenance_hash, imported_at
-                    ) VALUES (1, 'forged', 1, ?, 1, 'a', 'a', 1)
+                      raw_sha256, provenance_hash, imported_at, door
+                    ) VALUES (1, 'forged', 1, ?, 1, 'a', 'a', 1, 'owner-export')
                     """,
                     (_stamp(2026, 10, 16),),
                 )
@@ -1045,8 +1045,8 @@ class TimeFactsTest(unittest.TestCase):
                     """
                     INSERT INTO messages(
                       account_id, gmail_message_id, thread_pk, internal_date, is_from_me,
-                      raw_sha256, provenance_hash, imported_at
-                    ) VALUES (1, 'sent', 1, 0, 0, 'b', 'b', 1)
+                      raw_sha256, provenance_hash, imported_at, door
+                    ) VALUES (1, 'sent', 1, 0, 0, 'b', 'b', 1, 'owner-export')
                     """
                 )
                 sent_pk = int(conn.execute("SELECT msg_pk FROM messages WHERE gmail_message_id = 'sent'").fetchone()[0])
@@ -1415,8 +1415,8 @@ class TimeFactsTest(unittest.TestCase):
                         """
                         INSERT INTO messages(
                           account_id, gmail_message_id, thread_pk, internal_date, is_from_me,
-                          raw_path, raw_sha256, provenance_hash, imported_at
-                        ) VALUES (1, ?, 1, ?, 0, ?, 'a', 'a', 1)
+                          raw_path, raw_sha256, provenance_hash, imported_at, door
+                        ) VALUES (1, ?, 1, ?, 0, ?, 'a', 'a', 1, 'owner-export')
                         """,
                         (message_id, when, raw_path),
                     )
@@ -1507,8 +1507,8 @@ class TimeFactsTest(unittest.TestCase):
                         """
                         INSERT INTO messages(
                           account_id, gmail_message_id, thread_pk, internal_date, is_from_me,
-                          raw_path, raw_sha256, provenance_hash, imported_at
-                        ) VALUES (1, ?, 1, ?, 0, ?, 'a', 'a', 1)
+                          raw_path, raw_sha256, provenance_hash, imported_at, door
+                        ) VALUES (1, ?, 1, ?, 0, ?, 'a', 'a', 1, 'owner-export')
                         """,
                         (message_id, when, raw_path),
                     )
@@ -1612,8 +1612,8 @@ class TimeFactsTest(unittest.TestCase):
             """
             INSERT INTO messages(
               account_id, gmail_message_id, thread_pk, internal_date, from_hdr, subject,
-              body_text, is_from_me, raw_sha256, provenance_hash, imported_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+              body_text, is_from_me, raw_sha256, provenance_hash, imported_at, door
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'owner-export')
             """,
             (
                 account_id,

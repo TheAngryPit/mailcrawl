@@ -952,8 +952,8 @@ class RulesEngineTest(unittest.TestCase):
             """
             INSERT INTO messages(
               account_id, gmail_message_id, thread_pk, internal_date, sender_id,
-              body_text, is_from_me, to_hdr, subject, raw_sha256, provenance_hash, imported_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'raw', 'prov', ?)
+              body_text, is_from_me, to_hdr, subject, raw_sha256, provenance_hash, imported_at, door
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'raw', 'prov', ?, 'owner-export')
             RETURNING msg_pk
             """,
             (

@@ -12,12 +12,12 @@ INSERT INTO threads(account_id, gmail_thread_id) VALUES
 
 INSERT INTO messages(
   account_id, gmail_message_id, thread_pk, internal_date, sender_id,
-  body_text, is_from_me, raw_sha256, provenance_hash, imported_at
+  body_text, is_from_me, raw_sha256, provenance_hash, imported_at, door
 ) VALUES
-  (1, 'old-msg-1', 1, 1699913600, 1, 'hello there', 0, 'raw', 'prov', 1700000000),
-  (1, 'old-msg-2', 2, 1699913600, 2, 'star note', 0, 'raw', 'prov', 1700000000),
-  (1, 'old-msg-3', 3, 1699913600, 3, 'note', 1, 'raw', 'prov', 1700000000),
-  (1, 'old-msg-4', 4, 1699913600, 4, 'promo note', 0, 'raw', 'prov', 1700000000);
+  (1, 'old-msg-1', 1, 1699913600, 1, 'hello there', 0, 'raw', 'prov', 1700000000, 'owner-export'),
+  (1, 'old-msg-2', 2, 1699913600, 2, 'star note', 0, 'raw', 'prov', 1700000000, 'owner-export'),
+  (1, 'old-msg-3', 3, 1699913600, 3, 'note', 1, 'raw', 'prov', 1700000000, 'owner-export'),
+  (1, 'old-msg-4', 4, 1699913600, 4, 'promo note', 0, 'raw', 'prov', 1700000000, 'owner-export');
 
 INSERT INTO labels(
   account_id, gmail_label_id, name, kind, axis, in_catalogue, catalogue_key, seen_at

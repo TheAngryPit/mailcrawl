@@ -46,9 +46,10 @@ Whether a personal, local archive with no model on the fetch path counts as an a
 
 ## What is proven
 
-- 369 unit tests pass on Python 3.15 (run 2026-12-07, 22 skipped).
+- 372 unit tests pass on Python 3.15 (run 2026-12-07, 22 skipped).
 - A real Takeout of 2,055 messages (1,275 threads, 49 labels) imported with 0 errors on 2026-10-11. A second import added 0 messages. A `gog` export over it reconciled 1,634 messages and added 4. No Gmail writes. The run record stays on the owner's machine.
-- No full multi-year mailbox, no second provider, no agent-fetch door and no MCP read surface exist yet.
+- Every stored message records its intake door (schema v12). A v11 archive built by the previous code migrated in place on 2026-12-07: all rows became `owner-export`, and an empty or unknown door was refused even from the raw `sqlite3` shell. Synthetic fixtures only.
+- No full multi-year mailbox, no second provider, no agent-fetch path and no MCP read surface exist yet.
 
 ## Words
 

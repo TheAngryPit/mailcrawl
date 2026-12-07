@@ -109,8 +109,8 @@ def _seed(conn: sqlite3.Connection) -> dict[str, int]:
             """
             INSERT INTO messages(
               account_id, gmail_message_id, thread_pk, internal_date, subject,
-              body_text, raw_sha256, provenance_hash, imported_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+              body_text, raw_sha256, provenance_hash, imported_at, door
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'owner-export')
             """,
             (account_id, message_id, thread_pk, offset, subject, body, f"sha-{key}", f"prov-{key}", 1),
         )
