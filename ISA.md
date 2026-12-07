@@ -1,11 +1,11 @@
 ---
-phase: marking
+phase: climbing
 progress: 7/24
 name: "mailcrawl"
 task: "Own every inbox locally, readable by any agent"
 slug: 20261207-mailcrawl
 started: 2026-12-07T23:30:00Z
-updated: 2026-12-07T23:30:00Z
+updated: 2026-12-07T23:55:00Z
 ---
 
 # mailcrawl
@@ -168,4 +168,4 @@ teardown: rm -rf "$ARCHIVE"
 - 2026-12-07: mailcrawl is the archive and read surface. The OpenClaw Knowledge scribe stays the consumer that turns mail into knowledge.
 - 2026-12-07: two intake doors with their own rules (ADR 0001, proposed).
 - 2026-12-07: Executor is the only path for agent fetch (ADR 0002, proposed).
-- 2026-12-07: L3 and L2 drafted by Adam; waiting on the owner's confirmation before any build.
+- 2026-12-07: L3 and L2 drafted by Adam and confirmed by the owner ("Confirmo").
