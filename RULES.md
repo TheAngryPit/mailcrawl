@@ -1,0 +1,40 @@
+# Rules and what enforces them
+
+A rule lives at the highest level that holds it: architecture first, then types, then a lint or CI check whose error names the fix, then a test. Prose is last. Locally, `make check` runs the unit tests and `scripts/hygiene.sh`. CI runs `.github/workflows/check.yml` and `verification.yml`.
+
+## Rules
+
+| # | Rule | Enforced by | Failed on |
+|---|---|---|---|
+| R1 | No writes to any mail provider. | Architecture: the package has no provider client and no send, label or delete path. Test: `tests/test_inference_boundary.py` `test_network_and_process_imports_are_caught_outside_their_modules` refuses network and process imports outside their owning modules | n/a: by design from the first commit |
+| R2 | No language model on the crawl path. Model calls happen only at declared inference points, off by default. | Tests: `tests/test_inference_boundary.py` (`test_package_has_no_model_call_outside_a_point`, `test_declared_points_are_off_by_default`), `tests/test_zz_no_model_import.py` | `test_planted_violation_is_caught` plants a call and proves the check fails |
+| R3 | Thread text leaves the machine only when config sets `allow_remote`. | Tests: `tests/test_jev.py`, `tests/test_config_preservation.py` | Commit `9efad77`, where the Jev client could post without the flag |
+| R4 | An export whose fields are not a verified contract exits `unsupported_schema`. | Tests: `tests/test_cli.py`, `tests/test_gog_native.py` `test_empty_directory_is_an_unsupported_layout`, `tests/test_mbox.py` | n/a: by design |
+| R5 | Archive files, `-wal` and `-shm` included, are mode 0600. New directories are 0700. | Tests: `tests/test_private_files.py` | Commit `6aa3d5b`, which created archives without private modes |
+| R6 | Importing the same export twice adds nothing. | Tests: `tests/test_ingest.py` `test_import_is_idempotent_and_keeps_body`, `tests/test_mbox.py` `test_gog_reimport_counts_the_same_rows_as_reconciled_again` | Owner's real Takeout run, 2026-10-11: second import added 0 of 2,055 |
+| R7 | No real mail, credentials, keys or databases are tracked. Fixtures use `example.com`. | Check: `scripts/hygiene.sh` (forbidden file types, secret shapes, ignore rules) | `docs/READINESS.md` must-fix 3: registered domains in test blobs |
+| R8 | Import refuses symlinks, FIFOs and paths that leave the export root. | Tests: `tests/test_import_security.py`, `tests/test_protected_path.py` | Commit `c0d9ca5`, a protected name reached through a symlink |
+
+## Rules proposed by ADR 0001 and 0002, not enforced yet
+
+| # | Rule | Planned enforcement |
+|---|---|---|
+| P1 | Every stored message records its intake door. | Schema: a non-null door column, with a migration test |
+| P2 | Derived data built only from agent-fetch messages is deleted after 30 days. | Test with an injected clock that runs expiry and reads the table back |
+| P3 | Agent fetch for Google Workspace uses Google's MCP server or `gwscli`, never direct REST. | Architecture: the intake module talks only to Executor; a boundary test refuses a Google REST host |
+| P4 | mailcrawl never stores, reads or logs a provider or Executor credential. | Test: a planted token in config or environment never appears in the archive or output |
+
+A proposed rule moves into Rules once its check exists and has been shown to fail on a planted violation.
+
+## Exceptions
+
+An exception carries a reason, an expiry and a human's approval.
+
+| # | Where | Rule | Reason | Expires | Approved by |
+|---|---|---|---|---|---|
+
+## Seen once
+
+Failures seen once. The second time, the failure gets a check and moves up into Rules.
+
+- The GitHub repository description promised more than existed (a "read-only MCP" and "all your Gmail") while the MCP was a later phase. Seen 2026-12-07.
