@@ -106,8 +106,8 @@ class OwnerAliasTest(unittest.TestCase):
                 INSERT INTO messages(
                   account_id, gmail_message_id, thread_pk, internal_date,
                   from_hdr, auth_results, body_text, is_from_me,
-                  raw_sha256, provenance_hash, imported_at
-                ) VALUES (?, 'msg-alias', ?, ?, ?, ?, 'Can you confirm?', 0, 'raw', 'prov', ?)
+                  raw_sha256, provenance_hash, imported_at, door
+                ) VALUES (?, 'msg-alias', ?, ?, ?, ?, 'Can you confirm?', 0, 'raw', 'prov', ?, 'owner-export')
                 """,
                 (
                     account,
@@ -165,7 +165,6 @@ class OwnerAliasTest(unittest.TestCase):
             conn.close()
         self.assertEqual(version, USER_VERSION)
         self.assertIn("from_me_origin", columns)
-        self.assertEqual(USER_VERSION, 11)
 
     def test_forged_authentication_results_stay_untrusted(self) -> None:
         db = init_account(self.home, "vcl", "ada@example.com")
@@ -287,8 +286,8 @@ class OwnerAliasTest(unittest.TestCase):
                     INSERT INTO messages(
                       account_id, gmail_message_id, thread_pk, internal_date,
                       from_hdr, auth_results, body_text, is_from_me,
-                      raw_sha256, provenance_hash, imported_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'prov', ?)
+                      raw_sha256, provenance_hash, imported_at, door
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'prov', ?, 'owner-export')
                     """,
                     (
                         account,
@@ -435,7 +434,7 @@ class OwnerAliasTest(unittest.TestCase):
         db = init_account(self.home, "vcl", "ada@example.com")
         conn = sqlite3.connect(db)
         try:
-            conn.execute("PRAGMA user_version = 12")
+            conn.execute(f"PRAGMA user_version = {USER_VERSION + 1}")
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.commit()
         finally:

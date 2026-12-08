@@ -372,8 +372,8 @@ class TakeoutRepairTest(unittest.TestCase):
                 """
                 INSERT INTO messages(
                   msg_pk, account_id, gmail_message_id, thread_pk, internal_date, is_from_me,
-                  raw_path, raw_sha256, provenance_hash, imported_at
-                ) VALUES (1, 1, ?, 1, ?, 0, ?, 'a', 'a', 1)
+                  raw_path, raw_sha256, provenance_hash, imported_at, door
+                ) VALUES (1, 1, ?, 1, ?, 0, ?, 'a', 'a', 1, 'owner-export')
                 """,
                 (gmail_hex("1501", decimal_only=True), HEADER_STAMP, f"mbox:{mbox.resolve()}#0"),
             )
@@ -381,8 +381,8 @@ class TakeoutRepairTest(unittest.TestCase):
                 """
                 INSERT INTO messages(
                   msg_pk, account_id, gmail_message_id, thread_pk, internal_date, is_from_me,
-                  raw_path, raw_sha256, provenance_hash, imported_at
-                ) VALUES (2, 2, ?, 2, ?, 1, ?, 'b', 'b', 1)
+                  raw_path, raw_sha256, provenance_hash, imported_at, door
+                ) VALUES (2, 2, ?, 2, ?, 1, ?, 'b', 'b', 1, 'owner-export')
                 """,
                 (gmail_hex("1502", decimal_only=True), HEADER_STAMP, f"mbox:{club.resolve()}#0"),
             )
@@ -490,8 +490,8 @@ class TakeoutRepairTest(unittest.TestCase):
                     """
                     INSERT INTO messages(
                       account_id, gmail_message_id, thread_pk, internal_date, from_hdr, is_from_me,
-                      raw_path, raw_sha256, provenance_hash, imported_at
-                    ) VALUES (1, ?, 1, ?, 'Ada Fixture <ada@example.com>', 0, ?, ?, 'prov', 1)
+                      raw_path, raw_sha256, provenance_hash, imported_at, door
+                    ) VALUES (1, ?, 1, ?, 'Ada Fixture <ada@example.com>', 0, ?, ?, 'prov', 1, 'owner-export')
                     """,
                     (
                         f"plain-{number}",
@@ -512,8 +512,8 @@ class TakeoutRepairTest(unittest.TestCase):
                 """
                 INSERT INTO messages(
                   account_id, gmail_message_id, thread_pk, internal_date, from_hdr, is_from_me,
-                  raw_path, raw_sha256, provenance_hash, imported_at
-                ) VALUES (1, ?, 1, ?, 'Ada Fixture <ada@example.com>', 0, ?, 'sent', 'prov', 1)
+                  raw_path, raw_sha256, provenance_hash, imported_at, door
+                ) VALUES (1, ?, 1, ?, 'Ada Fixture <ada@example.com>', 0, ?, 'sent', 'prov', 1, 'owner-export')
                 """,
                 (gmail_hex("1501", decimal_only=True), RECEIPT_STAMP, f"mbox:{takeout.resolve()}#0"),
             )
@@ -625,8 +625,8 @@ class TimeReevaluateTest(unittest.TestCase):
                     """
                     INSERT INTO messages(
                       account_id, gmail_message_id, thread_pk, internal_date, from_hdr,
-                      subject, body_text, is_from_me, date_trusted, raw_sha256, provenance_hash, imported_at
-                    ) VALUES (?, ?, ?, ?, 'Ada <ada@example.com>', 'synthetic', 'please reply', 1, 1, ?, 'prov', 1)
+                      subject, body_text, is_from_me, date_trusted, raw_sha256, provenance_hash, imported_at, door
+                    ) VALUES (?, ?, ?, ?, 'Ada <ada@example.com>', 'synthetic', 'please reply', 1, 1, ?, 'prov', 1, 'owner-export')
                     """,
                     (account, f"m-{thread_id}", thread_pk, when, f"sha-{thread_id}"),
                 )
@@ -794,8 +794,8 @@ class TimeReevaluateTest(unittest.TestCase):
                 """
                 INSERT INTO messages(
                   account_id, gmail_message_id, thread_pk, internal_date, from_hdr,
-                  subject, body_text, is_from_me, date_trusted, raw_sha256, provenance_hash, imported_at
-                ) VALUES (?, 'm-harness', ?, ?, 'Bao Fixture <bao@example.com>', 'synthetic', 'note', 0, 1, 'sha-harness', 'prov', 1)
+                  subject, body_text, is_from_me, date_trusted, raw_sha256, provenance_hash, imported_at, door
+                ) VALUES (?, 'm-harness', ?, ?, 'Bao Fixture <bao@example.com>', 'synthetic', 'note', 0, 1, 'sha-harness', 'prov', 1, 'owner-export')
                 """,
                 (account, thread_pk, calendar.timegm((2020, 1, 2, 10, 0, 0))),
             )
@@ -1167,9 +1167,9 @@ class SentPoisonTest(unittest.TestCase):
             """
             INSERT INTO messages(
               account_id, gmail_message_id, thread_pk, internal_date, from_hdr, subject,
-              is_from_me, date_trusted, raw_path, raw_sha256, provenance_hash, imported_at
+              is_from_me, date_trusted, raw_path, raw_sha256, provenance_hash, imported_at, door
             ) VALUES (?, 'forged-inbound', ?, 111, 'Ada Fixture <ada@example.com>', 'Re: Contrato',
-                      0, 0, ?, 'forged', 'forged', 1)
+                      0, 0, ?, 'forged', 'forged', 1, 'owner-export')
             """,
             (account, thread_pk, f"mbox:{path.resolve()}#240"),
         )
@@ -1215,8 +1215,8 @@ class SentPoisonTest(unittest.TestCase):
             """
             INSERT INTO messages(
               account_id, gmail_message_id, thread_pk, internal_date, is_from_me, date_trusted,
-              raw_path, raw_sha256, provenance_hash, imported_at
-            ) VALUES (?, 'gone-msg', ?, 111, 0, 1, ?, 'gone', 'gone', 1)
+              raw_path, raw_sha256, provenance_hash, imported_at, door
+            ) VALUES (?, 'gone-msg', ?, 111, 0, 1, ?, 'gone', 'gone', 1, 'owner-export')
             """,
             (account, thread_pk, "mbox:/tmp/does-not-exist-mailcrawl.mbox#240"),
         )
@@ -1276,18 +1276,18 @@ class SentPoisonTest(unittest.TestCase):
                 """
                 INSERT INTO messages(
                   msg_pk, account_id, gmail_message_id, thread_pk, internal_date, from_hdr,
-                  subject, is_from_me, raw_sha256, provenance_hash, imported_at
+                  subject, is_from_me, raw_sha256, provenance_hash, imported_at, door
                 ) VALUES (1, 1, 'bob-request', 1, 111, 'Bob Fixture <bob@example.com>',
-                          'Contrato', 0, 'a', 'a', 1)
+                          'Contrato', 0, 'a', 'a', 1, 'owner-export')
                 """
             )
             conn.execute(
                 """
                 INSERT INTO messages(
                   msg_pk, account_id, gmail_message_id, thread_pk, internal_date, from_hdr,
-                  subject, is_from_me, raw_sha256, provenance_hash, imported_at
+                  subject, is_from_me, raw_sha256, provenance_hash, imported_at, door
                 ) VALUES (2, 1, 'forged-reply', 1, 222, 'Ada Fixture <ada@example.com>',
-                          'Re: Contrato', 1, 'b', 'b', 1)
+                          'Re: Contrato', 1, 'b', 'b', 1, 'owner-export')
                 """
             )
             conn.commit()
@@ -1395,9 +1395,9 @@ class SentPoisonTest(unittest.TestCase):
                     """
                     INSERT INTO messages(
                       account_id, gmail_message_id, thread_pk, internal_date, sender_id, from_hdr,
-                      subject, body_text, is_from_me, raw_path, raw_sha256, provenance_hash, imported_at
+                      subject, body_text, is_from_me, raw_path, raw_sha256, provenance_hash, imported_at, door
                     ) VALUES (1, ?, ?, ?, 1, 'Bob Fixture <bob@example.com>', 'synthetic',
-                              'Can you send the file?', 0, ?, ?, 'prov', 1)
+                              'Can you send the file?', 0, ?, ?, 'prov', 1, 'owner-export')
                     """,
                     (
                         f"rfc822:{number:064x}",
@@ -1423,9 +1423,9 @@ class SentPoisonTest(unittest.TestCase):
                 """
                 INSERT INTO messages(
                   account_id, gmail_message_id, thread_pk, internal_date, sender_id, from_hdr,
-                  subject, body_text, is_from_me, raw_path, raw_sha256, provenance_hash, imported_at
+                  subject, body_text, is_from_me, raw_path, raw_sha256, provenance_hash, imported_at, door
                 ) VALUES (1, 'rfc822:plain', ?, ?, 1, 'Bob Fixture <bob@example.com>', 'synthetic',
-                          'Can you send the file?', 0, ?, 'plain', 'prov', 1)
+                          'Can you send the file?', 0, ?, 'plain', 'prov', 1, 'owner-export')
                 """,
                 (plain_thread, recent, f"mbox:{self.home / 'missing.mbox'}#0"),
             )
@@ -1510,9 +1510,9 @@ class SentPoisonTest(unittest.TestCase):
                     """
                     INSERT INTO messages(
                       msg_pk, account_id, gmail_message_id, thread_pk, internal_date, from_hdr,
-                      subject, body_text, is_from_me, raw_path, raw_sha256, provenance_hash, imported_at
+                      subject, body_text, is_from_me, raw_path, raw_sha256, provenance_hash, imported_at, door
                     ) VALUES (1, 1, ?, 1, ?, 'Ada Fixture <ada@example.com>', 'synthetic',
-                              'Can you confirm?', 0, ?, 'a', 'a', 1)
+                              'Can you confirm?', 0, ?, 'a', 'a', 1, 'owner-export')
                     """,
                     (
                         gmail_hex("1501", decimal_only=True),
@@ -1559,8 +1559,8 @@ class SentPoisonTest(unittest.TestCase):
             """
             INSERT INTO messages(
               account_id, gmail_message_id, thread_pk, internal_date, is_from_me, date_trusted,
-              raw_path, raw_sha256, provenance_hash, imported_at
-            ) VALUES (?, ?, ?, 111, 0, 0, ?, 'mid', 'mid', 1)
+              raw_path, raw_sha256, provenance_hash, imported_at, door
+            ) VALUES (?, ?, ?, 111, 0, 0, ?, 'mid', 'mid', 1, 'owner-export')
             """,
             (
                 account,
@@ -1604,9 +1604,9 @@ class SentPoisonTest(unittest.TestCase):
             INSERT INTO messages(
               account_id, gmail_message_id, thread_pk, internal_date, from_hdr,
               subject, body_text, is_from_me, date_trusted, raw_path, raw_sha256,
-              provenance_hash, imported_at
+              provenance_hash, imported_at, door
             ) VALUES (?, ?, ?, 111, 'Ada Fixture <ada@example.com>', 'synthetic',
-                      'sent note', 0, 0, ?, 'mix', 'mix', 1)
+                      'sent note', 0, 0, ?, 'mix', 'mix', 1, 'owner-export')
             """,
             (account, message_id, thread_pk, f"mbox:{path.resolve()}#{offset}"),
         )
@@ -1699,9 +1699,9 @@ class SentPoisonTest(unittest.TestCase):
                     """
                     INSERT INTO messages(
                       account_id, gmail_message_id, thread_pk, internal_date, sender_id, from_hdr,
-                      subject, body_text, is_from_me, raw_path, raw_sha256, provenance_hash, imported_at
+                      subject, body_text, is_from_me, raw_path, raw_sha256, provenance_hash, imported_at, door
                     ) VALUES (1, ?, ?, ?, 1, 'Bob Fixture <bob@example.com>', 'synthetic',
-                              'Can you send the file?', 0, ?, ?, 'prov', 1)
+                              'Can you send the file?', 0, ?, ?, 'prov', 1, 'owner-export')
                     """,
                     (gid, thread_pk, recent, f"mbox:{self.home / 'gone.mbox'}#0", f"sha-{gid}"),
                 )

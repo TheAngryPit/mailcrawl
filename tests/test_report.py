@@ -249,8 +249,8 @@ class StatsDryRunTest(unittest.TestCase):
                 """
                 INSERT INTO messages(
                   account_id, gmail_message_id, thread_pk, internal_date, sender_id,
-                  body_text, is_from_me, raw_sha256, provenance_hash, imported_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, 'raw', 'prov', ?)
+                  body_text, is_from_me, raw_sha256, provenance_hash, imported_at, door
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 'raw', 'prov', ?, 'owner-export')
                 """,
                 (account, "rules-msg-else", thread, NOW - 86400, sender, "hello there", NOW),
             )
@@ -302,8 +302,8 @@ class StatsDryRunTest(unittest.TestCase):
                 """
                 INSERT INTO messages(
                   account_id, gmail_message_id, thread_pk, internal_date, sender_id,
-                  body_text, is_from_me, raw_sha256, provenance_hash, imported_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, 'raw', 'prov', ?)
+                  body_text, is_from_me, raw_sha256, provenance_hash, imported_at, door
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, 'raw', 'prov', ?, 'owner-export')
                 """,
                 (account, f"rules-msg-{number}", thread, NOW - 86400, sender, body, NOW),
             )
