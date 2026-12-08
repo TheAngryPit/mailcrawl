@@ -101,10 +101,10 @@ Why: the recent tail arrives without manual exports and without credentials (ADR
 
 Reach: a `mailcrawl fetch` command that calls one Executor app.
 
-- [ ] ISC-13: Gmail Executor app returns messages in the published neutral shape
-- [ ] ISC-14: An unrecognised Executor payload exits with `unsupported_schema`
-- [ ] ISC-15: Anti: agent fetch never calls a Google REST endpoint directly
-- [ ] ISC-16: Intake module is the only module that reaches Executor
+- [x] ISC-13: Gmail Executor app returns messages in the published neutral shape (`tests/test_agent_fetch.py`; live read-only fetch of 10 messages from one work account on 2026-12-08: 10 new, 0 errors, a second fetch 10 duplicates)
+- [x] ISC-14: An unrecognised Executor payload exits with `unsupported_schema` (`tests/test_agent_fetch.py`)
+- [x] ISC-15: Anti: agent fetch never calls a Google REST endpoint directly (`agentfetch.py` holds no network module, R16; a planted `urllib` import fails `tests/test_inference_boundary.py`)
+- [x] ISC-16: Intake module is the only module that reaches Executor (`tests/test_agent_fetch.py`; a planted tool path in another module fails it)
 
 ### F4 · Derived-data retention
 
@@ -135,7 +135,6 @@ Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of 
 
 - fog: does the AI Tools Addendum treat a personal local archive as a GWS access tool — needs the owner's call or legal advice
 - fog: what Microsoft and other providers require of agents reading mail — needs a provider survey before the second provider
-- fog: whether agent fetch uses Google's MCP through Executor or `gwscli` — needs a prototype of each on one account
 - fog: whether the reader for the scribe ships upstream in OpenClaw or as our own skill — needs the owner's call after a local run
 
 ## Test Strategy
@@ -153,6 +152,8 @@ Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of 
 | ISC-12 | bash | imports give every row `gmail:<alias>/<id>`, search returns it, a v12 archive gains keys in place, and an empty, malformed or duplicate key is refused | pass | `python3 -m unittest tests.test_archive_key` |
 | ISC-21 | bash | `threads --changed-since` lists every changed thread once, oldest change first; a reimport lists nothing; paging by one sees every thread once; a v13 archive gains change numbers in place, also when two commands open it at once | pass | `python3 -m unittest tests.test_changed_since` |
 | ISC-18 | bash | an owner-export thread has no expiry stamp and keeps its derived rows at any age; an agent-fetch thread is stamped in ms from its oldest arrival | pass | `python3 -m unittest tests.test_retention` |
+| ISC-13, ISC-14, ISC-16 | bash | `fetch` through a fake Executor stores raw bytes 0600 under the agent-fetch door and stamps expiry; a refetch adds nothing; an unknown payload is `unsupported_schema` and writes nothing; only the three read tools are called; an uninitialized account calls nothing | pass | `python3 -m unittest tests.test_agent_fetch` |
+| ISC-15 | bash | `agentfetch.py` may start a process but holds no network module | pass | `python3 -m unittest tests.test_inference_boundary tests.test_agent_fetch` |
 
 ## Harness
 
@@ -181,3 +182,4 @@ teardown: rm -rf "$ARCHIVE"
 - 2026-12-08: the owner asked for overnight work without him ("vou dormir preciso que trabalhes autonomo non stop com o plano") and allowed merges that pass our rules. F3 waits on its Executor fog and F4 on the fog above, so ISC-21 went next. The cursor is a change number, not a time: one import stamps many messages with the same second, so a time cursor would drop or repeat threads at a page boundary. Triggers on `messages` give a thread the next number when a message is added to it or moved into or out of it, so no writer can forget it. A label refresh is not a change yet; the thread reader (ISC-20) decides whether labels are part of what a consumer reads. Aegis's first review found a gog reimport that corrects a message's date left the cursor behind, which a real Takeout-then-gog owner hits; a third trigger now moves the thread whenever a readable message field changes value.
 - 2026-12-08: the owner settled F4's fog: "sim, conta à hora em ms", meaning the 30 days count from arrival, kept in milliseconds. A trigger stamps a thread's `derived_expires_at_ms` as its oldest agent-fetch `imported_at` × 1000 plus 30 days, so a thread with any agent-fetch message follows the stricter rule (ADR 0001). Every `connect()` deletes the derived rows of expired threads. A read-only reader (the review queue) hides them, and the Jev battery and search reranker store nothing for an expired thread, (Aegis review of slice 1 found all three). Round 2 found that the per-query `any-answers` row, stored under `thread_pk` 0 while every thread was young, outlived their expiry; nothing reads it, so it is no longer stored. Derived rows are embeddings and stored model answers (`jev_answers`, `jev_rerank`), which the addendum names; `decisions` are the owner's triage state and stay. Slice 1 covers the Jev tables. Vectors need `sqlite-vec` loaded, so their purge goes in `require_vec`, the one place vectors are opened, as slice 2; ISC-17 and ISC-19 tick after it. Arrival precision is the importer's second, so the ms stamp is exact but no finer than that. A message seen through both doors keeps the door it arrived with first; lifting the rule when an owner-export copy exists belongs to F3, which writes the first agent-fetch row.
 - 2026-12-08: the owner asked to push mailcrawl as far as possible today and to install what is needed, so `sqlite-vec` and `pillow` went into the repo's ignored `.venv` (the heavy embedding models did not). With them the vector tests run instead of skipping. Slice 2 deletes the `vec_classification`, `vec_search` and `vec_image` rows of expired threads in `require_vec`, and `embed` checks `derived_expired` once per thread before storing anything, so every vector writer goes through that one gate. CI still has no `sqlite-vec`, so the two new tests skip there and run only where the `vectors` extra is installed.
+- 2026-12-08: F3's fog is settled by prototype, with the owner's "Yes to all" accepting ADR 0002. Executor's Google app returns Gmail's own list, get (`format=raw`) and label-list answers, so `fetch` reads the original message bytes and builds rows through the same parser as the exports; nothing new to trust in between. `fetch` calls only those three read tools, through the `executor` CLI as a child process, and never opens a socket itself. It keeps each message's bytes under `<home>/<alias>.raw/` (0700, files 0600) by their sha256. The receipt clock is Gmail's `internalDate`. The account is checked before Executor is called: the first live run made 27 seconds of calls before an uninitialized account refused them. The rule for a message seen through both doors stays as F4 left it: first door wins. Aegis's first review found that a bad answer after good ones left the good messages' bytes on disk with no row pointing at them; every answer is now checked before any byte is written. A failure in the database write after that still leaves the bytes, named by their hash, so the next fetch reuses them.

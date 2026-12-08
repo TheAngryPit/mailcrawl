@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""A stand-in for `executor call` that answers from the canned responses beside it.
+
+`FAKE_EXECUTOR_LOG` names a file each call's arguments are appended to. `FAKE_EXECUTOR_MODE=unknown`
+answers every call with a payload in a shape mailcrawl does not know. `FAKE_EXECUTOR_BREAK_ID` answers
+the get of that one message id that way.
+"""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent / "gmail"
+GMAIL = "tools.google.api.gmail.users."
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    log = os.environ.get("FAKE_EXECUTOR_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(args) + "\n")
+    if len(args) != 4 or args[0] != "call" or args[2] != "--input":
+        print("usage: fake-executor call <path> --input <json>", file=sys.stderr)
+        return 2
+    path, payload = args[1], json.loads(args[3])
+    broken = path == GMAIL + "gmailUsersMessagesGet" and payload["input"]["path"]["id"] == os.environ.get("FAKE_EXECUTOR_BREAK_ID")
+    if os.environ.get("FAKE_EXECUTOR_MODE") == "unknown" or broken:
+        print(json.dumps({"status": "completed", "execution": {"ok": True, "value": {"path": path, "ok": True, "value": {"items": []}}}}))
+        return 0
+    if path == GMAIL + "gmailUsersMessagesList":
+        name = "list.json"
+    elif path == GMAIL + "gmailUsersMessagesGet":
+        name = "get-" + payload["input"]["path"]["id"] + ".json"
+    elif path == GMAIL + "gmailUsersLabelsList":
+        name = "labels.json"
+    else:
+        print(f"unknown tool {path}", file=sys.stderr)
+        return 1
+    sys.stdout.write((ROOT / name).read_text(encoding="utf-8"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

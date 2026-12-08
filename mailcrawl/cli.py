@@ -35,7 +35,8 @@ from mailcrawl.configfile import (
 )
 from mailcrawl.contract import ExportRejected, ManifestMismatch
 from mailcrawl.gognative import ExportInvalid
-from mailcrawl.ingest import ImportResult, import_gog_export, import_mbox
+from mailcrawl import agentfetch
+from mailcrawl.ingest import ImportResult, import_agent_fetch, import_gog_export, import_mbox
 from mailcrawl.output import spreadsheet_cell, terminal_text
 from mailcrawl.owner import recompute_from_me
 from mailcrawl.schema import USER_VERSION
@@ -83,6 +84,8 @@ def main(argv: list[str] | None = None) -> int:
             return _init(args)
         if args.command == "import":
             return _import(args)
+        if args.command == "fetch":
+            return _fetch(args)
         if args.command == "takeout":
             return _takeout(args)
         if args.command == "search":
@@ -162,6 +165,13 @@ def _parser() -> argparse.ArgumentParser:
     mbox.add_argument("--labels")
     mbox.add_argument("--taxonomy")
     mbox.add_argument("--max-import-mib", type=int)
+
+    fetch = sub.add_parser("fetch")
+    fetch.add_argument("--account", "--alias", dest="account", required=True)
+    fetch.add_argument("--executor-account", required=True)
+    fetch.add_argument("--max", type=int, default=50)
+    fetch.add_argument("--executor", default="executor")
+    fetch.add_argument("--taxonomy")
 
     takeout = sub.add_parser("takeout")
     takeout_sub = takeout.add_subparsers(dest="takeout_command", required=True)
@@ -290,6 +300,48 @@ def _init(args: argparse.Namespace) -> int:
         args,
         {"account": alias, "database": str(path), "ok": True},
         f"initialized {alias} {path}",
+    )
+    return 0
+
+
+def _fetch(args: argparse.Namespace) -> int:
+    alias = canonical_alias(args.account)
+    cfg = config_path(args.config)
+    email = account_email(cfg, alias)
+    catalogue = resolve_taxonomy(args.taxonomy, cfg)
+    if catalogue is not None:
+        load_taxonomy(catalogue)
+    home = data_dir(args.home)
+    db_path = home / f"{alias}.db"
+    conn = connect(db_path)
+    try:
+        result = import_agent_fetch(
+            conn,
+            alias=alias,
+            fetch=lambda: agentfetch.fetch(args.executor, args.executor_account, args.max, home / f"{alias}.raw"),
+            taxonomy_path=catalogue,
+            account_email=email,
+            aliases=owner_addresses(cfg, alias),
+        )
+        absent = _taxonomy_warnings(conn, alias, catalogue)
+    finally:
+        conn.close()
+    _emit(
+        args,
+        {
+            "account": alias,
+            "database": str(db_path),
+            "door": "agent-fetch",
+            "missing_labels": absent,
+            "n_dup": result.n_dup,
+            "n_error": result.n_error,
+            "n_new": result.n_new,
+            "n_reconciled": result.n_reconciled,
+            "n_refused": result.n_refused,
+            "n_seen": result.n_seen,
+            "ok": True,
+            "taxonomy_warnings": len(absent),
+        },
     )
     return 0
 

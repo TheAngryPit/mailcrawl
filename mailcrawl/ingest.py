@@ -89,6 +89,32 @@ def import_gog_export(
     )
 
 
+def import_agent_fetch(
+    conn: sqlite3.Connection,
+    *,
+    alias: str,
+    fetch: Callable[[], tuple[tuple[LabelRec, ...], tuple[MessageRec, ...]]],
+    taxonomy_path: Path | None,
+    account_email: str,
+    aliases: frozenset[str] = frozenset(),
+) -> ImportResult:
+    account_id = _account_id(conn, alias)
+    labels, messages = fetch()
+    digest = hashlib.sha256("\n".join(message.raw_sha256 for message in messages).encode()).hexdigest()
+    return _ingest(
+        conn,
+        account_id=account_id,
+        alias=alias,
+        source="agent-fetch",
+        items=chain(labels, messages),
+        ref=lambda: digest,
+        run_json=None,
+        catalogue=load_catalogue_entries(taxonomy_path, alias),
+        account_email=account_email,
+        aliases=aliases,
+    )
+
+
 def import_mbox(
     conn: sqlite3.Connection,
     *,
@@ -385,7 +411,7 @@ def _upsert_label(
         )
 
 
-DOOR_BY_SOURCE = {"mbox": "owner-export", "gog-export": "owner-export"}
+DOOR_BY_SOURCE = {"mbox": "owner-export", "gog-export": "owner-export", "agent-fetch": "agent-fetch"}
 
 
 def _upsert_message(

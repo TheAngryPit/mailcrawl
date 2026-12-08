@@ -46,13 +46,14 @@ Whether a personal, local archive with no model on the fetch path counts as an a
 
 ## What is proven
 
-- 392 unit tests pass on Python 3.15 (run 2026-12-08: 24 skipped without sqlite-vec, none with sqlite-vec and pillow installed).
+- 399 unit tests pass on Python 3.15 (run 2026-12-08: 24 skipped without sqlite-vec, none with sqlite-vec and pillow installed).
+- Agent fetch works on a real account. On 2026-12-08 `fetch` read the 10 newest messages of one of the owner's work accounts through the cloud Executor's Google app, read-only, into a scratch archive: 10 new, 0 errors, every row `agent-fetch`, every thread stamped to expire, raw bytes 0600. A second fetch added 0 and found 10 duplicates. The archive stays on the owner's machine.
 - A real Takeout of 2,055 messages (1,275 threads, 49 labels) imported with 0 errors on 2026-10-11. A second import added 0 messages. A `gog` export over it reconciled 1,634 messages and added 4. No Gmail writes. The run record stays on the owner's machine.
 - Every stored message records its intake door (schema v12). A v11 archive built by the previous code migrated in place on 2026-12-07: all rows became `owner-export`, and an empty or unknown door was refused even from the raw `sqlite3` shell. Synthetic fixtures only.
 - Every message has an archive key, `provider:account/message-id` (schema v13). On 2026-12-08 a v12 archive with 8 messages, built by the code at `main` (`30c5a1f`), migrated in place: 8 of 8 keys became `gmail:personal/<id>`, `search --json` returned the key, a reimport added 0, and an empty, malformed or duplicate key was refused from the raw `sqlite3` shell. Synthetic fixtures only.
 - `threads --changed-since` lists threads the archive changed, oldest change first (schema v14). On 2026-12-08 a v13 archive with 3 threads, built by the code at `32fbe3d`, migrated in place with change numbers 1 to 3. A reimport then listed nothing, and a gog import listed its 3 touched threads as changes 4 to 6. Synthetic fixtures only.
 - Derived model answers from agent-fetch mail expire 30 days after arrival (schema v15). On 2026-12-08 a v14 archive built by the code at `811a0c1`, with an agent-fetch thread planted 31 days old and one 29 days old, was opened by `stats`: the old thread lost its `jev_answers` and `jev_rerank` rows, the young one and the owner-export threads kept theirs, and the stamp matched arrival × 1000 + 30 days exactly. Synthetic fixtures only. Vectors are not covered yet.
-- No full multi-year mailbox, no second provider, no agent-fetch path and no MCP read surface exist yet.
+- No full multi-year mailbox, no second provider and no MCP read surface exist yet.
 
 ## Words
 
