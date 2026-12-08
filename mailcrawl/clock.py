@@ -20,6 +20,10 @@ def as_of(explicit: int | None, configured: int | None = None) -> int:
     return require_as_of(time.time())
 
 
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
 def require_as_of(value: int) -> int:
     stamp = int(value)
     if stamp < AS_OF_MIN or stamp > AS_OF_MAX:

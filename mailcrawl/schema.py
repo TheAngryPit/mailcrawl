@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 """SQLite tables for one account archive."""
 
-USER_VERSION = 14
+USER_VERSION = 15
+
+RETENTION_MS = 30 * 86_400 * 1000
 
 TABLES = (
     "accounts",
@@ -88,6 +90,7 @@ CREATE TABLE IF NOT EXISTS threads (
   subject_norm TEXT,
   image_only INTEGER NOT NULL DEFAULT 0,
   change_seq INTEGER,
+  derived_expires_at_ms INTEGER,
   UNIQUE (account_id, gmail_thread_id)
 );
 
@@ -384,4 +387,24 @@ BEGIN
 END;
 """
 
-SCHEMA_SQL = _SCHEMA_PREFIX + DOOR_SQL + KEY_SQL + CHANGE_SQL + V2_TABLES_SQL + FTS_SQL + TRIGRAM_SQL + JEV_SQL
+_EXPIRY = f"min(coalesce(derived_expires_at_ms, NEW.imported_at * 1000 + {RETENTION_MS}), NEW.imported_at * 1000 + {RETENTION_MS})"
+
+RETENTION_SQL = f"""
+CREATE INDEX IF NOT EXISTS thread_expiry ON threads(derived_expires_at_ms);
+CREATE TRIGGER IF NOT EXISTS threads_expiry_on_insert
+AFTER INSERT ON messages
+WHEN NEW.door = 'agent-fetch'
+BEGIN
+  UPDATE threads SET derived_expires_at_ms = {_EXPIRY} WHERE thread_pk = NEW.thread_pk;
+END;
+CREATE TRIGGER IF NOT EXISTS threads_expiry_on_change
+AFTER UPDATE OF door, thread_pk ON messages
+WHEN NEW.door = 'agent-fetch'
+BEGIN
+  UPDATE threads SET derived_expires_at_ms = {_EXPIRY} WHERE thread_pk = NEW.thread_pk;
+END;
+"""
+
+DERIVED_TABLES = ("jev_answers", "jev_rerank")
+
+SCHEMA_SQL = _SCHEMA_PREFIX + DOOR_SQL + KEY_SQL + CHANGE_SQL + RETENTION_SQL + V2_TABLES_SQL + FTS_SQL + TRIGRAM_SQL + JEV_SQL
