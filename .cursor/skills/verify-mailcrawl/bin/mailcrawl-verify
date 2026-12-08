@@ -330,6 +330,9 @@ if quoted.get("hits"):
 ids = [hit.get("gmail_message_id") for hit in fake.get("hits") or []]
 if "fixture-001" not in ids:
     sys.exit("fake search missed fixture-001")
+keys = {hit.get("gmail_message_id"): hit.get("archive_key") for hit in fake.get("hits") or []}
+if keys["fixture-001"] != "gmail:personal/fixture-001":
+    sys.exit(f"fixture-001 archive key is {keys['fixture-001']!r}")
 conn = sqlite3.connect(os.environ["DB_PATH"])
 try:
     raw, body = conn.execute(
@@ -340,7 +343,7 @@ try:
     if body != "This body is fake fixture text.":
         sys.exit("cleaned body is not the kept sentence")
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version != 12:
+    if version != 13:
         sys.exit(f"user_version {version}")
     doorless = conn.execute(
         "SELECT count(*) FROM messages WHERE door IS NOT 'owner-export'"

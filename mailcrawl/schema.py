@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """SQLite tables for one account archive."""
 
-USER_VERSION = 12
+USER_VERSION = 13
 
 TABLES = (
     "accounts",
@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS messages (
   provenance_hash TEXT NOT NULL,
   imported_at INTEGER NOT NULL,
   door TEXT,
+  archive_key TEXT,
   UNIQUE (account_id, gmail_message_id)
 );
 CREATE INDEX IF NOT EXISTS msg_thread ON messages(thread_pk, internal_date);
@@ -326,4 +327,27 @@ WHEN NEW.door IS NULL OR NEW.door NOT IN ({_DOOR_LIST})
 BEGIN SELECT RAISE(ABORT, 'unknown intake door'); END;
 """
 
-SCHEMA_SQL = _SCHEMA_PREFIX + DOOR_SQL + V2_TABLES_SQL + FTS_SQL + TRIGRAM_SQL + JEV_SQL
+_KEY_SHAPE = "NEW.archive_key IS NULL OR NEW.archive_key NOT GLOB '?*:?*/?*'"
+
+KEY_SQL = f"""
+CREATE UNIQUE INDEX IF NOT EXISTS msg_archive_key ON messages(archive_key);
+CREATE TRIGGER IF NOT EXISTS messages_key_shape
+BEFORE INSERT ON messages
+WHEN NEW.archive_key IS NOT NULL AND NEW.archive_key NOT GLOB '?*:?*/?*'
+BEGIN SELECT RAISE(ABORT, 'malformed archive key'); END;
+CREATE TRIGGER IF NOT EXISTS messages_key_fill
+AFTER INSERT ON messages
+WHEN NEW.archive_key IS NULL
+BEGIN
+  UPDATE messages
+  SET archive_key = 'gmail:' || (SELECT alias FROM accounts WHERE account_id = NEW.account_id)
+    || '/' || NEW.gmail_message_id
+  WHERE msg_pk = NEW.msg_pk;
+END;
+CREATE TRIGGER IF NOT EXISTS messages_key_update
+BEFORE UPDATE OF archive_key ON messages
+WHEN {_KEY_SHAPE}
+BEGIN SELECT RAISE(ABORT, 'malformed archive key'); END;
+"""
+
+SCHEMA_SQL = _SCHEMA_PREFIX + DOOR_SQL + KEY_SQL + V2_TABLES_SQL + FTS_SQL + TRIGRAM_SQL + JEV_SQL

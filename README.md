@@ -3,7 +3,7 @@ Local-first archive for mail you already exported. Pulls a local export into one
 
 ## Status
 
-mailcrawl is pre-alpha. This revision is schema v12 (every message records its intake door), cleaned body text, the attachment interface, rules 0 to 8, and `stats` and `dry-run` counts. It also ships `embed`, `knn`, `jev`, `review`, `decide`, `bench`, and `from-me`. The embedding, Jev, and review commands stay off until config turns them on. [The spec](docs/SPEC.md) is the behavior contract.
+mailcrawl is pre-alpha. This revision is schema v13 (every message records its intake door and has a provider-neutral archive key), cleaned body text, the attachment interface, rules 0 to 8, and `stats` and `dry-run` counts. It also ships `embed`, `knn`, `jev`, `review`, `decide`, `bench`, and `from-me`. The embedding, Jev, and review commands stay off until config turns them on. [The spec](docs/SPEC.md) is the behavior contract.
 
 A real Takeout of 2,055 messages imported with 0 errors, a second import added none, and a gog export over it reconciled cleanly. A full multi-year mailbox, a second provider, agent fetch, and the read-only MCP do not exist yet. Where the project is going, and why Google's 2027 rules for agents shape it, is in [CONTEXT.md](CONTEXT.md), [ISA.md](ISA.md), and [docs/adr](docs/adr).
 
@@ -134,7 +134,7 @@ Archives stay on the local machine. Report a vulnerability in private. The steps
 
 ## Roadmap
 
-This revision is the spec, this README, the security policy, synthetic fixtures, schema v12, body cleaning, the attachment interface, rules 0 to 8, `stats`, dry-run counts, import, FTS search, and the phase 1 proof.
+This revision is the spec, this README, the security policy, synthetic fixtures, schema v13, body cleaning, the attachment interface, rules 0 to 8, `stats`, dry-run counts, import, FTS search, and the phase 1 proof.
 
 Phase 1 is the Python SQLite schema, an idempotent import of a gog export, FTS5 (`unicode61 remove_diacritics 2`), a JSON CLI, and fixture tests. A change is done when its pull request passes `make check` and `scripts/proof.sh` on a clean Linux runner with no network credentials.
 

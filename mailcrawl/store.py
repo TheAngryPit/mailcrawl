@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mailcrawl.clock import as_of
 from mailcrawl.paths import UsageError, canonical_alias, ensure_private_directory, refuse_protected_path
-from mailcrawl.schema import DOOR_SQL, FTS_SQL, JEV_SQL, SCHEMA_SQL, TRIGRAM_SQL, USER_VERSION, V2_TABLES_SQL
+from mailcrawl.schema import DOOR_SQL, FTS_SQL, JEV_SQL, KEY_SQL, SCHEMA_SQL, TRIGRAM_SQL, USER_VERSION, V2_TABLES_SQL
 from mailcrawl.takeout_repair import repair_takeout
 from mailcrawl.textnorm import clean_body
 from mailcrawl.threads import mark_image_only
@@ -73,6 +73,9 @@ def migrate(conn: sqlite3.Connection) -> None:
         version = 11
     if version == 11:
         _migrate_v11(conn)
+        version = 12
+    if version == 12:
+        _migrate_v12(conn)
         return
     raise UnsupportedSchema(f"user_version {version}")
 
@@ -327,6 +330,30 @@ def _migrate_v11(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE messages ADD COLUMN door TEXT")
         conn.execute("UPDATE messages SET door = 'owner-export' WHERE door IS NULL")
         _execute_statements(conn, DOOR_SQL)
+    conn.execute("PRAGMA user_version = 12")
+    conn.commit()
+
+
+def _migrate_v12(conn: sqlite3.Connection) -> None:
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    if int(conn.execute("PRAGMA user_version").fetchone()[0]) != 12:
+        conn.rollback()
+        return
+    names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if {"messages", "accounts"} <= names:
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(messages)")}
+        if "archive_key" not in columns:
+            conn.execute("ALTER TABLE messages ADD COLUMN archive_key TEXT")
+        conn.execute(
+            """
+            UPDATE messages
+            SET archive_key = 'gmail:' || (SELECT alias FROM accounts WHERE accounts.account_id = messages.account_id)
+              || '/' || gmail_message_id
+            WHERE archive_key IS NULL
+            """
+        )
+        _execute_statements(conn, KEY_SQL)
     conn.execute(f"PRAGMA user_version = {USER_VERSION}")
     conn.commit()
 
