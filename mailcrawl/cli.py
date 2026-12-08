@@ -14,6 +14,7 @@ from mailcrawl import inputio
 from mailcrawl.advise import StubAdvisor
 from mailcrawl.bench import run_bench
 from mailcrawl.changes import changed_threads
+from mailcrawl.threadread import thread_rows
 from mailcrawl.clock import as_of
 from mailcrawl.configfile import (
     account_email,
@@ -87,6 +88,8 @@ def main(argv: list[str] | None = None) -> int:
             return _takeout(args)
         if args.command == "search":
             return _search(args)
+        if args.command == "thread":
+            return _thread(args)
         if args.command == "threads":
             return _threads(args)
         if args.command == "rules":
@@ -196,6 +199,10 @@ def _parser() -> argparse.ArgumentParser:
     listing.add_argument("--account", required=True)
     listing.add_argument("--changed-since", dest="changed_since", type=int, required=True)
     listing.add_argument("--limit", type=int, default=500)
+
+    reading = sub.add_parser("thread")
+    reading.add_argument("--account", required=True)
+    reading.add_argument("--id", dest="thread_id", required=True)
 
     counts = sub.add_parser("stats")
     counts.add_argument("--account", required=True)
@@ -424,6 +431,22 @@ def _threads(args: argparse.Namespace) -> int:
     finally:
         conn.close()
     _emit(args, {**listing, "ok": True})
+    return 0
+
+
+def _thread(args: argparse.Namespace) -> int:
+    alias = canonical_alias(args.account)
+    db_path = data_dir(args.home) / f"{alias}.db"
+    if not db_path.is_file():
+        raise UsageError("account is not initialized")
+    owner = account_email(config_path(args.config), alias)
+    conn = connect(db_path)
+    try:
+        rows = thread_rows(conn, owner, args.thread_id)
+    finally:
+        conn.close()
+    for row in rows:
+        sys.stdout.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
     return 0
 
 

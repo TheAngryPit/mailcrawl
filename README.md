@@ -3,7 +3,7 @@ Local-first archive for mail you already exported. Pulls a local export into one
 
 ## Status
 
-mailcrawl is pre-alpha. This revision is schema v15 (every message records its intake door and has a provider-neutral archive key, every thread has a change number, and derived model answers from agent-fetch mail expire after 30 days), cleaned body text, the attachment interface, rules 0 to 8, and `stats` and `dry-run` counts. It also ships `threads --changed-since`, `embed`, `knn`, `jev`, `review`, `decide`, `bench`, and `from-me`. The embedding, Jev, and review commands stay off until config turns them on. [The spec](docs/SPEC.md) is the behavior contract.
+mailcrawl is pre-alpha. This revision is schema v15 (every message records its intake door and has a provider-neutral archive key, every thread has a change number, and derived model answers from agent-fetch mail expire after 30 days), cleaned body text, the attachment interface, rules 0 to 8, and `stats` and `dry-run` counts. It also ships `threads --changed-since`, `thread --id` (rows in Knowledge's gmail-normalize shape), `embed`, `knn`, `jev`, `review`, `decide`, `bench`, and `from-me`. The embedding, Jev, and review commands stay off until config turns them on. [The spec](docs/SPEC.md) is the behavior contract.
 
 A real Takeout of 2,055 messages imported with 0 errors, a second import added none, and a gog export over it reconciled cleanly. A full multi-year mailbox, a second provider, agent fetch, and the read-only MCP do not exist yet. Where the project is going, and why Google's 2027 rules for agents shape it, is in [CONTEXT.md](CONTEXT.md), [ISA.md](ISA.md), and [docs/adr](docs/adr).
 
