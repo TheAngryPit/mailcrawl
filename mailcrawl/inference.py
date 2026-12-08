@@ -40,7 +40,7 @@ MODEL_CLIENTS = frozenset(
 EGRESS_EDGES = {
     "urllib": frozenset({"jev.py", "review.py"}),
     "socket": frozenset({"runtime_limits.py"}),
-    "subprocess": frozenset({"bench.py", "extract.py", "version.py"}),
+    "subprocess": frozenset({"agentfetch.py", "bench.py", "extract.py", "version.py"}),
     "http": frozenset(),
     "ssl": frozenset(),
     "smtplib": frozenset(),

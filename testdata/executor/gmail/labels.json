@@ -1,0 +1,37 @@
+{
+  "status": "completed",
+  "execution": {
+    "ok": true,
+    "value": {
+      "path": "tools.google.api.gmail.users.gmailUsersLabelsList",
+      "ok": true,
+      "value": {
+        "labels": [
+          {
+            "id": "INBOX",
+            "name": "INBOX",
+            "type": "system"
+          },
+          {
+            "id": "UNREAD",
+            "name": "UNREAD",
+            "type": "system"
+          },
+          {
+            "id": "Label_synthetic",
+            "name": "Synthetic",
+            "type": "user"
+          }
+        ]
+      }
+    },
+    "toolCalls": [
+      {
+        "name": "tools.google.api.gmail.users.gmailUsersLabelsList",
+        "outcome": "success",
+        "durationMs": 1
+      }
+    ]
+  },
+  "unavailableApps": []
+}

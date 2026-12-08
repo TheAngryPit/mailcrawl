@@ -1,0 +1,31 @@
+{
+  "status": "completed",
+  "execution": {
+    "ok": true,
+    "value": {
+      "path": "tools.google.api.gmail.users.gmailUsersMessagesGet",
+      "ok": true,
+      "value": {
+        "id": "a0000000000000a2",
+        "threadId": "a0000000000000a1",
+        "labelIds": [
+          "INBOX",
+          "UNREAD"
+        ],
+        "snippet": "synthetic",
+        "sizeEstimate": 329,
+        "raw": "RnJvbTogQmFvIEZpeHR1cmUgPGJhb0BleGFtcGxlLmNvbT4KU3ViamVjdDogQm9sZXRpbQpEYXRlOiBUaHUsIDAyIEFwciAyMDI2IDExOjAwOjAwICswMDAwCk1lc3NhZ2UtSUQ6IDxtc2ctaHRtbEBleGFtcGxlLmNvbT4KSW4tUmVwbHktVG86IDxtc2ctcGxhaW5AZXhhbXBsZS5jb20-Ck1JTUUtVmVyc2lvbjogMS4wCkNvbnRlbnQtVHlwZTogdGV4dC9odG1sOyBjaGFyc2V0PSJ1dGYtOCIKQ29udGVudC1UcmFuc2Zlci1FbmNvZGluZzogcXVvdGVkLXByaW50YWJsZQoKPHA-Ym9sZXRpbTwvcD48YmxvY2txdW90ZT5jaXRhPUMzPUE3PUMzPUEzbyBmaWNhPC9ibG9ja3F1b3RlPgo",
+        "historyId": "5001",
+        "internalDate": "1775127600000"
+      }
+    },
+    "toolCalls": [
+      {
+        "name": "tools.google.api.gmail.users.gmailUsersMessagesGet",
+        "outcome": "success",
+        "durationMs": 1
+      }
+    ]
+  },
+  "unavailableApps": []
+}
