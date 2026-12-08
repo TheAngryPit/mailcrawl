@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mailcrawl.clock import as_of, now_ms
 from mailcrawl.paths import UsageError, canonical_alias, ensure_private_directory, refuse_protected_path
-from mailcrawl.schema import CHANGE_SQL, DERIVED_TABLES, DOOR_SQL, RETENTION_MS, RETENTION_SQL, FTS_SQL, JEV_SQL, KEY_SQL, SCHEMA_SQL, TRIGRAM_SQL, USER_VERSION, V2_TABLES_SQL
+from mailcrawl.schema import CHANGE_SQL, DERIVED_TABLES, DOOR_SQL, RETENTION_MS, RETENTION_SQL, FTS_SQL, JEV_SQL, KEY_SQL, SCHEMA_SQL, TEXT_RULE, TRIGRAM_SQL, USER_VERSION, V2_TABLES_SQL
 from mailcrawl.takeout_repair import repair_takeout
 from mailcrawl.textnorm import clean_body
 from mailcrawl.threads import mark_image_only
@@ -82,6 +82,9 @@ def migrate(conn: sqlite3.Connection) -> None:
         version = 14
     if version == 14:
         _migrate_v14(conn)
+        version = 15
+    if version == 15:
+        _migrate_v15(conn)
         return
     raise UnsupportedSchema(f"user_version {version}")
 
@@ -412,6 +415,19 @@ def _migrate_v14(conn: sqlite3.Connection) -> None:
                 """
             )
         _execute_statements(conn, RETENTION_SQL)
+    conn.execute("PRAGMA user_version = 15")
+    conn.commit()
+
+
+def _migrate_v15(conn: sqlite3.Connection) -> None:
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    if int(conn.execute("PRAGMA user_version").fetchone()[0]) != 15:
+        conn.rollback()
+        return
+    names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "messages" in names and "text_rule" not in {str(row[1]) for row in conn.execute("PRAGMA table_info(messages)")}:
+        conn.execute("ALTER TABLE messages ADD COLUMN text_rule INTEGER")
     conn.execute(f"PRAGMA user_version = {USER_VERSION}")
     conn.commit()
 
@@ -460,6 +476,43 @@ def index_message(
         )
 
 
+def rederive_text(conn: sqlite3.Connection, msg_pk: int, body_text_raw: str | None) -> None:
+    subject, stored_raw, stored_body, from_hdr, rule = conn.execute(
+        "SELECT subject, body_text_raw, body_text, from_hdr, text_rule FROM messages WHERE msg_pk = ?", (msg_pk,)
+    ).fetchone()
+    if rule == TEXT_RULE:
+        return
+    if stored_raw == body_text_raw:
+        conn.execute("UPDATE messages SET text_rule = ? WHERE msg_pk = ?", (TEXT_RULE, msg_pk))
+        return
+    attachment_text = _attachment_text(conn, msg_pk)
+    for table in ("msg_fts", "msg_trigram"):
+        conn.execute(
+            f"""
+            INSERT INTO {table}({table}, rowid, subject, body_text, from_hdr, attachment_text)
+            VALUES ('delete', ?, ?, ?, ?, ?)
+            """,
+            (msg_pk, subject or "", stored_body or "", from_hdr or "", attachment_text),
+        )
+    body_text = clean_body(body_text_raw)
+    conn.execute(
+        "UPDATE messages SET body_text_raw = ?, body_text = ?, text_rule = ? WHERE msg_pk = ?",
+        (body_text_raw, body_text, TEXT_RULE, msg_pk),
+    )
+    index_message(conn, msg_pk, subject, body_text, from_hdr, attachment_text)
+
+
+def _attachment_text(conn: sqlite3.Connection, msg_pk: int) -> str:
+    parts = conn.execute(
+        """
+        SELECT extracted_text FROM attachments
+        WHERE msg_pk = ? AND extracted_text IS NOT NULL AND extracted_text != ''
+        """,
+        (msg_pk,),
+    ).fetchall()
+    return "\n".join(str(part[0]) for part in parts)
+
+
 def _rebuild_fts(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE IF EXISTS msg_fts")
     conn.execute("DROP TABLE IF EXISTS msg_trigram")
@@ -469,15 +522,7 @@ def _rebuild_fts(conn: sqlite3.Connection) -> None:
         "SELECT msg_pk, subject, body_text, from_hdr FROM messages"
     ).fetchall()
     for msg_pk, subject, body_text, from_hdr in messages:
-        parts = conn.execute(
-            """
-            SELECT extracted_text FROM attachments
-            WHERE msg_pk = ? AND extracted_text IS NOT NULL AND extracted_text != ''
-            """,
-            (msg_pk,),
-        ).fetchall()
-        attachment_text = "\n".join(str(part[0]) for part in parts)
-        index_message(conn, msg_pk, subject, body_text, from_hdr, attachment_text)
+        index_message(conn, msg_pk, subject, body_text, from_hdr, _attachment_text(conn, msg_pk))
 
 
 def connect(path: Path | str) -> sqlite3.Connection:

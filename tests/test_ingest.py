@@ -12,6 +12,7 @@ from pathlib import Path
 
 from mailcrawl.contract import CONTRACT_V0, ExportRejected
 from mailcrawl.ingest import import_gog_export
+from mailcrawl.search import search_messages
 from mailcrawl.store import connect, init_account, ordered_row_dump_hash
 from mailcrawl.textnorm import subject_norm
 from mailcrawl.version import mailcrawl_version, provenance_hash
@@ -201,7 +202,7 @@ class ImportFixtureTest(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_html_body_keeps_quoted_text(self) -> None:
+    def test_html_blockquote_is_kept_as_a_quote_in_the_raw_text_only(self) -> None:
         document = {
             "schema": CONTRACT_V0,
             "example_manifest": {"messages": 1},
@@ -228,11 +229,70 @@ class ImportFixtureTest(unittest.TestCase):
                 taxonomy_path=None,
                 account_email="ada@example.com",
             )
-            body = conn.execute(
-                "SELECT body_text FROM messages WHERE gmail_message_id = 'html-001'"
-            ).fetchone()[0]
+            body, raw = conn.execute(
+                "SELECT body_text, body_text_raw FROM messages WHERE gmail_message_id = 'html-001'"
+            ).fetchone()
             self.assertIn("Linha html", body)
-            self.assertIn("citação fica", body)
+            self.assertNotIn("citação fica", body)
+            self.assertIn("> citação fica", raw)
+        finally:
+            conn.close()
+
+    def test_a_reimport_of_the_same_bytes_rederives_text_an_older_converter_stored(self) -> None:
+        older = "Linha html\ncitação fica"
+        document = {
+            "schema": CONTRACT_V0,
+            "example_manifest": {"messages": 1},
+            "example_messages": [
+                {
+                    "example_message_id": "html-old",
+                    "example_thread_id": "thread-html-old",
+                    "example_label_ids": ["INBOX"],
+                    "example_date": 1760054400,
+                    "example_from": "Ada Fixture <ada@example.com>",
+                    "example_html": "<p>Linha html</p><blockquote>citação fica</blockquote>",
+                }
+            ],
+        }
+        folder = self.home / "html-old"
+        folder.mkdir()
+        (folder / "export.json").write_text(json.dumps(document), encoding="utf-8")
+        conn = connect(self.db)
+        try:
+            run = lambda: import_gog_export(
+                conn, alias="personal", export_dir=folder, taxonomy_path=None, account_email="ada@example.com"
+            )
+            run()
+            msg_pk, subject, body, sender = conn.execute(
+                "SELECT msg_pk, subject, body_text, from_hdr FROM messages WHERE gmail_message_id = 'html-old'"
+            ).fetchone()
+            for table in ("msg_fts", "msg_trigram"):
+                conn.execute(
+                    f"INSERT INTO {table}({table}, rowid, subject, body_text, from_hdr, attachment_text)"
+                    " VALUES ('delete', ?, ?, ?, ?, '')",
+                    (msg_pk, subject or "", body, sender),
+                )
+                conn.execute(
+                    f"INSERT INTO {table}(rowid, subject, body_text, from_hdr, attachment_text) VALUES (?, ?, ?, ?, '')",
+                    (msg_pk, subject or "", older, sender),
+                )
+            conn.execute(
+                "UPDATE messages SET body_text_raw = ?, body_text = ?, text_rule = NULL WHERE msg_pk = ?", (older, older, msg_pk)
+            )
+            conn.commit()
+            self.assertEqual(len(search_messages(conn, "citação")), 1)
+
+            counts = run()
+
+            body, raw = conn.execute(
+                "SELECT body_text, body_text_raw FROM messages WHERE msg_pk = ?", (msg_pk,)
+            ).fetchone()
+            self.assertEqual(counts.n_dup, 1)
+            self.assertEqual(raw, "Linha html\n> citação fica")
+            self.assertEqual(body, "Linha html")
+            self.assertEqual(search_messages(conn, "citação"), [])
+            self.assertEqual(search_messages(conn, "cit"), [])
+            self.assertEqual(len(search_messages(conn, "Linha")), 1)
         finally:
             conn.close()
 

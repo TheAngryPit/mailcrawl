@@ -77,14 +77,37 @@ def parse_date(value: object) -> int | None:
 class _TextExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
+        self.parts: list[tuple[str, int]] = []
+        self.depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() in _BREAK_TAGS:
-            self.parts.append("\n")
+        name = tag.lower()
+        if name in _BREAK_TAGS:
+            self.parts.append(("\n", self.depth))
+        if name == "blockquote":
+            self.depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "blockquote" and self.depth > 0:
+            self.parts.append(("\n", self.depth))
+            self.depth -= 1
 
     def handle_data(self, data: str) -> None:
-        self.parts.append(data)
+        self.parts.append((data.replace("\r\n", "\n").replace("\r", "\n"), self.depth))
+
+    def text(self) -> str:
+        lines: list[tuple[str, int]] = []
+        line, depth = "", 0
+        for chunk, chunk_depth in self.parts:
+            for index, piece in enumerate(chunk.split("\n")):
+                if index:
+                    lines.append((line, depth))
+                    line, depth = "", 0
+                if piece.strip() and not line.strip():
+                    depth = chunk_depth
+                line += piece
+        lines.append((line, depth))
+        return "\n".join("> " * level + body.lstrip() if level and body.strip() else body for body, level in lines)
 
 
 def clean_body(text: str | None) -> str | None:
@@ -127,7 +150,5 @@ def html_to_text(html: str) -> str:
     parser = _TextExtractor()
     parser.feed(html)
     parser.close()
-    text = "".join(parser.parts)
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", parser.text())
     return text.strip()
