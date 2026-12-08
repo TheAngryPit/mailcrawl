@@ -152,6 +152,7 @@ class OwnerAliasTest(unittest.TestCase):
         db = init_account(self.home, "vcl", "ada@example.com")
         conn = sqlite3.connect(db)
         try:
+            conn.execute("DROP TRIGGER IF EXISTS threads_change_on_edit")
             conn.execute("ALTER TABLE messages DROP COLUMN from_me_origin")
             conn.execute("PRAGMA user_version = 10")
             conn.commit()
@@ -399,6 +400,7 @@ class OwnerAliasTest(unittest.TestCase):
         db = init_account(self.home, "vcl", "ada@example.com")
         conn = sqlite3.connect(db)
         try:
+            conn.execute("DROP TRIGGER IF EXISTS threads_change_on_edit")
             conn.execute("ALTER TABLE messages DROP COLUMN from_me_origin")
             conn.execute("PRAGMA user_version = 10")
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")

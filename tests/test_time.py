@@ -1024,6 +1024,7 @@ class TimeFactsTest(unittest.TestCase):
             conn.row_factory = sqlite3.Row
             try:
                 conn.executescript(SCHEMA_SQL)
+                conn.execute("DROP TRIGGER IF EXISTS threads_change_on_edit")
                 conn.execute("ALTER TABLE messages DROP COLUMN date_trusted")
                 conn.execute("PRAGMA user_version = 7")
                 conn.execute(
@@ -1398,6 +1399,7 @@ class TimeFactsTest(unittest.TestCase):
             conn = sqlite3.connect(path)
             try:
                 conn.executescript(SCHEMA_SQL)
+                conn.execute("DROP TRIGGER IF EXISTS threads_change_on_edit")
                 conn.execute("ALTER TABLE messages DROP COLUMN date_trusted")
                 conn.execute("PRAGMA user_version = 7")
                 conn.execute(
@@ -1485,6 +1487,7 @@ class TimeFactsTest(unittest.TestCase):
             conn = sqlite3.connect(path)
             try:
                 conn.executescript(SCHEMA_SQL)
+                conn.execute("DROP TRIGGER IF EXISTS threads_change_on_edit")
                 conn.execute("ALTER TABLE messages DROP COLUMN date_trusted")
                 conn.execute("PRAGMA user_version = 7")
                 conn.execute(

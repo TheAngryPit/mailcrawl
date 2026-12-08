@@ -35,6 +35,7 @@ def open_in_pairs(source: Path, work: Path, pairs: int = 12) -> tuple[list[tuple
 _V14 = (
     "DROP TRIGGER IF EXISTS threads_change_on_insert",
     "DROP TRIGGER IF EXISTS threads_change_on_move",
+    "DROP TRIGGER IF EXISTS threads_change_on_edit",
     "DROP INDEX IF EXISTS thread_change",
     "ALTER TABLE threads DROP COLUMN change_seq",
 )
