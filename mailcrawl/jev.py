@@ -299,8 +299,6 @@ def rerank(
             scores[thread_pk] = value
             if thread_pk not in expired:
                 _save_rerank(conn, query, thread_pk, question_id, model, value)
-        if not expired:
-            _save_rerank(conn, query, 0, "any-answers", model, _noul_value(answers.get("any-answers")))
         conn.commit()
     ordered = sorted(
         range(len(head)),

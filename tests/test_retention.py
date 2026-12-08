@@ -137,7 +137,7 @@ class RetentionTest(unittest.TestCase):
         finally:
             conn.close()
         self.assertEqual(mixed, [fresh])
-        self.assertEqual(alone, [0, fresh])
+        self.assertEqual(alone, [fresh])
 
     def _message(self, name: str, arrived: int, body: str) -> int:
         raw = sqlite3.connect(self.db)

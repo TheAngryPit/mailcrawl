@@ -536,7 +536,7 @@ The evaluation is 30 to 50 labelled real queries. They stay out of Git. The metr
 
 ### Derived-data retention
 
-Every time an archive opens, after migration, mailcrawl deletes the `jev_answers` and `jev_rerank` rows of threads whose `derived_expires_at_ms` has passed (ADR 0001). The clock is `mailcrawl/clock.py`. A read-only open (`review queue`) cannot delete, so it shows no Jev answers for an expired thread. The Jev battery and the search reranker still answer for an expired thread but store nothing for it, and the reranker stores no per-query aggregate row when any reranked thread has expired. Messages, raw MIME and `decisions` are not derived data and stay. Vector rows are not purged yet.
+Every time an archive opens, after migration, mailcrawl deletes the `jev_answers` and `jev_rerank` rows of threads whose `derived_expires_at_ms` has passed (ADR 0001). The clock is `mailcrawl/clock.py`. A read-only open (`review queue`) cannot delete, so it shows no Jev answers for an expired thread. The Jev battery and the search reranker still answer for an expired thread but store nothing for it. The reranker stores only per-thread rows; the per-query `any-answers` answer is never stored, because no thread owns it and nothing reads it. Messages, raw MIME and `decisions` are not derived data and stay. Vector rows are not purged yet.
 
 ### Not yet specified
 The phase plan leaves these items unspecified. They are undecided.
