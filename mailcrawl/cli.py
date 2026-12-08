@@ -14,6 +14,7 @@ from mailcrawl import inputio
 from mailcrawl.advise import StubAdvisor
 from mailcrawl.bench import run_bench
 from mailcrawl.changes import changed_threads
+from mailcrawl.mcp import serve
 from mailcrawl.threadread import OLDER_RULE_EXIT, older_rule_note, thread_rows
 from mailcrawl.clock import as_of
 from mailcrawl.configfile import (
@@ -91,6 +92,9 @@ def main(argv: list[str] | None = None) -> int:
             return _takeout(args)
         if args.command == "search":
             return _search(args)
+        if args.command == "mcp":
+            serve(sys.stdin, sys.stdout, home=args.home, config=args.config)
+            return 0
         if args.command == "thread":
             return _thread(args)
         if args.command == "threads":
@@ -209,6 +213,8 @@ def _parser() -> argparse.ArgumentParser:
     listing.add_argument("--account", required=True)
     listing.add_argument("--changed-since", dest="changed_since", type=int, required=True)
     listing.add_argument("--limit", type=int, default=500)
+
+    sub.add_parser("mcp")
 
     reading = sub.add_parser("thread")
     reading.add_argument("--account", required=True)

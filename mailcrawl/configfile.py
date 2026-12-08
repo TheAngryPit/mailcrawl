@@ -21,7 +21,10 @@ from mailcrawl.textnorm import parse_address
 def load_config(path: Path) -> dict[str, object]:
     if not path.is_file():
         return {}
-    document = tomllib.loads(path.read_text(encoding="utf-8"))
+    try:
+        document = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise UsageError(f"config file {path} cannot be read: {exc}") from exc
     if not isinstance(document, dict):
         raise UsageError("config file is not a table")
     return document
