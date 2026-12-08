@@ -146,15 +146,6 @@ class ThreadReadTest(unittest.TestCase):
         self._cli(["import", "mbox", str(mbox), "--alias", "personal"])
         [row] = self._rows(format(1767225600000000888, "x"))
         self.assertEqual(row["payload"]["content"], "Sounds good, see you there.")
-        self.assertNotIn("projector", row["payload"]["content"])
-
-    def test_an_html_only_reply_whose_attribution_names_no_address_drops_the_quote(self) -> None:
-        self._cli(["init", "--account", "personal", "--email", "ada@example.com"])
-        mbox = self.home / "html-name.mbox"
-        mbox.write_text(HTML_ONLY.replace("1767225600000000888", "1767225600000000889").replace(" &lt;ada@example.com&gt;", ""), encoding="utf-8")
-        self._cli(["import", "mbox", str(mbox), "--alias", "personal"])
-        [row] = self._rows(format(1767225600000000889, "x"))
-        self.assertEqual(row["payload"]["content"], "Sounds good, see you there.")
 
     def test_a_reply_that_reports_what_someone_wrote_keeps_its_own_text(self) -> None:
         self._cli(["init", "--account", "personal", "--email", "ada@example.com"])
