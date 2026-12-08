@@ -62,7 +62,7 @@ def search_messages(
     for msg_pk, source in ranked:
         message = conn.execute(
             """
-            SELECT gmail_message_id, subject, body_text
+            SELECT archive_key, gmail_message_id, subject, body_text
             FROM messages WHERE msg_pk = ?
             """,
             (msg_pk,),
@@ -71,6 +71,7 @@ def search_messages(
             continue
         hits.append(
             {
+                "archive_key": message["archive_key"],
                 "gmail_message_id": message["gmail_message_id"],
                 "snippet": _snippet(message["subject"], message["body_text"]),
                 "source": source,

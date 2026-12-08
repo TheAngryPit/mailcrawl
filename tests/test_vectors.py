@@ -144,7 +144,7 @@ class VectorSearchTest(unittest.TestCase):
                     [(hit["gmail_message_id"], hit["source"]) for hit in gated],
                     [(hit["gmail_message_id"], hit["source"]) for hit in plain],
                 )
-                self.assertEqual(gated, [{"gmail_message_id": "m-alpha", "snippet": "Alpha keyword alpha keyword", "source": "fts", "subject": "Alpha keyword"}])
+                self.assertEqual(gated, [{"archive_key": "gmail:personal/m-alpha", "gmail_message_id": "m-alpha", "snippet": "Alpha keyword alpha keyword", "source": "fts", "subject": "Alpha keyword"}])
                 self.assertEqual(embed_threads(conn, embedder, None), 0)
                 self.assertEqual(embedder.calls, 0)
                 names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}

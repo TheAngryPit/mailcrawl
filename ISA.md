@@ -1,11 +1,11 @@
 ---
 phase: climbing
-progress: 9/24
+progress: 10/24
 name: "mailcrawl"
 task: "Own every inbox locally, readable by any agent"
 slug: 20261207-mailcrawl
 started: 2026-12-07T23:30:00Z
-updated: 2026-12-07T23:28:25Z
+updated: 2026-12-08T00:19:16Z
 ---
 
 # mailcrawl
@@ -93,7 +93,7 @@ Why: each message knows how it arrived, so the right rules apply (ADR 0001).
 
 - [x] ISC-10: Every stored message has a non-null intake door
 - [x] ISC-11: Existing Gmail rows migrate to door `owner-export` in place
-- [ ] ISC-12: Archive key is `provider:account/message-id` for new rows
+- [x] ISC-12: Archive key is `provider:account/message-id` for new rows
 
 ### F3 · Agent fetch through Executor
 
@@ -150,6 +150,7 @@ Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of 
 | ISC-7 | manual | second import new messages | 0 | owner's run record, 2026-10-11 |
 | ISC-10 | bash | empty, blank or unknown door refused on insert and update; both importers write `owner-export` | pass | `python3 -m unittest tests.test_intake_door` |
 | ISC-11 | bash | a v11 archive with rows migrates to v12, every row `owner-export`, also when two commands open it at once | pass | `python3 -m unittest tests.test_intake_door.IntakeDoorTest.test_v11_archive_rows_migrate_to_owner_export tests.test_intake_door.IntakeDoorTest.test_two_commands_opening_a_v11_archive_together_both_succeed` |
+| ISC-12 | bash | imports give every row `gmail:<alias>/<id>`, search returns it, a v12 archive gains keys in place, and an empty, malformed or duplicate key is refused | pass | `python3 -m unittest tests.test_archive_key` |
 
 ## Harness
 
@@ -173,3 +174,4 @@ teardown: rm -rf "$ARCHIVE"
 - 2026-12-07: L3 and L2 drafted by Adam and confirmed by the owner ("Confirmo").
 - 2026-12-07: the door has no default. Triggers refuse an empty or unknown door from any writer, so a forgotten door fails loudly. ISC-12 (provider-neutral key) waits for the first non-Gmail or agent-fetch row, which is when it is first needed.
 - 2026-12-07: Aegis's review found that two commands opening a v11 archive at once could both add the door column (5 of 12 pairs failed). The v11 step now takes the write lock and re-reads `user_version` under it (commit 9af77b6). The older steps (v1 to v10) have the same pattern without a lock. They are left alone because only archives older than v11 reach them, and they are named here as a known gap.
+- 2026-12-08: ISC-12 was built ahead of the first non-Gmail row, on the owner's go after #71 merged. The row's only identity is still `gmail_message_id`, so the database fills a missing key as `gmail:<alias>/<id>` (an `AFTER INSERT` trigger). The importers and test fixtures did not change. A future provider writes its own key, and the shape and uniqueness guards check it. The 49 Gmail-specific `gmail_message_id` uses stay, since they belong to the Gmail importers.
