@@ -8,9 +8,9 @@ import os
 import sqlite3
 from pathlib import Path
 
-from mailcrawl.clock import as_of
+from mailcrawl.clock import as_of, now_ms
 from mailcrawl.paths import UsageError, canonical_alias, ensure_private_directory, refuse_protected_path
-from mailcrawl.schema import CHANGE_SQL, DOOR_SQL, FTS_SQL, JEV_SQL, KEY_SQL, SCHEMA_SQL, TRIGRAM_SQL, USER_VERSION, V2_TABLES_SQL
+from mailcrawl.schema import CHANGE_SQL, DERIVED_TABLES, DOOR_SQL, RETENTION_MS, RETENTION_SQL, FTS_SQL, JEV_SQL, KEY_SQL, SCHEMA_SQL, TRIGRAM_SQL, USER_VERSION, V2_TABLES_SQL
 from mailcrawl.takeout_repair import repair_takeout
 from mailcrawl.textnorm import clean_body
 from mailcrawl.threads import mark_image_only
@@ -79,6 +79,9 @@ def migrate(conn: sqlite3.Connection) -> None:
         version = 13
     if version == 13:
         _migrate_v13(conn)
+        version = 14
+    if version == 14:
+        _migrate_v14(conn)
         return
     raise UnsupportedSchema(f"user_version {version}")
 
@@ -383,8 +386,59 @@ def _migrate_v13(conn: sqlite3.Connection) -> None:
             [(start + offset, int(row[0])) for offset, row in enumerate(ordered, 1)],
         )
         _execute_statements(conn, CHANGE_SQL)
+    conn.execute("PRAGMA user_version = 14")
+    conn.commit()
+
+
+def _migrate_v14(conn: sqlite3.Connection) -> None:
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    if int(conn.execute("PRAGMA user_version").fetchone()[0]) != 14:
+        conn.rollback()
+        return
+    names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if {"threads", "messages"} <= names:
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(threads)")}
+        if "derived_expires_at_ms" not in columns:
+            conn.execute("ALTER TABLE threads ADD COLUMN derived_expires_at_ms INTEGER")
+        if {"door", "imported_at"} <= {str(row[1]) for row in conn.execute("PRAGMA table_info(messages)")}:
+            conn.execute(
+                f"""
+                UPDATE threads SET derived_expires_at_ms = (
+                  SELECT min(imported_at) * 1000 + {RETENTION_MS} FROM messages
+                  WHERE messages.thread_pk = threads.thread_pk AND messages.door = 'agent-fetch'
+                )
+                WHERE derived_expires_at_ms IS NULL
+                """
+            )
+        _execute_statements(conn, RETENTION_SQL)
     conn.execute(f"PRAGMA user_version = {USER_VERSION}")
     conn.commit()
+
+
+def purge_expired(conn: sqlite3.Connection, now_ms: int) -> int:
+    names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "threads" not in names:
+        return 0
+    expired = "SELECT thread_pk FROM threads WHERE derived_expires_at_ms <= ?"
+    removed = 0
+    for table in DERIVED_TABLES:
+        if table not in names:
+            continue
+        if conn.execute(f"SELECT 1 FROM {table} WHERE thread_pk IN ({expired}) LIMIT 1", (now_ms,)).fetchone() is None:
+            continue
+        removed += conn.execute(f"DELETE FROM {table} WHERE thread_pk IN ({expired})", (now_ms,)).rowcount
+    if removed:
+        conn.commit()
+    return removed
+
+
+def derived_expired(conn: sqlite3.Connection, thread_pk: int, at_ms: int) -> bool:
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(threads)")}
+    if "derived_expires_at_ms" not in columns:
+        return False
+    row = conn.execute("SELECT derived_expires_at_ms FROM threads WHERE thread_pk = ?", (thread_pk,)).fetchone()
+    return row is not None and row[0] is not None and int(row[0]) <= at_ms
 
 
 def index_message(
@@ -446,6 +500,7 @@ def connect(path: Path | str) -> sqlite3.Connection:
     else:
         conn.execute("PRAGMA journal_mode = WAL")
     migrate(conn)
+    purge_expired(conn, now_ms())
     if not memory:
         for suffix in ("", "-wal", "-shm"):
             sidecar = Path(f"{target}{suffix}")

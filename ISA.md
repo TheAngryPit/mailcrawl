@@ -1,11 +1,11 @@
 ---
 phase: climbing
-progress: 11/24
+progress: 12/24
 name: "mailcrawl"
 task: "Own every inbox locally, readable by any agent"
 slug: 20261207-mailcrawl
 started: 2026-12-07T23:30:00Z
-updated: 2026-12-08T00:29:22Z
+updated: 2026-12-08T00:39:57Z
 ---
 
 # mailcrawl
@@ -111,8 +111,8 @@ Reach: a `mailcrawl fetch` command that calls one Executor app.
 Why: embeddings and decisions respect the terms of the door their messages came through.
 
 - [ ] ISC-17: Derived rows from agent-fetch messages expire after 30 days
-- [ ] ISC-18: Derived rows from owner-export messages carry no expiry
-- [ ] ISC-19: Anti: an expired derived row is still readable after expiry
+- [x] ISC-18: Derived rows from owner-export messages carry no expiry (`tests/test_retention.py`, live v14 → v15 run 2026-12-08)
+- [ ] ISC-19: Anti: an expired derived row is still readable after expiry (Jev tables held at a16299e: purge on open, the read-only review hides them, writers store nothing; vectors wait for slice 2)
 
 ### F5 · Read surface
 
@@ -137,7 +137,6 @@ Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of 
 - fog: what Microsoft and other providers require of agents reading mail — needs a provider survey before the second provider
 - fog: whether agent fetch uses Google's MCP through Executor or `gwscli` — needs a prototype of each on one account
 - fog: whether the reader for the scribe ships upstream in OpenClaw or as our own skill — needs the owner's call after a local run
-- fog: whether F4's 30 days count from when an agent-fetch message arrived or from when each derived row was made — needs the owner's call before F4 starts. Arrival is simpler and stricter, because an agent-fetch thread then never has embeddings after day 30. Derived-row age lets them be rebuilt, but every derived table then needs a timestamp, and `vec0` tables cannot add a column in place.
 
 ## Test Strategy
 
@@ -153,6 +152,7 @@ Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of 
 | ISC-11 | bash | a v11 archive with rows migrates to v12, every row `owner-export`, also when two commands open it at once | pass | `python3 -m unittest tests.test_intake_door.IntakeDoorTest.test_v11_archive_rows_migrate_to_owner_export tests.test_intake_door.IntakeDoorTest.test_two_commands_opening_a_v11_archive_together_both_succeed` |
 | ISC-12 | bash | imports give every row `gmail:<alias>/<id>`, search returns it, a v12 archive gains keys in place, and an empty, malformed or duplicate key is refused | pass | `python3 -m unittest tests.test_archive_key` |
 | ISC-21 | bash | `threads --changed-since` lists every changed thread once, oldest change first; a reimport lists nothing; paging by one sees every thread once; a v13 archive gains change numbers in place, also when two commands open it at once | pass | `python3 -m unittest tests.test_changed_since` |
+| ISC-18 | bash | an owner-export thread has no expiry stamp and keeps its derived rows at any age; an agent-fetch thread is stamped in ms from its oldest arrival | pass | `python3 -m unittest tests.test_retention` |
 
 ## Harness
 
@@ -178,3 +178,4 @@ teardown: rm -rf "$ARCHIVE"
 - 2026-12-07: Aegis's review found that two commands opening a v11 archive at once could both add the door column (5 of 12 pairs failed). The v11 step now takes the write lock and re-reads `user_version` under it (commit 9af77b6). The older steps (v1 to v10) have the same pattern without a lock. They are left alone because only archives older than v11 reach them, and they are named here as a known gap.
 - 2026-12-08: ISC-12 was built ahead of the first non-Gmail row, on the owner's go after #71 merged. The row's only identity is still `gmail_message_id`, so the database fills a missing key as `gmail:<alias>/<id>` (an `AFTER INSERT` trigger). The importers and test fixtures did not change. A future provider writes its own key, and the shape and uniqueness guards check it. The 49 Gmail-specific `gmail_message_id` uses stay, since they belong to the Gmail importers.
 - 2026-12-08: the owner asked for overnight work without him ("vou dormir preciso que trabalhes autonomo non stop com o plano") and allowed merges that pass our rules. F3 waits on its Executor fog and F4 on the fog above, so ISC-21 went next. The cursor is a change number, not a time: one import stamps many messages with the same second, so a time cursor would drop or repeat threads at a page boundary. Triggers on `messages` give a thread the next number when a message is added to it or moved into or out of it, so no writer can forget it. A label refresh is not a change yet; the thread reader (ISC-20) decides whether labels are part of what a consumer reads. Aegis's first review found a gog reimport that corrects a message's date left the cursor behind, which a real Takeout-then-gog owner hits; a third trigger now moves the thread whenever a readable message field changes value.
+- 2026-12-08: the owner settled F4's fog: "sim, conta à hora em ms", meaning the 30 days count from arrival, kept in milliseconds. A trigger stamps a thread's `derived_expires_at_ms` as its oldest agent-fetch `imported_at` × 1000 plus 30 days, so a thread with any agent-fetch message follows the stricter rule (ADR 0001). Every `connect()` deletes the derived rows of expired threads. A read-only reader (the review queue) hides them, and the Jev battery and search reranker store nothing for an expired thread, (Aegis review of slice 1 found all three). Round 2 found that the per-query `any-answers` row, stored under `thread_pk` 0 while every thread was young, outlived their expiry; nothing reads it, so it is no longer stored. Derived rows are embeddings and stored model answers (`jev_answers`, `jev_rerank`), which the addendum names; `decisions` are the owner's triage state and stay. Slice 1 covers the Jev tables. Vectors need `sqlite-vec` loaded, so their purge goes in `require_vec`, the one place vectors are opened, as slice 2; ISC-17 and ISC-19 tick after it. Arrival precision is the importer's second, so the ms stamp is exact but no finer than that. A message seen through both doors keeps the door it arrived with first; lifting the rule when an owner-export copy exists belongs to F3, which writes the first agent-fetch row.

@@ -20,8 +20,10 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Protocol
 
+from mailcrawl.clock import now_ms
 from mailcrawl.decisions import DecisionDraft, current_decision, decide_open, eligible_thread_pks
 from mailcrawl.reevaluate import revive_holds
+from mailcrawl.store import derived_expired
 from mailcrawl.inference import enabled_points, enter_model, invoke
 from mailcrawl.paths import UsageError
 from mailcrawl.timefacts import TimePolicy, apply_time, present_time_closure, thread_time_facts
@@ -272,7 +274,9 @@ def rerank(
     if not head:
         return ranked
     texts = _thread_text(conn, [msg_pk for msg_pk, _source in head])
-    scores = _cached_scores(conn, query, [thread_pk for _msg, thread_pk, _text in texts])
+    moment = now_ms()
+    expired = {thread_pk for _msg, thread_pk, _text in texts if derived_expired(conn, thread_pk, moment)}
+    scores = None if expired else _cached_scores(conn, query, [thread_pk for _msg, thread_pk, _text in texts])
     if scores is None:
         state = _search_state(query, texts)
         questions = _search_questions(texts)
@@ -293,9 +297,8 @@ def rerank(
             question_id = f"pair-{thread_pk}"
             value = _noul_value(answers.get(question_id))
             scores[thread_pk] = value
-            _save_rerank(conn, query, thread_pk, question_id, model, value)
-        any_answer = answers.get("any-answers")
-        _save_rerank(conn, query, 0, "any-answers", model, _noul_value(any_answer))
+            if thread_pk not in expired:
+                _save_rerank(conn, query, thread_pk, question_id, model, value)
         conn.commit()
     ordered = sorted(
         range(len(head)),
@@ -412,7 +415,8 @@ def _produce(
     client: JevClient,
     config: dict[str, bool] | None,
 ) -> DecisionDraft:
-    stored = _load_answers(conn, thread_pk)
+    keep = not derived_expired(conn, thread_pk, now_ms())
+    stored = _load_answers(conn, thread_pk) if keep else None
     model = client.model_id
     if stored == "partial":
         return _review(model, client.left_machine)
@@ -431,7 +435,8 @@ def _produce(
             return _review(client.model_id, False)
         stored, model = answered
         _refuse_alias(model)
-        _save_answers(conn, thread_pk, model, stored)
+        if keep:
+            _save_answers(conn, thread_pk, model, stored)
     return _draft(stored, model, client.left_machine)
 
 

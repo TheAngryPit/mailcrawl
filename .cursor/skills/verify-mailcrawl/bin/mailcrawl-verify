@@ -346,7 +346,7 @@ try:
     if body != "This body is fake fixture text.":
         sys.exit("cleaned body is not the kept sentence")
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version != 14:
+    if version != 15:
         sys.exit(f"user_version {version}")
     thread_ids = [row[0] for row in conn.execute("SELECT gmail_thread_id FROM threads ORDER BY change_seq")]
     keys = [row.get("thread_key") for row in listed.get("threads") or []]
