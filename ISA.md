@@ -121,7 +121,7 @@ Why: agents read the archive without touching the mailbox.
 Reach: `mailcrawl threads --changed-since` and `mailcrawl thread --id`, then a read-only MCP.
 
 - [ ] ISC-20: Thread read output validates against Knowledge `gmail-normalize` message shape
-- [x] ISC-21: Changed-since listing returns threads oldest change first
+- [x] ISC-21: Changed-since listing returns threads oldest change first (commit 6749609; `tests/test_changed_since.py`, live v13 → v14 run 2026-12-08)
 - [ ] ISC-22: Read-only MCP exposes search and thread read only
 
 ### F6 · Knowledge scribe source
