@@ -12,6 +12,7 @@ from pathlib import Path
 from mailcrawl.cli import main
 from mailcrawl.contract import CONTRACT_V0
 from mailcrawl.ingest import import_gog_export
+from mailcrawl.mcp import serve
 from mailcrawl.schema import USER_VERSION
 from mailcrawl.store import connect, init_account
 from tests.legacy import make_legacy, open_in_pairs
@@ -55,18 +56,27 @@ class TextRuleTest(unittest.TestCase):
         [row], _code, _warning = self._thread_cli()
         self.assertEqual(row["payload"]["content"], "Sounds good, see you there.")
 
-    def test_thread_warns_about_rows_an_older_rule_stored_and_keeps_their_rows(self) -> None:
+    def test_thread_and_mcp_warn_about_rows_an_older_rule_stored_and_keep_their_rows(self) -> None:
         mbox = self._older_archive()
+        [served] = self._mcp_thread()
         rows, code, warning = self._thread_cli()
+        self.assertEqual(served["structuredContent"]["rows"], rows)
+        self.assertEqual(served["structuredContent"]["older_rule_messages"], 1)
         self.assertEqual(code, 4)
+        self.assertEqual(len(served["content"]), 2)
+        self.assertIn("older text rule", served["content"][1]["text"])
         self.assertIn("older text rule", warning)
         self.assertIn("same message bytes", warning)
         self.assertIn("mailcrawl fetch", warning)
 
         self._cli(["import", "mbox", str(mbox), "--alias", "personal"])
 
+        [served] = self._mcp_thread()
         rows, code, warning = self._thread_cli()
+        self.assertEqual(served["structuredContent"]["rows"], rows)
+        self.assertEqual(served["structuredContent"]["older_rule_messages"], 0)
         self.assertEqual(code, 0)
+        self.assertEqual(len(served["content"]), 1)
         self.assertEqual(warning, "")
 
     def test_a_draft_an_older_rule_stored_does_not_mark_the_thread_stale(self) -> None:
@@ -81,11 +91,13 @@ class TextRuleTest(unittest.TestCase):
         finally:
             raw.close()
 
+        [served] = self._mcp_thread()
         rows, code, warning = self._thread_cli()
 
         self.assertEqual([row["payload"]["content"] for row in rows], ["Sounds good, see you there."])
         self.assertEqual(code, 0)
         self.assertEqual(warning, "")
+        self.assertEqual(served["structuredContent"]["older_rule_messages"], 0)
 
     def test_only_the_source_that_stored_a_row_refreshes_it_as_the_warning_says(self) -> None:
         self._cli(["init", "--account", "personal", "--email", "ada@example.com"])
@@ -150,6 +162,12 @@ class TextRuleTest(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             code = main(["--home", str(self.home), "--config", str(self.home / "config.toml"), "thread", "--account", "personal", "--id", THREAD])
         return [json.loads(line) for line in out.getvalue().splitlines() if line.strip()], code, err.getvalue()
+
+    def _mcp_thread(self) -> list[dict]:
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "thread", "arguments": {"account": "personal", "id": THREAD}}}
+        stdout = io.StringIO()
+        serve(io.StringIO(json.dumps(request) + "\n"), stdout, home=str(self.home), config=str(self.home / "config.toml"))
+        return [json.loads(line)["result"] for line in stdout.getvalue().splitlines()]
 
     def test_v15_archive_gains_the_rule_column_in_place(self) -> None:
         init_account(self.home, "personal", "ada@example.com")
