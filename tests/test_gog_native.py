@@ -111,12 +111,13 @@ class NativeImportTest(unittest.TestCase):
 
             html = conn.execute(
                 """
-                SELECT body_text, to_hdr, gmail_history_id, in_reply_to
+                SELECT body_text, body_text_raw, to_hdr, gmail_history_id, in_reply_to
                 FROM messages WHERE gmail_message_id = 'msg-html'
                 """
             ).fetchone()
             self.assertIn("boletim", html["body_text"])
-            self.assertIn("citação fica", html["body_text"])
+            self.assertNotIn("citação fica", html["body_text"])
+            self.assertIn("> citação fica", html["body_text_raw"])
             self.assertEqual(html["to_hdr"], "Ada Fixture <ada@example.com>")
             self.assertIsNone(html["gmail_history_id"])
             self.assertEqual(html["in_reply_to"], "<msg-plain@example.com>")

@@ -25,8 +25,9 @@ from mailcrawl.contract import (
 from mailcrawl.gognative import load_labels, load_native
 from mailcrawl.mbox import PROVISIONAL, RAW_PATH, MboxSource, Refused
 from mailcrawl.paths import UsageError
+from mailcrawl.schema import TEXT_RULE
 from mailcrawl.taxonomy import axis_of, generic_category, load_taxonomy
-from mailcrawl.store import index_message
+from mailcrawl.store import index_message, rederive_text
 from mailcrawl.owner import classify_from_me
 from mailcrawl.takeout_labels import checked_label_map
 from mailcrawl.takeout_repair import repair_takeout
@@ -143,8 +144,8 @@ def import_mbox(
         seed,
         label_map=mapping,
         stored=lambda key: conn.execute(
-            "SELECT 1 FROM messages WHERE account_id = ? AND gmail_message_id = ?",
-            (account_id, key),
+            "SELECT 1 FROM messages WHERE account_id = ? AND gmail_message_id = ? AND text_rule = ?",
+            (account_id, key, TEXT_RULE),
         ).fetchone()
         is not None,
     )
@@ -451,9 +452,9 @@ def _upsert_message(
           account_id, gmail_message_id, thread_pk, gmail_history_id, internal_date,
           rfc822_message_id, in_reply_to, references_hdr, sender_id,
           from_hdr, to_hdr, cc_hdr, bcc_hdr, reply_to_hdr,
-          subject, snippet, body_text_raw, body_text, size_bytes, is_from_me, from_me_origin, date_trusted,
+          subject, snippet, body_text_raw, body_text, text_rule, size_bytes, is_from_me, from_me_origin, date_trusted,
           raw_path, raw_sha256, raw_json, auth_results, provenance_hash, imported_at, door
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(account_id, gmail_message_id) DO NOTHING
         RETURNING msg_pk
         """,
@@ -476,6 +477,7 @@ def _upsert_message(
             message.snippet,
             raw_body,
             cleaned,
+            TEXT_RULE,
             message.size_bytes,
             is_from_me,
             from_me_origin,
@@ -512,6 +514,8 @@ def _upsert_message(
     else:
         return "conflict", kept_sha
     msg_pk = int(existing["msg_pk"])
+    if outcome == "dup":
+        rederive_text(conn, msg_pk, message.body_text)
     if source == "mbox":
         conn.execute(
             """

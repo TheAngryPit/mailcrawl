@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 """SQLite tables for one account archive."""
 
-USER_VERSION = 15
+USER_VERSION = 16
+TEXT_RULE = 1
 
 RETENTION_MS = 30 * 86_400 * 1000
 
@@ -114,6 +115,7 @@ CREATE TABLE IF NOT EXISTS messages (
   snippet TEXT,
   body_text_raw TEXT,
   body_text TEXT,
+  text_rule INTEGER,
   lang TEXT,
   size_bytes INTEGER,
   is_from_me INTEGER NOT NULL DEFAULT 0,
