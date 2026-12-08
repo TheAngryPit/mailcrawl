@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """SQLite tables for one account archive."""
 
-USER_VERSION = 13
+USER_VERSION = 14
 
 TABLES = (
     "accounts",
@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS threads (
   has_human_participant INTEGER,
   subject_norm TEXT,
   image_only INTEGER NOT NULL DEFAULT 0,
+  change_seq INTEGER,
   UNIQUE (account_id, gmail_thread_id)
 );
 
@@ -350,4 +351,22 @@ WHEN {_KEY_SHAPE}
 BEGIN SELECT RAISE(ABORT, 'malformed archive key'); END;
 """
 
-SCHEMA_SQL = _SCHEMA_PREFIX + DOOR_SQL + KEY_SQL + V2_TABLES_SQL + FTS_SQL + TRIGRAM_SQL + JEV_SQL
+_NEXT_CHANGE = "(SELECT coalesce(max(change_seq), 0) + 1 FROM threads)"
+
+CHANGE_SQL = f"""
+CREATE UNIQUE INDEX IF NOT EXISTS thread_change ON threads(change_seq);
+CREATE TRIGGER IF NOT EXISTS threads_change_on_insert
+AFTER INSERT ON messages
+BEGIN
+  UPDATE threads SET change_seq = {_NEXT_CHANGE} WHERE thread_pk = NEW.thread_pk;
+END;
+CREATE TRIGGER IF NOT EXISTS threads_change_on_move
+AFTER UPDATE OF thread_pk ON messages
+WHEN OLD.thread_pk IS NOT NEW.thread_pk
+BEGIN
+  UPDATE threads SET change_seq = {_NEXT_CHANGE} WHERE thread_pk = OLD.thread_pk;
+  UPDATE threads SET change_seq = {_NEXT_CHANGE} WHERE thread_pk = NEW.thread_pk;
+END;
+"""
+
+SCHEMA_SQL = _SCHEMA_PREFIX + DOOR_SQL + KEY_SQL + CHANGE_SQL + V2_TABLES_SQL + FTS_SQL + TRIGRAM_SQL + JEV_SQL

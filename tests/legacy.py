@@ -32,6 +32,12 @@ def open_in_pairs(source: Path, work: Path, pairs: int = 12) -> tuple[list[tuple
         homes.append(home / source.name)
     return failures, homes
 
+_V14 = (
+    "DROP TRIGGER IF EXISTS threads_change_on_insert",
+    "DROP TRIGGER IF EXISTS threads_change_on_move",
+    "DROP INDEX IF EXISTS thread_change",
+    "ALTER TABLE threads DROP COLUMN change_seq",
+)
 _V13 = (
     "DROP TRIGGER IF EXISTS messages_key_shape",
     "DROP TRIGGER IF EXISTS messages_key_fill",
@@ -47,16 +53,17 @@ _V12 = (
 
 
 def make_legacy(db: Path, version: int, gmail_ids: tuple[str, ...] = ("m1", "m2")) -> None:
-    if version not in (11, 12):
+    if version not in (11, 12, 13):
         raise ValueError(f"no legacy shape for user_version {version}")
     conn = sqlite3.connect(db)
     try:
-        for statement in _V13 + (_V12 if version == 11 else ()):
+        dropped = _V14 + (() if version == 13 else _V13) + (_V12 if version == 11 else ())
+        for statement in dropped:
             conn.execute(statement)
         conn.execute(f"PRAGMA user_version = {version}")
         conn.execute("INSERT INTO threads(account_id, gmail_thread_id) VALUES (1, 't1')")
-        door = ", door" if version == 12 else ""
-        value = ", 'owner-export'" if version == 12 else ""
+        door = ", door" if version >= 12 else ""
+        value = ", 'owner-export'" if version >= 12 else ""
         for gmail_id in gmail_ids:
             conn.execute(
                 f"""

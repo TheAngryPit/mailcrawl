@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mailcrawl.clock import as_of
 from mailcrawl.paths import UsageError, canonical_alias, ensure_private_directory, refuse_protected_path
-from mailcrawl.schema import DOOR_SQL, FTS_SQL, JEV_SQL, KEY_SQL, SCHEMA_SQL, TRIGRAM_SQL, USER_VERSION, V2_TABLES_SQL
+from mailcrawl.schema import CHANGE_SQL, DOOR_SQL, FTS_SQL, JEV_SQL, KEY_SQL, SCHEMA_SQL, TRIGRAM_SQL, USER_VERSION, V2_TABLES_SQL
 from mailcrawl.takeout_repair import repair_takeout
 from mailcrawl.textnorm import clean_body
 from mailcrawl.threads import mark_image_only
@@ -76,6 +76,9 @@ def migrate(conn: sqlite3.Connection) -> None:
         version = 12
     if version == 12:
         _migrate_v12(conn)
+        version = 13
+    if version == 13:
+        _migrate_v13(conn)
         return
     raise UnsupportedSchema(f"user_version {version}")
 
@@ -354,6 +357,32 @@ def _migrate_v12(conn: sqlite3.Connection) -> None:
             """
         )
         _execute_statements(conn, KEY_SQL)
+    conn.execute("PRAGMA user_version = 13")
+    conn.commit()
+
+
+def _migrate_v13(conn: sqlite3.Connection) -> None:
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    if int(conn.execute("PRAGMA user_version").fetchone()[0]) != 13:
+        conn.rollback()
+        return
+    names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if {"threads", "messages"} <= names:
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(threads)")}
+        if "change_seq" not in columns:
+            conn.execute("ALTER TABLE threads ADD COLUMN change_seq INTEGER")
+        stamped = "imported_at" in {str(row[1]) for row in conn.execute("PRAGMA table_info(messages)")}
+        latest = "(SELECT max(imported_at) FROM messages WHERE messages.thread_pk = threads.thread_pk), " if stamped else ""
+        ordered = conn.execute(
+            f"SELECT thread_pk FROM threads WHERE change_seq IS NULL ORDER BY {latest}thread_pk"
+        ).fetchall()
+        start = int(conn.execute("SELECT coalesce(max(change_seq), 0) FROM threads").fetchone()[0])
+        conn.executemany(
+            "UPDATE threads SET change_seq = ? WHERE thread_pk = ?",
+            [(start + offset, int(row[0])) for offset, row in enumerate(ordered, 1)],
+        )
+        _execute_statements(conn, CHANGE_SQL)
     conn.execute(f"PRAGMA user_version = {USER_VERSION}")
     conn.commit()
 
