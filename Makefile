@@ -14,7 +14,7 @@ help:
 		'  check  Run unit tests, those drives and the repo hygiene gate.'
 
 test:
-	python3 -m unittest discover -s tests -v
+	scripts/config-guard.sh python3 -m unittest discover -s tests -v
 
 drives:
 	@export REPO_ROOT="$(CURDIR)" RUN_ID=make-$$$$ EVIDENCE_DIR="$$(mktemp -d)"; \

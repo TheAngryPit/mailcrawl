@@ -100,7 +100,7 @@ class ArchiveKeyTest(unittest.TestCase):
     def _json(self, args: list[str]) -> dict[str, object]:
         buf = io.StringIO()
         with redirect_stdout(buf):
-            code = main(["--json", "--home", str(self.home), *args])
+            code = main(["--json", "--home", str(self.home), "--config", str(self.home / "config.toml"), *args])
         doc = json.loads(buf.getvalue())
         self.assertEqual(code, 0, doc)
         return doc
