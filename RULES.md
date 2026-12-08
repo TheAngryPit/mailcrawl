@@ -1,6 +1,6 @@
 # Rules and what enforces them
 
-A rule lives at the highest level that holds it: architecture first, then types, then a lint or CI check whose error names the fix, then a test. Prose is last. Locally, `make check` runs the unit tests and `scripts/hygiene.sh`. CI runs `.github/workflows/check.yml` and `verification.yml`.
+A rule lives at the highest level that holds it: architecture first, then types, then a lint or CI check whose error names the fix, then a test. Prose is last. Locally, `make check` runs the unit tests, the verify drives whose fixtures write raw SQL (`make drives`) and `scripts/hygiene.sh`. CI runs `.github/workflows/check.yml` and `verification.yml`.
 
 ## Rules
 
@@ -19,6 +19,7 @@ A rule lives at the highest level that holds it: architecture first, then types,
 | R11 | A migration step from v11 on takes the write lock and re-reads `user_version` before it changes the schema. | Tests: `test_two_commands_opening_a_v11_archive_together_both_succeed` `..._v12_...` and `..._v13_...`, 12 pairs of real CLI processes each | Aegis's review of PR #70: two `stats` commands on a v11 archive failed in 5 of 12 pairs. Steps v1 to v10 have no lock yet, and only archives older than v11 reach them |
 | R12 | A thread gets the next change number whenever a message is added to it, moved into or out of it, or has a readable field change value. | Schema: unique index `thread_change` and triggers `threads_change_on_insert`, `threads_change_on_move` and `threads_change_on_edit` (its columns are `schema.READ_COLUMNS`) in `mailcrawl/schema.py`. Tests: `tests/test_changed_since.py` | `test_listing_follows_imports_oldest_change_first` failed before the triggers existed (`no such column: change_seq`). Aegis then found a gog reimport that corrects a date left the cursor behind; `test_a_reimport_that_corrects_a_date_is_a_change` failed (0 threads listed) before `threads_change_on_edit` |
 | R13 | Derived rows of a thread with an agent-fetch message are unreadable 30 days after its oldest arrival. | Schema: triggers `threads_expiry_on_insert` and `threads_expiry_on_change` stamp `derived_expires_at_ms`. Architecture: `store.connect` purges before returning; `store.derived_expired` is the one check the read-only review reader and the Jev writers ask before reading or storing a thread's rows. Clock: `clock.now_ms`. Tests: `tests/test_retention.py` | `test_expired_agent_fetch_rows_are_gone_on_the_next_open` failed before the purge existed; the review, battery and rerank tests in the same file failed at `713513b` (Aegis findings). Vector rows are not covered yet |
+| R14 | A schema change cannot land while a verify drive whose fixtures write raw SQL is broken. | Check: `make check` runs `make drives` (`rules-v0`, `stats-dry-run` and the five wheel scenarios), locally and twice in CI, pinned to the checkout it runs in with its own evidence directory; its error names the evidence and the rerun command | #71, whose intake door broke the wheel fixtures and the `rules-v0` and `stats-dry-run` fixtures in `mailcrawl-verify`; both fail `make drives` at their old content |
 
 ## Rules proposed by ADR 0001 and 0002, not enforced yet
 
@@ -42,4 +43,3 @@ An exception carries a reason, an expiry and a human's approval.
 Failures seen once. The second time, the failure gets a check and moves up into Rules.
 
 - The GitHub repository description promised more than existed (a "read-only MCP" and "all your Gmail") while the MCP was a later phase. Seen 2026-12-07.
-- A schema change (the intake door, #71) broke four verify-skill drives (`wheel-rules-jev`, `revive-hold`, `closure-stays-queued`, `time-closure-review`) because their fixtures write messages with raw SQL, and neither `make check` nor CI runs those drives. Seen 2026-12-08.
