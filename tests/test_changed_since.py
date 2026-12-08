@@ -99,7 +99,7 @@ class ChangedSinceTest(unittest.TestCase):
         for extra in (["--changed-since", "-1"], ["--changed-since", "0", "--limit", "0"]):
             buf = io.StringIO()
             with redirect_stdout(buf):
-                code = main(["--json", "--home", str(self.home), "threads", "--account", "personal", *extra])
+                code = main(["--json", "--home", str(self.home), "--config", str(self.home / "config.toml"), "threads", "--account", "personal", *extra])
             self.assertNotEqual(code, 0)
             self.assertEqual(json.loads(buf.getvalue())["error"], "usage")
 
@@ -145,7 +145,7 @@ class ChangedSinceTest(unittest.TestCase):
     def _json(self, args: list[str]) -> dict:
         buf = io.StringIO()
         with redirect_stdout(buf):
-            code = main(["--json", "--home", str(self.home), *args])
+            code = main(["--json", "--home", str(self.home), "--config", str(self.home / "config.toml"), *args])
         doc = json.loads(buf.getvalue())
         self.assertEqual(code, 0, doc)
         return doc
