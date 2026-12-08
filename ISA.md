@@ -61,7 +61,7 @@ The owner asks an agent "what did I promise the town hall in October?" and gets 
 ## Constraints
 
 - No credentials in mailcrawl, ever (ADR 0002).
-- Agent fetch for Google Workspace uses Google's MCP server or `gwscli` (ADR 0001).
+- mailcrawl never calls a Google REST endpoint itself. Agent fetch for Google Workspace reads through Executor's Google app until 1 February 2027 and through Google's MCP server or `gwscli` from then on (ADR 0001, ISC-25).
 - Python stays the language until the archive contract settles; the planned Go port comes after.
 
 ## Features
@@ -105,6 +105,7 @@ Reach: a `mailcrawl fetch` command that calls one Executor app.
 - [ ] ISC-14: An unrecognised Executor payload exits with `unsupported_schema`
 - [ ] ISC-15: Anti: agent fetch never calls a Google REST endpoint directly
 - [ ] ISC-16: Intake module is the only module that reaches Executor
+- [ ] ISC-25: From 1 February 2027, Workspace agent fetch reads through Google's MCP server or `gwscli`, never REST
 
 ### F4 · Derived-data retention
 
@@ -135,7 +136,6 @@ Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of 
 
 - fog: does the AI Tools Addendum treat a personal local archive as a GWS access tool — needs the owner's call or legal advice
 - fog: what Microsoft and other providers require of agents reading mail — needs a provider survey before the second provider
-- fog: whether agent fetch uses Google's MCP through Executor or `gwscli` — needs a prototype of each on one account
 - fog: whether the reader for the scribe ships upstream in OpenClaw or as our own skill — needs the owner's call after a local run
 
 ## Test Strategy
@@ -182,3 +182,4 @@ teardown: rm -rf "$ARCHIVE"
 - 2026-12-08: the owner settled F4's fog: "sim, conta à hora em ms", meaning the 30 days count from arrival, kept in milliseconds. A trigger stamps a thread's `derived_expires_at_ms` as its oldest agent-fetch `imported_at` × 1000 plus 30 days, so a thread with any agent-fetch message follows the stricter rule (ADR 0001). Every `connect()` deletes the derived rows of expired threads. A read-only reader (the review queue) hides them, and the Jev battery and search reranker store nothing for an expired thread, (Aegis review of slice 1 found all three). Round 2 found that the per-query `any-answers` row, stored under `thread_pk` 0 while every thread was young, outlived their expiry; nothing reads it, so it is no longer stored. Derived rows are embeddings and stored model answers (`jev_answers`, `jev_rerank`), which the addendum names; `decisions` are the owner's triage state and stay. Slice 1 covers the Jev tables. Vectors need `sqlite-vec` loaded, so their purge goes in `require_vec`, the one place vectors are opened, as slice 2; ISC-17 and ISC-19 tick after it. Arrival precision is the importer's second, so the ms stamp is exact but no finer than that. A message seen through both doors keeps the door it arrived with first; lifting the rule when an owner-export copy exists belongs to F3, which writes the first agent-fetch row.
 - 2026-12-08: the owner asked to push mailcrawl as far as possible today and to install what is needed, so `sqlite-vec` and `pillow` went into the repo's ignored `.venv` (the heavy embedding models did not). With them the vector tests run instead of skipping. Slice 2 deletes the `vec_classification`, `vec_search` and `vec_image` rows of expired threads in `require_vec`, and `embed` checks `derived_expired` once per thread before storing anything, so every vector writer goes through that one gate. CI still has no `sqlite-vec`, so the two new tests skip there and run only where the `vectors` extra is installed.
 - 2026-12-08: tests that call the CLI with `--home` alone wrote synthetic accounts into the owner's real `config.toml`, because `--config` defaults there. Seen in three test files on `main` and again in two branches, so it earned a check: `make test` runs under `scripts/config-guard.sh`, which fails if a run changed or created that file (R17). Under a fake home the guard failed at `b2c2948` and passes once those calls pass `--config`. Aegis's first review found that restoring the file could overwrite a change another process made during the run, and that a failed copy left it empty; the guard now never writes the file, and keeps the earlier content in a temp copy it names. Round 2 found that a write between the hash and the copy could make that copy newer than the hash, and that an unreadable file read as a change; the guard now hashes its own copy, and an unreadable file gets its own message.
+- 2026-12-08: agent fetch through Executor's Google app reads Gmail over REST, which ADR 0001 forbade for Workspace. ADR 0001 now carries a dated exception until 1 February 2027, when the addendum applies, and ISC-25 holds the move to Google's MCP server or `gwscli` before that date. The move waits because the Gmail MCP server returns no raw MIME for messages with attachments. The constraint here, CONTEXT and proposed rule P3 state the same dated rule, and the settled fog is gone.

@@ -27,7 +27,7 @@ Writes to a provider (labels, archive, send) are not mailcrawl's job. They belon
 There are two doors, and the rules differ by door. See `docs/adr/0001-two-intake-doors.md`.
 
 - **Owner export.** The owner exports their own mail (Google Takeout mbox, `gog backup export`, later Outlook PST or IMAP dumps) and points mailcrawl at the file. No API access happens inside mailcrawl. The Takeout importer computes a SHA-256 fingerprint of the [normalized message bytes](docs/SPEC.md#41-takeout-mbox-import), excluding the mbox framing.
-- **Agent fetch.** An agent pulls mail through Executor, which holds the account and the approvals (`docs/adr/0002-executor-as-source-layer.md`). For Google Workspace this must go through Google's Workspace MCP servers or `gwscli`, and Google's AI Tools Addendum applies: derived data such as embeddings and memory indexes may not be kept more than 30 days.
+- **Agent fetch.** An agent pulls mail through Executor, which holds the account (`docs/adr/0002-executor-as-source-layer.md`). mailcrawl never calls a Google endpoint itself. Until 1 February 2027, Executor's Google app reads Gmail over REST on its behalf under a dated exception in ADR 0001; from that date Google Workspace must go through Google's Workspace MCP servers or `gwscli` (ADR 0001, ISC-25). Google's AI Tools Addendum applies: derived data such as embeddings and memory indexes may not be kept more than 30 days.
 
 ## Google Workspace terms (checked 2026-12-07)
 
