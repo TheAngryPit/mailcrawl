@@ -433,6 +433,14 @@ def purge_expired(conn: sqlite3.Connection, now_ms: int) -> int:
     return removed
 
 
+def derived_expired(conn: sqlite3.Connection, thread_pk: int, at_ms: int) -> bool:
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(threads)")}
+    if "derived_expires_at_ms" not in columns:
+        return False
+    row = conn.execute("SELECT derived_expires_at_ms FROM threads WHERE thread_pk = ?", (thread_pk,)).fetchone()
+    return row is not None and row[0] is not None and int(row[0]) <= at_ms
+
+
 def index_message(
     conn: sqlite3.Connection,
     msg_pk: int,

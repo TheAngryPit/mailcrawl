@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: MIT
 """Derived rows from agent-fetch messages expire 30 days after arrival; owner-export rows never do (ADR 0001, ISC-17 to ISC-19)."""
 
+import json
 import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 
+from mailcrawl.cli import main
+from mailcrawl.jev import FakeJev, jev_decide
 from mailcrawl.schema import RETENTION_MS, USER_VERSION
-from mailcrawl.store import connect, init_account
+from mailcrawl.search import search_messages
+from mailcrawl.store import connect, index_message, init_account
 from tests.legacy import make_legacy, open_in_pairs
 
 DAY = 86_400
@@ -84,6 +90,71 @@ class RetentionTest(unittest.TestCase):
             finally:
                 conn.close()
             self.assertEqual(version, USER_VERSION)
+
+    def test_a_read_only_review_shows_no_answers_of_an_expired_thread(self) -> None:
+        for name, age in (("stale", 31), ("fresh", 29)):
+            self._thread(name, "agent-fetch", self.now - age * DAY)
+        raw = sqlite3.connect(self.db)
+        try:
+            raw.execute(
+                """
+                INSERT INTO decisions(thread_pk, next_state, lane, source, origin, source_detail, rules_version, evidence, created_at)
+                SELECT thread_pk, 'needs_review', 'imbox', 'rule', 'rule', 'synthetic', 'rules-v4', '[]', 1 FROM threads
+                """
+            )
+            raw.commit()
+        finally:
+            raw.close()
+        buf = StringIO()
+        with redirect_stdout(buf):
+            code = main(["--json", "--home", str(self.home), "review", "queue", "--account", "personal", "--all"])
+        self.assertEqual(code, 0, buf.getvalue())
+        shown = {item["thread_id"]: len(item["jev"]) for item in json.loads(buf.getvalue())["items"]}
+        self.assertEqual(shown, {"stale": 0, "fresh": 1})
+
+    def test_the_battery_stores_nothing_for_an_expired_thread(self) -> None:
+        stale = self._message("stale", self.now - 31 * DAY, "please reply shared token")
+        fresh = self._message("fresh", self.now - 29 * DAY, "please reply shared token")
+        conn = connect(self.db)
+        try:
+            for thread_pk in (stale, fresh):
+                self.assertIsNotNone(jev_decide(conn, thread_pk, FakeJev(), {"jev-battery": True}, self.now))
+            kept = {row[0] for row in conn.execute("SELECT DISTINCT thread_pk FROM jev_answers")}
+        finally:
+            conn.close()
+        self.assertEqual(kept, {fresh})
+
+    def test_search_stores_no_rerank_built_from_an_expired_thread(self) -> None:
+        self._message("stale", self.now - 31 * DAY, "shared token answers-query")
+        fresh = self._message("fresh", self.now - 29 * DAY, "shared token")
+        conn = connect(self.db)
+        try:
+            flags = {"search-reranker": True}
+            search_messages(conn, "shared", jev=FakeJev(), config=flags)
+            mixed = sorted(row[0] for row in conn.execute("SELECT thread_pk FROM jev_rerank"))
+            search_messages(conn, "fresh", jev=FakeJev(), config=flags)
+            alone = sorted(row[0] for row in conn.execute("SELECT thread_pk FROM jev_rerank WHERE query_text = 'fresh'"))
+        finally:
+            conn.close()
+        self.assertEqual(mixed, [fresh])
+        self.assertEqual(alone, [0, fresh])
+
+    def _message(self, name: str, arrived: int, body: str) -> int:
+        raw = sqlite3.connect(self.db)
+        try:
+            pk = raw.execute("INSERT INTO threads(account_id, gmail_thread_id, msg_count) VALUES (1, ?, 1) RETURNING thread_pk", (name,)).fetchone()[0]
+            msg = raw.execute(
+                """
+                INSERT INTO messages(account_id, gmail_message_id, thread_pk, internal_date, subject, body_text, raw_sha256, provenance_hash, imported_at, door)
+                VALUES (1, ?, ?, 1, ?, ?, 'raw', 'prov', ?, 'agent-fetch') RETURNING msg_pk
+                """,
+                (f"{name}-1", pk, name, f"{name} {body}", arrived),
+            ).fetchone()[0]
+            index_message(raw, msg, name, f"{name} {body}", "ada@example.com", "")
+            raw.commit()
+        finally:
+            raw.close()
+        return int(pk)
 
     def _thread(self, name: str, door: str, arrived: int) -> None:
         raw = sqlite3.connect(self.db)

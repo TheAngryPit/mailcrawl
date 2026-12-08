@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
+from mailcrawl.clock import now_ms
 from mailcrawl.configfile import DEFAULT_MAX_TOKENS
 from mailcrawl.contract import GMAIL_LABEL_SQL
 from mailcrawl.decisions import DecisionDraft, current_decision
@@ -21,6 +22,7 @@ from mailcrawl.inference import enabled_points, enter_model, invoke
 from mailcrawl.paths import UsageError
 from mailcrawl.reevaluate import revive_kind
 from mailcrawl.rules import supersede_current
+from mailcrawl.store import derived_expired
 from mailcrawl.threads import embeddable_image
 from mailcrawl.textnorm import parse_address
 from mailcrawl.timefacts import thread_time_facts
@@ -515,6 +517,8 @@ def _images(conn: sqlite3.Connection, thread_pk: int) -> tuple[str, ...]:
 
 
 def _jev(conn: sqlite3.Connection, thread_pk: int) -> tuple[dict[str, object], ...]:
+    if derived_expired(conn, thread_pk, now_ms()):
+        return ()
     rows = conn.execute(
         """
         SELECT question_id, kind, answer_json
