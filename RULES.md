@@ -41,3 +41,4 @@ An exception carries a reason, an expiry and a human's approval.
 Failures seen once. The second time, the failure gets a check and moves up into Rules.
 
 - The GitHub repository description promised more than existed (a "read-only MCP" and "all your Gmail") while the MCP was a later phase. Seen 2026-12-07.
+- A schema change (the intake door, #71) broke four verify-skill drives (`wheel-rules-jev`, `revive-hold`, `closure-stays-queued`, `time-closure-review`) because their fixtures write messages with raw SQL, and neither `make check` nor CI runs those drives. Seen 2026-12-08.

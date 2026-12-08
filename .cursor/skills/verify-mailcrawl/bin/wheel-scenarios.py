@@ -86,8 +86,8 @@ def seed_old_owner_thread(home: Path, account: str, thread_id: str) -> None:
                 """
                 INSERT INTO messages(
                   account_id, gmail_message_id, thread_pk, internal_date, from_hdr,
-                  subject, body_text, is_from_me, date_trusted, raw_sha256, provenance_hash, imported_at
-                ) VALUES (?, ?, ?, ?, ?, 'synthetic subject', ?, ?, 1, ?, 'prov', 1)
+                  subject, body_text, is_from_me, date_trusted, raw_sha256, provenance_hash, imported_at, door
+                ) VALUES (?, ?, ?, ?, ?, 'synthetic subject', ?, ?, 1, ?, 'prov', 1, 'owner-export')
                 """,
                 (
                     account_id,
@@ -305,8 +305,8 @@ def _untrusted_after_revive(home: Path) -> None:
             """
             INSERT INTO messages(
               account_id, gmail_message_id, thread_pk, internal_date, from_hdr,
-              subject, body_text, is_from_me, date_trusted, raw_sha256, provenance_hash, imported_at
-            ) VALUES (?, 'm-untrusted', ?, ?, 'Bao Fixture <bao@example.com>', 'synthetic subject', 'hello again', 0, 0, 'sha-untrusted', 'prov', ?)
+              subject, body_text, is_from_me, date_trusted, raw_sha256, provenance_hash, imported_at, door
+            ) VALUES (?, 'm-untrusted', ?, ?, 'Bao Fixture <bao@example.com>', 'synthetic subject', 'hello again', 0, 0, 'sha-untrusted', 'prov', ?, 'owner-export')
             """,
             (account, thread_pk, calendar.timegm((1999, 1, 1, 0, 0, 0)), AS_OF + 60),
         )
