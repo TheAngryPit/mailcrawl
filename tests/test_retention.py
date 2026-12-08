@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Derived rows from agent-fetch messages expire 30 days after arrival; owner-export rows never do (ADR 0001, ISC-17 to ISC-19)."""
 
+import importlib.util
 import json
 import sqlite3
 import tempfile
@@ -15,6 +16,7 @@ from mailcrawl.jev import FakeJev, jev_decide
 from mailcrawl.schema import RETENTION_MS, USER_VERSION
 from mailcrawl.search import search_messages
 from mailcrawl.store import connect, index_message, init_account
+from mailcrawl.vectors import FakeEmbedder, embed_threads, require_vec
 from tests.legacy import make_legacy, open_in_pairs
 
 DAY = 86_400
@@ -138,6 +140,42 @@ class RetentionTest(unittest.TestCase):
             conn.close()
         self.assertEqual(mixed, [fresh])
         self.assertEqual(alone, [fresh])
+
+    @unittest.skipUnless(importlib.util.find_spec("sqlite_vec") is not None, "sqlite-vec is not installed")
+    def test_opening_vectors_drops_the_vectors_of_an_expired_thread(self) -> None:
+        stale = self._message("stale", self.now - 29 * DAY, "shared token")
+        fresh = self._message("fresh", self.now - 29 * DAY, "shared token")
+        conn = connect(self.db)
+        try:
+            self.assertEqual(embed_threads(conn, FakeEmbedder(), {"embeddings": True}), 2)
+        finally:
+            conn.close()
+        raw = sqlite3.connect(self.db)
+        try:
+            raw.execute("UPDATE threads SET derived_expires_at_ms = ? WHERE thread_pk = ?", ((self.now - DAY) * 1000, stale))
+            raw.commit()
+        finally:
+            raw.close()
+        conn = connect(self.db)
+        try:
+            require_vec(conn)
+            kept = {table: {row[0] for row in conn.execute(f"SELECT thread_pk FROM {table}")} for table in ("vec_classification", "vec_search")}
+        finally:
+            conn.close()
+        self.assertEqual(kept, {"vec_classification": {fresh}, "vec_search": {fresh}})
+
+    @unittest.skipUnless(importlib.util.find_spec("sqlite_vec") is not None, "sqlite-vec is not installed")
+    def test_embedding_stores_no_vector_for_an_expired_thread(self) -> None:
+        self._message("stale", self.now - 31 * DAY, "shared token")
+        fresh = self._message("fresh", self.now - 29 * DAY, "shared token")
+        conn = connect(self.db)
+        try:
+            written = embed_threads(conn, FakeEmbedder(), {"embeddings": True})
+            kept = {row[0] for row in conn.execute("SELECT thread_pk FROM vec_search")}
+        finally:
+            conn.close()
+        self.assertEqual(written, 1)
+        self.assertEqual(kept, {fresh})
 
     def _message(self, name: str, arrived: int, body: str) -> int:
         raw = sqlite3.connect(self.db)

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, Iterator
 
+from mailcrawl.clock import now_ms
 from mailcrawl.configfile import DEFAULT_BATCH_SIZE, DEFAULT_MAX_TOKENS
 from mailcrawl.runtime_limits import (
     MAX_CONTEXT_BYTES,
@@ -35,6 +36,7 @@ from mailcrawl.decisions import (
 from mailcrawl.inference import BoundaryError, enabled_points, enter_model, invoke
 from mailcrawl.reevaluate import revive_holds
 from mailcrawl.paths import UsageError
+from mailcrawl.store import derived_expired
 from mailcrawl.threads import image_gate, opened_limit_reason, pillow_limits
 from mailcrawl.timefacts import (
     TimePolicy,
@@ -409,6 +411,16 @@ def require_vec(conn: sqlite3.Connection) -> None:
     finally:
         conn.enable_load_extension(False)
     create_vec_tables(conn)
+    _purge_expired_vectors(conn, now_ms())
+
+
+def _purge_expired_vectors(conn: sqlite3.Connection, at_ms: int) -> None:
+    expired = "SELECT thread_pk FROM threads WHERE derived_expires_at_ms <= ?"
+    if conn.execute(expired + " LIMIT 1", (at_ms,)).fetchone() is None:
+        return
+    for table in (*_TABLE.values(), VEC_IMAGE):
+        conn.execute(f"DELETE FROM {table} WHERE thread_pk IN ({expired})", (at_ms,))
+    conn.commit()
 
 
 def _load_gemma(sentence_transformer, torch, requested: str = "auto"):
@@ -866,7 +878,10 @@ def _embed_group(
     grouped: list[tuple[int, str, str]],
 ) -> bool:
     wrote = False
+    moment = now_ms()
     for thread_pk, subject, body in grouped:
+        if derived_expired(conn, thread_pk, moment):
+            continue
         image_only = conn.execute(
             "SELECT image_only FROM threads WHERE thread_pk = ?", (thread_pk,),
         ).fetchone()
