@@ -213,7 +213,7 @@ class ImportFixtureTest(unittest.TestCase):
                     "example_label_ids": ["INBOX"],
                     "example_date": 1760054400,
                     "example_from": "Ada Fixture <ada@example.com>",
-                    "example_html": "<p>Linha html</p><blockquote>citação fica</blockquote>",
+                    "example_html": "<p>Linha html</p><blockquote>citação fica<blockquote>mais funda</blockquote></blockquote>",
                 }
             ],
         }
@@ -234,7 +234,9 @@ class ImportFixtureTest(unittest.TestCase):
             ).fetchone()
             self.assertIn("Linha html", body)
             self.assertNotIn("citação fica", body)
-            self.assertIn("> citação fica", raw)
+            self.assertIn("\n> citação fica\n", raw)
+            self.assertIn("\n> > mais funda", raw)
+            self.assertNotIn("mais funda", body)
         finally:
             conn.close()
 
