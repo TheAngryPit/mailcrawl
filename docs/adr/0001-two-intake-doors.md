@@ -13,7 +13,7 @@ So the same message can reach the archive under two different sets of rules, and
 mailcrawl has two intake doors, and every stored message records the door it first came through.
 
 1. **Owner export.** Files the owner exported themselves. mailcrawl makes no API call. Raw MIME is kept and hashed. Derived data from these messages has no retention cap from the addendum.
-2. **Agent fetch.** Messages an agent pulled through Executor (ADR 0002). For Google Workspace the source must be Google's MCP server or `gwscli`, never direct REST. Derived data built only from these messages is deleted after 30 days, and the deletion is enforced in code, not by a reminder. Provenance is the provider's message id plus a hash of the structured payload, because raw MIME is not always available.
+2. **Agent fetch.** Messages an agent pulled through Executor (ADR 0002). For Google Workspace the source must be Google's MCP server or `gwscli`, never direct REST, from 1 February 2027, when the addendum applies. Until then, the owner allowed (2026-12-08) Executor's Google app, which calls the Gmail REST API on mailcrawl's behalf; mailcrawl itself still calls no Google endpoint. Agent fetch moves to Google's MCP server or `gwscli` before that date. Today the Gmail MCP server returns no raw MIME for messages with attachments, which is why the move waits. Derived data built only from these messages is deleted after 30 days, and the deletion is enforced in code, not by a reminder. Provenance is the provider's message id plus a hash of the structured payload, because raw MIME is not always available.
 
 A message seen through both doors keeps its owner-export provenance. Its derived data follows the stricter rule until an owner-export copy of it exists.
 

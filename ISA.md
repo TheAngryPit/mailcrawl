@@ -61,7 +61,7 @@ The owner asks an agent "what did I promise the town hall in October?" and gets 
 ## Constraints
 
 - No credentials in mailcrawl, ever (ADR 0002).
-- Agent fetch for Google Workspace uses Google's MCP server or `gwscli` (ADR 0001).
+- mailcrawl never calls a Google REST endpoint itself. Agent fetch for Google Workspace reads through Executor's Google app until 1 February 2027 and through Google's MCP server or `gwscli` from then on (ADR 0001, ISC-25).
 - Python stays the language until the archive contract settles; the planned Go port comes after.
 
 ## Features
@@ -105,6 +105,7 @@ Reach: a `mailcrawl fetch` command that calls one Executor app.
 - [ ] ISC-14: An unrecognised Executor payload exits with `unsupported_schema`
 - [ ] ISC-15: Anti: agent fetch never calls a Google REST endpoint directly
 - [ ] ISC-16: Intake module is the only module that reaches Executor
+- [ ] ISC-25: From 1 February 2027, Workspace agent fetch reads through Google's MCP server or `gwscli`, never REST
 
 ### F4 · Derived-data retention
 
@@ -135,7 +136,6 @@ Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of 
 
 - fog: does the AI Tools Addendum treat a personal local archive as a GWS access tool — needs the owner's call or legal advice
 - fog: what Microsoft and other providers require of agents reading mail — needs a provider survey before the second provider
-- fog: whether agent fetch uses Google's MCP through Executor or `gwscli` — needs a prototype of each on one account
 - fog: whether the reader for the scribe ships upstream in OpenClaw or as our own skill — needs the owner's call after a local run
 
 ## Test Strategy
@@ -181,3 +181,4 @@ teardown: rm -rf "$ARCHIVE"
 - 2026-12-08: the owner asked for overnight work without him ("vou dormir preciso que trabalhes autonomo non stop com o plano") and allowed merges that pass our rules. F3 waits on its Executor fog and F4 on the fog above, so ISC-21 went next. The cursor is a change number, not a time: one import stamps many messages with the same second, so a time cursor would drop or repeat threads at a page boundary. Triggers on `messages` give a thread the next number when a message is added to it or moved into or out of it, so no writer can forget it. A label refresh is not a change yet; the thread reader (ISC-20) decides whether labels are part of what a consumer reads. Aegis's first review found a gog reimport that corrects a message's date left the cursor behind, which a real Takeout-then-gog owner hits; a third trigger now moves the thread whenever a readable message field changes value.
 - 2026-12-08: the owner settled F4's fog: "sim, conta à hora em ms", meaning the 30 days count from arrival, kept in milliseconds. A trigger stamps a thread's `derived_expires_at_ms` as its oldest agent-fetch `imported_at` × 1000 plus 30 days, so a thread with any agent-fetch message follows the stricter rule (ADR 0001). Every `connect()` deletes the derived rows of expired threads. A read-only reader (the review queue) hides them, and the Jev battery and search reranker store nothing for an expired thread, (Aegis review of slice 1 found all three). Round 2 found that the per-query `any-answers` row, stored under `thread_pk` 0 while every thread was young, outlived their expiry; nothing reads it, so it is no longer stored. Derived rows are embeddings and stored model answers (`jev_answers`, `jev_rerank`), which the addendum names; `decisions` are the owner's triage state and stay. Slice 1 covers the Jev tables. Vectors need `sqlite-vec` loaded, so their purge goes in `require_vec`, the one place vectors are opened, as slice 2; ISC-17 and ISC-19 tick after it. Arrival precision is the importer's second, so the ms stamp is exact but no finer than that. A message seen through both doors keeps the door it arrived with first; lifting the rule when an owner-export copy exists belongs to F3, which writes the first agent-fetch row.
 - 2026-12-08: the owner asked to push mailcrawl as far as possible today and to install what is needed, so `sqlite-vec` and `pillow` went into the repo's ignored `.venv` (the heavy embedding models did not). With them the vector tests run instead of skipping. Slice 2 deletes the `vec_classification`, `vec_search` and `vec_image` rows of expired threads in `require_vec`, and `embed` checks `derived_expired` once per thread before storing anything, so every vector writer goes through that one gate. CI still has no `sqlite-vec`, so the two new tests skip there and run only where the `vectors` extra is installed.
+- 2026-12-08: Aegis found that agent fetch through Executor's Google app reads Gmail over REST, which ADR 0001 forbids for Workspace. The owner allowed it until 1 February 2027, when the addendum applies ("Yes, until 1 Feb"); ADR 0001 now says so, and ISC-25 holds the move to Google's MCP server or `gwscli` before that date. The move waits because the Gmail MCP server returns no raw MIME for messages with attachments. Aegis's next round found that the constraint here, CONTEXT and proposed rule P3 still stated MCP or `gwscli` as an immediate rule; all three now say the same dated rule, and the settled fog is gone.

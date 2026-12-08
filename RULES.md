@@ -26,7 +26,7 @@ A rule lives at the highest level that holds it: architecture first, then types,
 | # | Rule | Planned enforcement |
 |---|---|---|
 | P2 | Derived data built only from agent-fetch messages is deleted after 30 days. | Test with an injected clock that runs expiry and reads the table back |
-| P3 | Agent fetch for Google Workspace uses Google's MCP server or `gwscli`, never direct REST. | Architecture: the intake module talks only to Executor; a boundary test refuses a Google REST host |
+| P3 | mailcrawl never calls a Google REST endpoint itself; from 1 February 2027, agent fetch for Google Workspace reads through Google's MCP server or `gwscli`, not Executor's REST app (ADR 0001). | Architecture: the intake module talks only to Executor; a boundary test refuses a Google REST host |
 | P4 | mailcrawl never stores, reads or logs a provider or Executor credential. | Test: a planted token in config or environment never appears in the archive or output |
 
 A proposed rule moves into Rules once its check exists and has been shown to fail on a planted violation.
