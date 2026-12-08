@@ -316,15 +316,18 @@ sys.exit(0 if ok else 1)
     return 1
   }
 
-  local quoted_out fake_out
+  local quoted_out fake_out threads_out
   quoted_out="$(mailcrawl_in "$home" --json search quoted --account personal)"
   fake_out="$(mailcrawl_in "$home" --json search fake --account personal)"
+  threads_out="$(mailcrawl_in "$home" --json threads --account personal --changed-since 0)"
   printf '%s\n' "$quoted_out"
   printf '%s\n' "$fake_out"
-  DB_PATH="$db" QUOTED_JSON="$quoted_out" FAKE_JSON="$fake_out" python3 - <<'PY' || {
+  printf '%s\n' "$threads_out"
+  DB_PATH="$db" QUOTED_JSON="$quoted_out" FAKE_JSON="$fake_out" THREADS_JSON="$threads_out" python3 - <<'PY' || {
 import json, os, sqlite3, sys
 quoted = json.loads(os.environ["QUOTED_JSON"])
 fake = json.loads(os.environ["FAKE_JSON"])
+listed = json.loads(os.environ["THREADS_JSON"])
 if quoted.get("hits"):
     sys.exit("quoted search returned hits")
 ids = [hit.get("gmail_message_id") for hit in fake.get("hits") or []]
@@ -343,8 +346,15 @@ try:
     if body != "This body is fake fixture text.":
         sys.exit("cleaned body is not the kept sentence")
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version != 13:
+    if version != 14:
         sys.exit(f"user_version {version}")
+    thread_ids = [row[0] for row in conn.execute("SELECT gmail_thread_id FROM threads ORDER BY change_seq")]
+    keys = [row.get("thread_key") for row in listed.get("threads") or []]
+    if keys != [f"gmail:personal/{tid}" for tid in thread_ids]:
+        sys.exit(f"threads --changed-since 0 listed {keys!r}")
+    changes = [row.get("change") for row in listed.get("threads") or []]
+    if changes != sorted(changes) or listed.get("next") != changes[-1]:
+        sys.exit(f"changes {changes!r} next {listed.get('next')!r}")
     doorless = conn.execute(
         "SELECT count(*) FROM messages WHERE door IS NOT 'owner-export'"
     ).fetchone()[0]

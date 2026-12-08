@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """SQLite tables for one account archive."""
 
-USER_VERSION = 13
+USER_VERSION = 14
 
 TABLES = (
     "accounts",
@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS threads (
   has_human_participant INTEGER,
   subject_norm TEXT,
   image_only INTEGER NOT NULL DEFAULT 0,
+  change_seq INTEGER,
   UNIQUE (account_id, gmail_thread_id)
 );
 
@@ -350,4 +351,37 @@ WHEN {_KEY_SHAPE}
 BEGIN SELECT RAISE(ABORT, 'malformed archive key'); END;
 """
 
-SCHEMA_SQL = _SCHEMA_PREFIX + DOOR_SQL + KEY_SQL + V2_TABLES_SQL + FTS_SQL + TRIGRAM_SQL + JEV_SQL
+_NEXT_CHANGE = "(SELECT coalesce(max(change_seq), 0) + 1 FROM threads)"
+
+READ_COLUMNS = (
+    "internal_date", "date_trusted", "rfc822_message_id", "in_reply_to", "references_hdr", "sender_id",
+    "from_hdr", "to_hdr", "cc_hdr", "bcc_hdr", "reply_to_hdr", "subject", "snippet", "body_text_raw",
+    "body_text", "lang", "size_bytes", "is_from_me", "from_me_origin", "raw_sha256", "raw_json",
+    "auth_results", "door",
+)
+
+_CONTENT_CHANGED = " OR ".join(f"OLD.{column} IS NOT NEW.{column}" for column in READ_COLUMNS)
+
+CHANGE_SQL = f"""
+CREATE UNIQUE INDEX IF NOT EXISTS thread_change ON threads(change_seq);
+CREATE TRIGGER IF NOT EXISTS threads_change_on_insert
+AFTER INSERT ON messages
+BEGIN
+  UPDATE threads SET change_seq = {_NEXT_CHANGE} WHERE thread_pk = NEW.thread_pk;
+END;
+CREATE TRIGGER IF NOT EXISTS threads_change_on_move
+AFTER UPDATE OF thread_pk ON messages
+WHEN OLD.thread_pk IS NOT NEW.thread_pk
+BEGIN
+  UPDATE threads SET change_seq = {_NEXT_CHANGE} WHERE thread_pk = OLD.thread_pk;
+  UPDATE threads SET change_seq = {_NEXT_CHANGE} WHERE thread_pk = NEW.thread_pk;
+END;
+CREATE TRIGGER IF NOT EXISTS threads_change_on_edit
+AFTER UPDATE ON messages
+WHEN OLD.thread_pk IS NEW.thread_pk AND ({_CONTENT_CHANGED})
+BEGIN
+  UPDATE threads SET change_seq = {_NEXT_CHANGE} WHERE thread_pk = NEW.thread_pk;
+END;
+"""
+
+SCHEMA_SQL = _SCHEMA_PREFIX + DOOR_SQL + KEY_SQL + CHANGE_SQL + V2_TABLES_SQL + FTS_SQL + TRIGRAM_SQL + JEV_SQL

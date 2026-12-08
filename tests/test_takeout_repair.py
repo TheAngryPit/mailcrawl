@@ -1264,6 +1264,7 @@ class SentPoisonTest(unittest.TestCase):
             conn.executescript(SCHEMA_SQL)
             conn.execute("PRAGMA foreign_keys = ON")
             if version == 7:
+                conn.execute("DROP TRIGGER IF EXISTS threads_change_on_edit")
                 conn.execute("ALTER TABLE messages DROP COLUMN date_trusted")
             conn.execute(f"PRAGMA user_version = {version}")
             conn.execute(
@@ -1367,6 +1368,7 @@ class SentPoisonTest(unittest.TestCase):
         try:
             conn.executescript(SCHEMA_SQL)
             conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("DROP TRIGGER IF EXISTS threads_change_on_edit")
             conn.execute("ALTER TABLE messages DROP COLUMN date_trusted")
             conn.execute("PRAGMA user_version = 7")
             conn.execute(
@@ -1492,6 +1494,7 @@ class SentPoisonTest(unittest.TestCase):
                 conn.executescript(SCHEMA_SQL)
                 conn.execute("PRAGMA foreign_keys = ON")
                 if version == 7:
+                    conn.execute("DROP TRIGGER IF EXISTS threads_change_on_edit")
                     conn.execute("ALTER TABLE messages DROP COLUMN date_trusted")
                 conn.execute(f"PRAGMA user_version = {version}")
                 conn.execute(
@@ -1665,6 +1668,7 @@ class SentPoisonTest(unittest.TestCase):
         try:
             conn.executescript(SCHEMA_SQL)
             conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("DROP TRIGGER IF EXISTS threads_change_on_edit")
             conn.execute("ALTER TABLE messages DROP COLUMN date_trusted")
             conn.execute("PRAGMA user_version = 7")
             conn.execute(

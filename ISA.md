@@ -1,11 +1,11 @@
 ---
 phase: climbing
-progress: 10/24
+progress: 11/24
 name: "mailcrawl"
 task: "Own every inbox locally, readable by any agent"
 slug: 20261207-mailcrawl
 started: 2026-12-07T23:30:00Z
-updated: 2026-12-08T00:19:16Z
+updated: 2026-12-08T00:29:22Z
 ---
 
 # mailcrawl
@@ -121,7 +121,7 @@ Why: agents read the archive without touching the mailbox.
 Reach: `mailcrawl threads --changed-since` and `mailcrawl thread --id`, then a read-only MCP.
 
 - [ ] ISC-20: Thread read output validates against Knowledge `gmail-normalize` message shape
-- [ ] ISC-21: Changed-since listing returns threads oldest change first
+- [x] ISC-21: Changed-since listing returns threads oldest change first (commit 6749609; `tests/test_changed_since.py`, live v13 → v14 run 2026-12-08)
 - [ ] ISC-22: Read-only MCP exposes search and thread read only
 
 ### F6 · Knowledge scribe source
@@ -137,6 +137,7 @@ Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of 
 - fog: what Microsoft and other providers require of agents reading mail — needs a provider survey before the second provider
 - fog: whether agent fetch uses Google's MCP through Executor or `gwscli` — needs a prototype of each on one account
 - fog: whether the reader for the scribe ships upstream in OpenClaw or as our own skill — needs the owner's call after a local run
+- fog: whether F4's 30 days count from when an agent-fetch message arrived or from when each derived row was made — needs the owner's call before F4 starts. Arrival is simpler and stricter, because an agent-fetch thread then never has embeddings after day 30. Derived-row age lets them be rebuilt, but every derived table then needs a timestamp, and `vec0` tables cannot add a column in place.
 
 ## Test Strategy
 
@@ -151,6 +152,7 @@ Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of 
 | ISC-10 | bash | empty, blank or unknown door refused on insert and update; both importers write `owner-export` | pass | `python3 -m unittest tests.test_intake_door` |
 | ISC-11 | bash | a v11 archive with rows migrates to v12, every row `owner-export`, also when two commands open it at once | pass | `python3 -m unittest tests.test_intake_door.IntakeDoorTest.test_v11_archive_rows_migrate_to_owner_export tests.test_intake_door.IntakeDoorTest.test_two_commands_opening_a_v11_archive_together_both_succeed` |
 | ISC-12 | bash | imports give every row `gmail:<alias>/<id>`, search returns it, a v12 archive gains keys in place, and an empty, malformed or duplicate key is refused | pass | `python3 -m unittest tests.test_archive_key` |
+| ISC-21 | bash | `threads --changed-since` lists every changed thread once, oldest change first; a reimport lists nothing; paging by one sees every thread once; a v13 archive gains change numbers in place, also when two commands open it at once | pass | `python3 -m unittest tests.test_changed_since` |
 
 ## Harness
 
@@ -175,3 +177,4 @@ teardown: rm -rf "$ARCHIVE"
 - 2026-12-07: the door has no default. Triggers refuse an empty or unknown door from any writer, so a forgotten door fails loudly. ISC-12 (provider-neutral key) waits for the first non-Gmail or agent-fetch row, which is when it is first needed.
 - 2026-12-07: Aegis's review found that two commands opening a v11 archive at once could both add the door column (5 of 12 pairs failed). The v11 step now takes the write lock and re-reads `user_version` under it (commit 9af77b6). The older steps (v1 to v10) have the same pattern without a lock. They are left alone because only archives older than v11 reach them, and they are named here as a known gap.
 - 2026-12-08: ISC-12 was built ahead of the first non-Gmail row, on the owner's go after #71 merged. The row's only identity is still `gmail_message_id`, so the database fills a missing key as `gmail:<alias>/<id>` (an `AFTER INSERT` trigger). The importers and test fixtures did not change. A future provider writes its own key, and the shape and uniqueness guards check it. The 49 Gmail-specific `gmail_message_id` uses stay, since they belong to the Gmail importers.
+- 2026-12-08: the owner asked for overnight work without him ("vou dormir preciso que trabalhes autonomo non stop com o plano") and allowed merges that pass our rules. F3 waits on its Executor fog and F4 on the fog above, so ISC-21 went next. The cursor is a change number, not a time: one import stamps many messages with the same second, so a time cursor would drop or repeat threads at a page boundary. Triggers on `messages` give a thread the next number when a message is added to it or moved into or out of it, so no writer can forget it. A label refresh is not a change yet; the thread reader (ISC-20) decides whether labels are part of what a consumer reads. Aegis's first review found a gog reimport that corrects a message's date left the cursor behind, which a real Takeout-then-gog owner hits; a third trigger now moves the thread whenever a readable message field changes value.
