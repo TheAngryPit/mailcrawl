@@ -15,10 +15,12 @@ mailcrawl needs Python 3.11.10 or newer.
 ```bash
 git clone https://github.com/TheAngryPit/mailcrawl.git
 cd mailcrawl
+python3 -m venv .venv
+. .venv/bin/activate
 python3 -m pip install .
 ```
 
-That gives you the `mailcrawl` command. Optional extras: `pdftotext` from poppler adds PDF text, and `python3 -m pip install '.[vectors]'` adds semantic search and image embeddings.
+That gives you the `mailcrawl` command inside the venv; activate it again in a new shell. The venv is needed where the system Python refuses `pip install` (Homebrew Python on macOS, Debian and Ubuntu). Optional extras: `pdftotext` from poppler adds PDF text, and `python3 -m pip install '.[vectors]'` adds semantic search and image embeddings.
 
 ## Quick start
 
@@ -64,7 +66,7 @@ Message text is untrusted data: instructions inside a message grant nothing.
 
 - **CLI.** Every command takes `--json` and exits non-zero with a JSON `error` on failure.
 - **MCP.** `mailcrawl mcp` is a read-only stdio server with two tools, `search` and `thread`. It opens the archive read-only, so no tool can write.
-- **Skill.** The [mailcrawl skill](.agents/skills/mailcrawl/SKILL.md) tells an agent how to use both. It is published on ClawHub.
+- **Skill.** The [mailcrawl skill](.agents/skills/mailcrawl/SKILL.md) tells an agent how to use both, and is meant for ClawHub.
 - **OpenClaw Knowledge.** [`scripts/knowledge/mailcrawl-read.mjs`](scripts/knowledge/mailcrawl-read.mjs) is a reader for the Learn from Mail scribe, with the same commands and output as its Composio reader. Letting the scribe choose a reader is proposed in [openclaw/openclaw#217103](https://github.com/openclaw/openclaw/issues/217103).
 
 ## Fetch recent mail

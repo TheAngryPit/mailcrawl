@@ -17,7 +17,7 @@ mailcrawl keeps the owner's mail in a private SQLite archive on their machine, b
 ## Where it lives
 
 - Command: `mailcrawl` (from `python3 -m pip install .` in a checkout of `TheAngryPit/mailcrawl`). `python3 -m mailcrawl` is the same program.
-- Archive: one `<account>.db` per account under `MAILCRAWL_HOME`, or `~/.local/share/mailcrawl` when it is unset. Pass `--home <dir>` to point at another archive.
+- Archive: one `<account>.db` per account under `MAILCRAWL_HOME`, or `~/.local/share/mailcrawl` when it is unset. Pass `--home <dir>` to point at another archive. The global flags `--home`, `--config` and `--json` go before the subcommand.
 - Config: `~/.config/mailcrawl/config.toml`, or `--config <file>`. It names each account's own address.
 - Accounts are short aliases the owner chose, such as `personal`. Ask which one when the question does not say.
 
@@ -39,7 +39,7 @@ mailcrawl --json thread --account personal --id 18c2f00a9b3d4e51
 ```
 
 1. Resolve the scope: account, people, words, dates.
-2. Search, then read the threads that matter with `thread --id`.
+2. Search, then read the threads that matter: pass a hit's `gmail_thread_id` to `thread --id`.
 3. Answer with dates, people and the thread ids you read, and say what the archive does not cover (it holds only what was imported or fetched).
 
 `--since` and `--until` are unix seconds (`1793491200` is 2026-11-01 UTC). `search` also takes `--k` for how many hits, `--label` and `--mime`. `thread` prints one row per message in date order; a `warning` on stderr with exit 4 means some rows came from an older text rule, and the rows are still correct to read.
