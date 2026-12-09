@@ -26,6 +26,12 @@ Apache-2.0 text for the rows that use it is https://www.apache.org/licenses/LICE
 
 Fedora records the Poppler expression on line 21 of https://src.fedoraproject.org/rpms/poppler/raw/rawhide/f/poppler.spec. `COPYING` is GPL version 2. `COPYING3` is GPL version 3. README-XPDF says the Xpdf parts are GPL v2 only, GPL v3 only, or GPL v2 or v3, and not any later version. mailcrawl only invokes the user's installed `pdftotext` as a subprocess. It does not link Poppler and it does not ship it.
 
+## Vendored test scripts
+
+`testdata/contracts/knowledge-4db56b1/` holds two scripts copied from `openclaw/openclaw` at commit `4db56b1021bcc7db6e78621ed8a50e0bdc99156c`, path `extensions/knowledge/skills/knowledge-source-ingest/scripts/`: `gmail-normalize.mjs` and `source-manifest.mjs`. The only change is two addresses in one code comment, rewritten to `example.com`. The tests run them to hold mailcrawl's reader to what OpenClaw Knowledge reads. They are not part of the installed package.
+
+They are MIT, copyright 2026 OpenClaw Foundation: https://github.com/openclaw/openclaw/blob/4db56b1021bcc7db6e78621ed8a50e0bdc99156c/LICENSE. The MIT notice requires the copyright line and the permission notice in copies, and `testdata/contracts/knowledge-4db56b1/LICENSE` carries both.
+
 ## Gemma use policy
 
 EmbeddingGemma 2 and the MLX 8-bit weights are Gemma models. The model cards list Apache-2.0. Deployments must adhere to the Gemma Prohibited Use Policy at https://ai.google.dev/gemma/prohibited_use_policy. The page fetched for this file says it was last modified on 21 February 2024.
