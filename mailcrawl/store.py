@@ -489,6 +489,8 @@ def _migrate_v17(conn: sqlite3.Connection) -> None:
         conn.execute(f"PRAGMA user_version = {USER_VERSION}")
         conn.commit()
     finally:
+        if conn.in_transaction:
+            conn.rollback()
         conn.execute("PRAGMA legacy_alter_table = OFF")
         conn.execute("PRAGMA foreign_keys = ON")
 
