@@ -62,8 +62,10 @@ def search_messages(
     for msg_pk, source in ranked:
         message = conn.execute(
             """
-            SELECT archive_key, gmail_message_id, subject, body_text
-            FROM messages WHERE msg_pk = ?
+            SELECT messages.archive_key, messages.gmail_message_id, threads.gmail_thread_id,
+                   messages.subject, messages.body_text
+            FROM messages LEFT JOIN threads ON threads.thread_pk = messages.thread_pk
+            WHERE messages.msg_pk = ?
             """,
             (msg_pk,),
         ).fetchone()
@@ -73,6 +75,7 @@ def search_messages(
             {
                 "archive_key": message["archive_key"],
                 "gmail_message_id": message["gmail_message_id"],
+                "gmail_thread_id": message["gmail_thread_id"],
                 "snippet": _snippet(message["subject"], message["body_text"]),
                 "source": source,
                 "subject": message["subject"],
