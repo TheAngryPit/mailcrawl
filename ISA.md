@@ -101,7 +101,7 @@ Why: the recent tail arrives without manual exports and without credentials (ADR
 
 Reach: a `mailcrawl fetch` command that calls one Executor app.
 
-- [ ] ISC-25: From 1 February 2027, Workspace agent fetch reads through Google's MCP server or `gwscli`, never REST (ADR 0003: no `tools.google.api.gmail.*` path is reachable from `mailcrawl fetch`)
+- [ ] ISC-25: From 1 February 2027, Workspace agent fetch reads through Google's MCP server or `gwscli`, never REST (ADR 0003: no `tools.google.api.gmail.*` path is reachable from `mailcrawl fetch`; the code side is held by R18 and `tests/test_gmail_mcp.py` against the stand-in `testdata/executor/fake-gmail-mcp`, open until one live call through the real server)
 - [x] ISC-26: A Gmail MCP message without raw MIME is stored as a structured record that nothing reads as original bytes (ADR 0003)
 - [x] ISC-27: A later owner export of the same message replaces its structured record with the original bytes
 - [x] ISC-28: One command deletes every agent-fetch message of an account that has no owner-export copy, with its raw files, search rows and derived data (Addendum term 2(d))
