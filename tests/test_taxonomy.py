@@ -186,7 +186,7 @@ class DefaultTaxonomyTest(unittest.TestCase):
         cases = {
             "not-json": ("{", "taxonomy file is not valid JSON"),
             "not-object": ("[]", "taxonomy file must be a JSON object"),
-            "unknown-account": ('{"work": {}}', "unknown taxonomy account work"),
+            "unknown-account": ('{"../work": {}}', "unknown taxonomy account ../work"),
             "not-a-list": (
                 '{"default": {"newsletter": "Example/Shared"}}',
                 "taxonomy category newsletter needs a list of label names",

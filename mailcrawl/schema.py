@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """SQLite tables for one account archive."""
 
-USER_VERSION = 17
+USER_VERSION = 18
 TEXT_RULE = 1
 RECORD_SCHEMA = "mailcrawl.gmail-mcp.v0"
 
@@ -45,10 +45,12 @@ HEADER_ALLOW = (
     "received-spf",
 )
 
+ALIAS_CHECK = "length(alias) BETWEEN 1 AND 32 AND alias GLOB '[a-z0-9]*' AND alias NOT GLOB '*[^a-z0-9_-]*'"
+
 _SCHEMA_PREFIX = """
 CREATE TABLE IF NOT EXISTS accounts (
   account_id INTEGER PRIMARY KEY,
-  alias TEXT NOT NULL UNIQUE CHECK (alias IN ('thehive','vcl','personal')),
+  alias TEXT NOT NULL UNIQUE CHECK (""" + ALIAS_CHECK + """),
   email_hash TEXT NOT NULL,
   gog_account_hash TEXT,
   created_at INTEGER NOT NULL

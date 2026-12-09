@@ -32,6 +32,14 @@ def open_in_pairs(source: Path, work: Path, pairs: int = 12) -> tuple[list[tuple
         homes.append(home / source.name)
     return failures, homes
 
+_V18 = (
+    "PRAGMA legacy_alter_table = ON",
+    "CREATE TABLE accounts_v17 (account_id INTEGER PRIMARY KEY, alias TEXT NOT NULL UNIQUE CHECK (alias IN ('thehive','vcl','personal')), email_hash TEXT NOT NULL, gog_account_hash TEXT, created_at INTEGER NOT NULL)",
+    "INSERT INTO accounts_v17 SELECT account_id, alias, email_hash, gog_account_hash, created_at FROM accounts",
+    "DROP TABLE accounts",
+    "ALTER TABLE accounts_v17 RENAME TO accounts",
+    "PRAGMA legacy_alter_table = OFF",
+)
 _V17 = (
     "DROP TRIGGER IF EXISTS messages_form_insert",
     "DROP TRIGGER IF EXISTS messages_form_update",
@@ -66,11 +74,11 @@ _V12 = (
 
 
 def make_legacy(db: Path, version: int, gmail_ids: tuple[str, ...] = ("m1", "m2")) -> None:
-    if version not in (11, 12, 13, 14, 15, 16):
+    if version not in (11, 12, 13, 14, 15, 16, 17):
         raise ValueError(f"no legacy shape for user_version {version}")
     conn = sqlite3.connect(db)
     try:
-        dropped = _V17 + (_V16 if version < 16 else ()) + (_V15 if version < 15 else ()) + (_V14 if version < 14 else ()) + (_V13 if version < 13 else ()) + (_V12 if version < 12 else ())
+        dropped = _V18 + (_V17 if version < 17 else ()) + (_V16 if version < 16 else ()) + (_V15 if version < 15 else ()) + (_V14 if version < 14 else ()) + (_V13 if version < 13 else ()) + (_V12 if version < 12 else ())
         for statement in dropped:
             conn.execute(statement)
         conn.execute(f"PRAGMA user_version = {version}")

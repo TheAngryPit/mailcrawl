@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mailcrawl.configfile import taxonomy_path
-from mailcrawl.paths import UsageError
+from mailcrawl.paths import UsageError, canonical_alias
 
 GMAIL_SYSTEM = (
     "INBOX",
@@ -46,7 +46,6 @@ CONTENT = (
 )
 ORIGIN = ("human", "automated")
 
-_ACCOUNTS = frozenset({"thehive", "vcl", "personal"})
 _META = frozenset({"synthetic", "note"})
 
 
@@ -154,16 +153,20 @@ def load_taxonomy(path: Path) -> Taxonomy:
     for key, value in document.items():
         if key in _META:
             continue
-        canon = "personal" if key == "pessoal" else key
-        if canon != "default" and canon not in _ACCOUNTS:
-            raise UsageError(f"unknown taxonomy account {key}")
+        if key == "default":
+            canon = key
+        else:
+            try:
+                canon = canonical_alias(key)
+            except UsageError:
+                raise UsageError(f"unknown taxonomy account {key}") from None
         if canon in sections:
             raise UsageError(f"taxonomy account {canon} is listed twice")
         if not isinstance(value, dict):
             raise UsageError(f"taxonomy account {canon} must be a category map")
         sections[canon] = _categories(value)
     loaded = Taxonomy(sections)
-    for alias in sorted(_ACCOUNTS):
+    for alias in sorted(sections):
         loaded.names_for(alias)
     return loaded
 
