@@ -188,6 +188,25 @@ class GmailMcpFetchTest(unittest.TestCase):
         self.assertEqual(self._query("SELECT address_norm FROM senders"), [])
 
     def test_forget_removes_the_image_files_of_agent_fetched_attachments(self) -> None:
+        self._fetch_logo("personal")
+        images = [Path(row[0]) for row in self._query("SELECT stored_path FROM attachments WHERE stored_path IS NOT NULL")]
+        self.assertEqual(len(images), 1)
+        self.assertTrue(images[0].is_file())
+        done = self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual(done["image_files"], 1)
+        self.assertFalse(images[0].exists())
+
+    def test_forget_keeps_an_image_another_account_in_the_same_home_still_uses(self) -> None:
+        self._ok(["init", "--account", "thehive", "--email", "hive@example.com"])
+        self._fetch_logo("personal")
+        self._fetch_logo("thehive")
+        images = [Path(row[0]) for row in self._query("SELECT stored_path FROM attachments WHERE stored_path IS NOT NULL")]
+        self.assertEqual(len(images), 1)
+        done = self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual(done["image_files"], 0)
+        self.assertTrue(images[0].is_file())
+
+    def _fetch_logo(self, alias: str) -> None:
         body = (
             b"From: Bob <bob@example.com>\r\nTo: ada@example.com\r\nSubject: logo\r\nDate: Mon, 07 Dec 2026 09:00:00 +0000\r\n"
             b"Message-ID: <logo@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n"
@@ -195,16 +214,11 @@ class GmailMcpFetchTest(unittest.TestCase):
             b"--b\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=\"logo.png\"\r\n"
             b"Content-Transfer-Encoding: base64\r\n\r\n" + base64.encodebytes(PNG) + b"--b--\r\n"
         )
-        raw_dir = self.home / "personal.raw"
+        raw_dir = self.home / f"{alias}.raw"
         value = {"id": "e1", "threadId": "f1", "internalDate": "1796634000000", "labelIds": ["INBOX"], "raw": base64.urlsafe_b64encode(body).decode()}
         executor_answer = agentfetch._keep_all((LabelRec("INBOX", "INBOX", "system"),), [agentfetch._message(value, "e1", raw_dir)], raw_dir)
         with mock.patch("mailcrawl.agentfetch.fetch", return_value=executor_answer):
-            self._ok(["fetch", "--account", "personal", "--executor-account", "acc_synthetic", "--executor", str(FAKE)])
-        images = [Path(row[0]) for row in self._query("SELECT stored_path FROM attachments WHERE stored_path IS NOT NULL")]
-        self.assertEqual(len(images), 1)
-        self.assertTrue(images[0].is_file())
-        self._ok(["forget", "--account", "personal", "--yes"])
-        self.assertFalse(images[0].exists())
+            self._ok(["fetch", "--account", alias, "--executor-account", "acc_synthetic", "--executor", str(FAKE)])
 
     def _fetch(self) -> dict:
         code, doc = self._fetch_with(["--executor-namespace", NAMESPACE])

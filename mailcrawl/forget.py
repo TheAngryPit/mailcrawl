@@ -54,7 +54,7 @@ def forget_agent_fetch(conn: sqlite3.Connection, account_id: int, raw_dir: Path,
         sum(1 for path in found.images if path.exists()),
     )
     if apply:
-        for path in (*found.files, *_unreferenced(conn, found.images)):
+        for path in (*found.files, *found.images):
             path.unlink(missing_ok=True)
     return result
 
@@ -86,12 +86,13 @@ def _found(conn: sqlite3.Connection, account_id: int, raw_dir: Path) -> _Found:
         (account_id,),
     ).fetchall()
     image_dir = raw_dir.parent / "images"
+    owned = [path for path in (_owned(row[0], image_dir) for row in images) if path is not None]
     return _Found(
         rows,
         threads,
         emptied,
         [path for path in (_owned(row[3], raw_dir) for row in selected) if path is not None],
-        [path for path in (_owned(row[0], image_dir) for row in images) if path is not None],
+        [path for path in owned if not _used_elsewhere(conn, path, raw_dir.parent)],
     )
 
 
@@ -123,12 +124,27 @@ def _remove(conn: sqlite3.Connection, found: _Found, names: set[str]) -> None:
         )
 
 
-def _unreferenced(conn: sqlite3.Connection, images: list[Path]) -> list[Path]:
-    return [
-        path
-        for path in images
-        if conn.execute("SELECT 1 FROM attachments WHERE stored_path = ? LIMIT 1", (str(path),)).fetchone() is None
-    ]
+def _used_elsewhere(conn: sqlite3.Connection, image: Path, home: Path) -> bool:
+    kept = conn.execute(
+        "SELECT 1 FROM attachments JOIN messages ON messages.msg_pk = attachments.msg_pk"
+        " WHERE attachments.stored_path = ? AND messages.door != 'agent-fetch' LIMIT 1",
+        (str(image),),
+    ).fetchone()
+    if kept is not None:
+        return True
+    own = Path(str(conn.execute("PRAGMA database_list").fetchone()[2])).resolve()
+    for other in sorted(home.glob("*.db")):
+        if other.resolve() == own:
+            continue
+        peer = sqlite3.connect(f"{other.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            if peer.execute("SELECT 1 FROM attachments WHERE stored_path = ? LIMIT 1", (str(image),)).fetchone() is not None:
+                return True
+        except sqlite3.DatabaseError:
+            return True
+        finally:
+            peer.close()
+    return False
 
 
 def _owned(raw_path: object, raw_dir: Path) -> Path | None:
