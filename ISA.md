@@ -1,11 +1,11 @@
 ---
 phase: climbing
-progress: 13/24
+progress: 24/28
 name: "mailcrawl"
 task: "Own every inbox locally, readable by any agent"
 slug: 20261207-mailcrawl
 started: 2026-12-07T23:30:00Z
-updated: 2026-12-09T16:48:58Z
+updated: 2026-12-09T18:15:32Z
 ---
 
 # mailcrawl
@@ -132,14 +132,14 @@ Reach: `mailcrawl threads --changed-since` and `mailcrawl thread --id`, then a r
 
 Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of Composio.
 
-- [ ] ISC-23: A mailcrawl reader script feeds `source-manifest.mjs snapshot` without errors
+- [x] ISC-23: A mailcrawl reader script feeds `source-manifest.mjs snapshot` without errors (`scripts/knowledge/mailcrawl-read.mjs` over `thread --format gmail`; `tests/test_knowledge_reader.py` runs it with Knowledge's own `gmail-normalize.mjs` and `source-manifest.mjs` at `4db56b1` and holds their rows to `mailcrawl thread`, and fails when labels are dropped; live 2026-12-09 on 48 real threads of the owner's personal account: check, list and threads exit 0, triage read all 48, normalized rows byte-identical to `mailcrawl thread` for 48 of 48, 48 snapshots with exit 0)
 - [ ] ISC-24: A scribe run on ten real threads publishes pages and checkpoint
 
 ## Not yet specified
 
 - fog: does the AI Tools Addendum treat a personal local archive as a GWS access tool — needs the owner's call or legal advice
 - fog: what Microsoft and other providers require of agents reading mail — needs a provider survey before the second provider
-- fog: whether the reader for the scribe ships upstream in OpenClaw or as our own skill — needs the owner's call after a local run
+- fog: whether the reader for the scribe is also offered upstream to OpenClaw — the owner's call after ISC-24 (it ships in this repository for now, see Decisions)
 - fog: whether Executor can proxy Google's Gmail MCP server with an OAuth client marked for AI agents, or `gwscli` is the path — needs the owner's Google Cloud setup, then one live call (ADR 0003). Until that call, how Executor names the app's tools, wraps their answers and reports Google's `INVALID_ARGUMENT` is a guess held in three functions of `mailcrawl/agentfetch.py` (`_invoke`, `_mcp_value`, `_raw_unavailable`), and whether a RAW answer carries `internalDate` and `labelIds` is unread; ISC-25 stays open on it
 
 ## Test Strategy
@@ -203,3 +203,4 @@ teardown: rm -rf "$ARCHIVE"
 - 2026-12-09: the non-author review of `a505df1` failed it. `forget` deleted a fetched body-only message that a Takeout also held, because an export left the row on the `agent-fetch` door; the "first door wins" rule from F4 and ADR 0003's "no owner-export copy" could not both hold. The door now moves to `owner-export` when an owner export brings a message an agent fetched (same bytes, a reconciled gog and Takeout pair, or a replaced record), and the mbox reader parses agent-fetch rows so it can. A conflicting copy moves nothing. The thread's expiry stamp stays, which is stricter than needed. The same review found `forget` left attachment images and harvested senders behind; it now removes images no other attachment points to and senders only that mail named, unless the owner decided about them, and takes its lock before it reads what to forget. Each fix has a test that failed at `a505df1`.
 - 2026-12-09: round 2 (on `2de4805`) found the image cleanup unsafe across accounts: images live in `<home>/images/`, shared by every account in that home, and `forget` checked only its own archive, so forgetting one account deleted a logo another still used. `forget` now keeps an image that an exported message of its account or any attachment in another archive in the home points to, decides that inside its lock, and `image_files` counts only what it deletes; a two-account test failed before the fix. The review also showed a Takeout moves the door even when its bytes differ from the fetched ones, keeping the fetched text and file; SPEC now says so. Whether keeping the fetched bytes in that case meets term 2(d) is the owner's call. The expiry stamp a moved thread keeps drops its vectors and model answers after 30 days, which was already true before; it becomes an issue, not a blocker.
 - 2026-12-09: K would not publish on a PASS that covered only the last delta, and flagged a test address on `hive.example.com`. The address is a reserved subdomain, but it became `hive@example.com` in the unpushed last commit (`74e7e24`). A full-range review of `0805e10..74e7e24` then found the daily refetch broken: a record's hash covers `labelIds` and `historyId`, which Gmail changes as the owner reads and files mail, so a refetch counted as a conflict and left labels frozen. A fetched record now refreshes a stored record (JSON, hash, history id, labels), or only the labels of a stored original; a test that changes a record's labels and history id between two fetches failed before the fix. ADR 0003 decision 2 now names `get_thread`.
+- 2026-12-09: the owner asked for F1 and F6 to be finished without stopping. ISC-23's fog is settled by a local run: the reader ships in this repository as `scripts/knowledge/mailcrawl-read.mjs`, with the commands and output of Knowledge's Composio `gmail-read.mjs`, so the scribe's procedure changes only in which reader it runs; offering it upstream stays the owner's call. The reader asks mailcrawl for the thread in Gmail's own thread shape (`thread --format gmail`), built from the stored raw body text, so Knowledge's unchanged `gmail-normalize.mjs` does triage and rows, and its rows match `mailcrawl thread` byte for byte. The one known difference is a message mailcrawl marked from me through another owner address, which upstream cannot see. Its `list` does not drop bulk or owner-only threads, as the Composio reader does through Gmail search; the upstream triage prefilter does that. `threads` now names the account address so the reader's `check` can print it.

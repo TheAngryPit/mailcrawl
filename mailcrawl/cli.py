@@ -15,6 +15,7 @@ from mailcrawl.advise import StubAdvisor
 from mailcrawl.bench import run_bench
 from mailcrawl.changes import changed_threads
 from mailcrawl.mcp import serve
+from mailcrawl.gmailthread import gmail_thread
 from mailcrawl.threadread import OLDER_RULE_EXIT, older_rule_note, thread_rows
 from mailcrawl.clock import as_of
 from mailcrawl.configfile import (
@@ -227,6 +228,7 @@ def _parser() -> argparse.ArgumentParser:
     reading = sub.add_parser("thread")
     reading.add_argument("--account", required=True)
     reading.add_argument("--id", dest="thread_id", required=True)
+    reading.add_argument("--format", choices=("rows", "gmail"), default="rows")
 
     counts = sub.add_parser("stats")
     counts.add_argument("--account", required=True)
@@ -531,7 +533,11 @@ def _threads(args: argparse.Namespace) -> int:
         listing = changed_threads(conn, args.changed_since, args.limit)
     finally:
         conn.close()
-    _emit(args, {**listing, "ok": True})
+    try:
+        address: str | None = account_email(config_path(args.config), alias).lower()
+    except UsageError:
+        address = None
+    _emit(args, {**listing, "account": address, "ok": True})
     return 0
 
 
@@ -540,6 +546,17 @@ def _thread(args: argparse.Namespace) -> int:
     db_path = data_dir(args.home) / f"{alias}.db"
     if not db_path.is_file():
         raise UsageError("account is not initialized")
+    if args.format == "gmail":
+        conn = connect(db_path)
+        try:
+            thread, older = gmail_thread(conn, args.thread_id)
+        finally:
+            conn.close()
+        sys.stdout.write(json.dumps(thread, ensure_ascii=False, separators=(",", ":")) + "\n")
+        if older:
+            sys.stderr.write(f"warning: {older_rule_note(older, args.thread_id)}\n")
+            return OLDER_RULE_EXIT
+        return 0
     owner = account_email(config_path(args.config), alias)
     conn = connect(db_path)
     try:
