@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mailcrawl.clock import as_of, now_ms
 from mailcrawl.paths import UsageError, canonical_alias, ensure_private_directory, refuse_protected_path
-from mailcrawl.schema import CHANGE_SQL, DERIVED_TABLES, DOOR_SQL, RETENTION_MS, RETENTION_SQL, FTS_SQL, JEV_SQL, KEY_SQL, SCHEMA_SQL, TEXT_RULE, TRIGRAM_SQL, USER_VERSION, V2_TABLES_SQL
+from mailcrawl.schema import CHANGE_SQL, DERIVED_TABLES, DOOR_SQL, FORM_SQL, RETENTION_MS, RETENTION_SQL, FTS_SQL, JEV_SQL, KEY_SQL, SCHEMA_SQL, TEXT_RULE, TRIGRAM_SQL, USER_VERSION, V2_TABLES_SQL
 from mailcrawl.takeout_repair import repair_takeout
 from mailcrawl.textnorm import clean_body
 from mailcrawl.threads import mark_image_only
@@ -85,6 +85,9 @@ def migrate(conn: sqlite3.Connection) -> None:
         version = 15
     if version == 15:
         _migrate_v15(conn)
+        version = 16
+    if version == 16:
+        _migrate_v16(conn)
         return
     raise UnsupportedSchema(f"user_version {version}")
 
@@ -428,6 +431,23 @@ def _migrate_v15(conn: sqlite3.Connection) -> None:
     names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if "messages" in names and "text_rule" not in {str(row[1]) for row in conn.execute("PRAGMA table_info(messages)")}:
         conn.execute("ALTER TABLE messages ADD COLUMN text_rule INTEGER")
+    conn.execute("PRAGMA user_version = 16")
+    conn.commit()
+
+
+def _migrate_v16(conn: sqlite3.Connection) -> None:
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    if int(conn.execute("PRAGMA user_version").fetchone()[0]) != 16:
+        conn.rollback()
+        return
+    names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "messages" in names:
+        if "raw_form" not in {str(row[1]) for row in conn.execute("PRAGMA table_info(messages)")}:
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN raw_form TEXT NOT NULL DEFAULT 'mime' CHECK (raw_form IN ('mime','record'))"
+            )
+        _execute_statements(conn, FORM_SQL)
     conn.execute(f"PRAGMA user_version = {USER_VERSION}")
     conn.commit()
 

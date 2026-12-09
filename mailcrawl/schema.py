@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """SQLite tables for one account archive."""
 
-USER_VERSION = 16
+USER_VERSION = 17
 TEXT_RULE = 1
 
 RETENTION_MS = 30 * 86_400 * 1000
@@ -129,6 +129,7 @@ CREATE TABLE IF NOT EXISTS messages (
   imported_at INTEGER NOT NULL,
   door TEXT,
   archive_key TEXT,
+  raw_form TEXT NOT NULL DEFAULT 'mime' CHECK (raw_form IN ('mime','record')),
   UNIQUE (account_id, gmail_message_id)
 );
 CREATE INDEX IF NOT EXISTS msg_thread ON messages(thread_pk, internal_date);
@@ -333,7 +334,18 @@ WHEN NEW.door IS NULL OR NEW.door NOT IN ({_DOOR_LIST})
 BEGIN SELECT RAISE(ABORT, 'unknown intake door'); END;
 """
 
-_KEY_SHAPE = "NEW.archive_key IS NULL OR NEW.archive_key NOT GLOB '?*:?*/?*'"
+FORM_SQL = """
+CREATE TRIGGER IF NOT EXISTS messages_form_insert
+BEFORE INSERT ON messages
+WHEN NEW.raw_form = 'record' AND (NEW.raw_path IS NOT NULL OR NEW.raw_json IS NULL)
+BEGIN SELECT RAISE(ABORT, 'a record message holds its record in raw_json and has no raw file'); END;
+CREATE TRIGGER IF NOT EXISTS messages_form_update
+BEFORE UPDATE OF raw_form, raw_path, raw_json ON messages
+WHEN NEW.raw_form = 'record' AND (NEW.raw_path IS NOT NULL OR NEW.raw_json IS NULL OR OLD.raw_form = 'mime')
+BEGIN SELECT RAISE(ABORT, 'a record message holds its record in raw_json and has no raw file, and original bytes never become a record'); END;
+"""
+
+_KEY_SHAPE ="NEW.archive_key IS NULL OR NEW.archive_key NOT GLOB '?*:?*/?*'"
 
 KEY_SQL = f"""
 CREATE UNIQUE INDEX IF NOT EXISTS msg_archive_key ON messages(archive_key);
@@ -409,4 +421,4 @@ END;
 
 DERIVED_TABLES = ("jev_answers", "jev_rerank")
 
-SCHEMA_SQL = _SCHEMA_PREFIX + DOOR_SQL + KEY_SQL + CHANGE_SQL + RETENTION_SQL + V2_TABLES_SQL + FTS_SQL + TRIGRAM_SQL + JEV_SQL
+SCHEMA_SQL = _SCHEMA_PREFIX + DOOR_SQL + FORM_SQL + KEY_SQL + CHANGE_SQL + RETENTION_SQL + V2_TABLES_SQL + FTS_SQL + TRIGRAM_SQL + JEV_SQL
