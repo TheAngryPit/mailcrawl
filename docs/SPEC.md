@@ -563,7 +563,7 @@ Each message is first asked for with `messageFormat=RAW` and kept as original by
 - `raw_json` is the canonical JSON of the checked tool output, with `"schema": "mailcrawl.gmail-mcp.v0"` added;
 - `raw_sha256` is the SHA-256 of that JSON.
 
-A key outside Google's documented message fields is `unsupported_schema`. The record's text is `plaintextBody`, or else `htmlBody` through the same HTML-to-text rule as an export, then the same cleaning. Headers come from `sender`, the recipient lists and `addressDisplayNames`.
+A key outside Google's documented message fields is `unsupported_schema`. A later fetch of a message already stored is a duplicate whatever its form: Gmail changes `historyId` and labels as the owner reads and files mail, so a record fetched again refreshes its `raw_json`, `raw_sha256`, `gmail_history_id` and labels, and a record fetched for a message stored as original bytes refreshes only the labels and keeps the bytes. The record's text is `plaintextBody`, or else `htmlBody` through the same HTML-to-text rule as an export, then the same cleaning. Headers come from `sender`, the recipient lists and `addressDisplayNames`.
 
 Google returns no `Message-ID`, `In-Reply-To`, `References` or `Reply-To`, so those fields stay empty. `mailcrawl thread` threads such a message by its Gmail thread id, with an empty `reply_to_message_id`. Its author is never marked a bot because of a missing `Reply-To`.
 

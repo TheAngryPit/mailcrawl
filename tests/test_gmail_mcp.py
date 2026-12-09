@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -219,6 +220,24 @@ class GmailMcpFetchTest(unittest.TestCase):
         executor_answer = agentfetch._keep_all((LabelRec("INBOX", "INBOX", "system"),), [agentfetch._message(value, "e1", raw_dir)], raw_dir)
         with mock.patch("mailcrawl.agentfetch.fetch", return_value=executor_answer):
             self._ok(["fetch", "--account", alias, "--executor-account", "acc_synthetic", "--executor", str(FAKE)])
+
+    def test_a_refetch_after_gmail_changed_a_record_refreshes_its_labels_without_an_error(self) -> None:
+        self._fetch()
+        changed = self.home / "gmail-mcp"
+        shutil.copytree(FAKE.parent / "gmail-mcp", changed)
+        answer = changed / f"get_message-{RECORD}-FULL_CONTENT.json"
+        record = json.loads(answer.read_text(encoding="utf-8"))
+        record.update(labelIds=["INBOX", "Label_9"], historyId="955")
+        answer.write_text(json.dumps(record), encoding="utf-8")
+        labels = json.loads((changed / "list_labels.json").read_text(encoding="utf-8"))
+        labels["labels"].append({"labelId": "Label_9", "name": "Archive", "labelType": "USER"})
+        (changed / "list_labels.json").write_text(json.dumps(labels), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"FAKE_GMAIL_MCP_DIR": str(changed)}):
+            doc = self._fetch()
+        self.assertEqual((doc["n_new"], doc["n_dup"], doc["n_error"]), (0, 2, 0))
+        stored = self._query(f"SELECT gmail_label_id FROM message_labels JOIN messages USING (msg_pk) WHERE gmail_message_id = '{RECORD}' ORDER BY 1")
+        self.assertEqual(stored, [("INBOX",), ("Label_9",)])
+        self.assertEqual(json.loads(self._query(f"SELECT raw_json FROM messages WHERE gmail_message_id = '{RECORD}'")[0][0])["historyId"], "955")
 
     def _fetch(self) -> dict:
         code, doc = self._fetch_with(["--executor-namespace", NAMESPACE])

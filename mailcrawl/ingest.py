@@ -515,6 +515,15 @@ def _upsert_message(
         if str(existing["gmail_thread_id"]) != message.gmail_thread_id:
             conn.execute("UPDATE messages SET thread_pk = ? WHERE msg_pk = ?", (thread_pk, msg_pk))
         return "completed", kept_sha
+    if message.raw_form == "record":
+        msg_pk = int(existing["msg_pk"])
+        if existing["raw_form"] == "record":
+            conn.execute(
+                "UPDATE messages SET raw_json = ?, raw_sha256 = ?, gmail_history_id = coalesce(?, gmail_history_id) WHERE msg_pk = ?",
+                (message.raw_json, message.raw_sha256, message.gmail_history_id, msg_pk),
+            )
+        _replace_labels(conn, account_id, msg_pk, message, source)
+        return "dup", kept_sha
     from_mbox = str(existing["raw_path"] or "").startswith(RAW_PATH)
     if source == "mbox" and not from_mbox:
         _claim_for_owner_export(conn, existing, door)

@@ -5,6 +5,7 @@
 It answers `<namespace>.<tool>` from the canned tool outputs in `gmail-mcp/`, each wrapped as MCP
 `structuredContent` inside Executor's envelope. A RAW `get_message` with no canned answer gets Google's
 INVALID_ARGUMENT as an MCP tool error. `FAKE_EXECUTOR_LOG` names a file each call's arguments are appended to.
+`FAKE_GMAIL_MCP_DIR` answers from another directory of canned outputs.
 """
 
 import json
@@ -12,7 +13,7 @@ import os
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent / "gmail-mcp"
+ROOT = Path(os.environ.get("FAKE_GMAIL_MCP_DIR") or Path(__file__).resolve().parent / "gmail-mcp")
 
 
 def envelope(path: str, value: dict) -> str:
