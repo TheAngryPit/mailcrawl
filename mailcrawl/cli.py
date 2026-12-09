@@ -535,7 +535,9 @@ def _threads(args: argparse.Namespace) -> int:
         conn.close()
     try:
         address: str | None = account_email(config_path(args.config), alias).lower()
-    except UsageError:
+    except UsageError as exc:
+        if str(exc) != "account is not initialized":
+            raise
         address = None
     _emit(args, {**listing, "account": address, "ok": True})
     return 0

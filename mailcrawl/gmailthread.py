@@ -51,7 +51,6 @@ def gmail_thread(conn: sqlite3.Connection, thread_id: str) -> tuple[dict[str, ob
     messages = []
     older = 0
     for row in rows:
-        older += row[5] != TEXT_RULE
         msg_pk, message_id, internal = int(row[0]), str(row[1]), row[2]
         if internal is None:
             raise UsageError(f"message {message_id} has no time")
@@ -98,6 +97,7 @@ def gmail_thread(conn: sqlite3.Connection, thread_id: str) -> tuple[dict[str, ob
                 (msg_pk,),
             )
         ]
+        older += "DRAFT" not in labels and row[5] != TEXT_RULE
         message: dict[str, object] = {
             "id": message_id,
             "threadId": thread_id,
