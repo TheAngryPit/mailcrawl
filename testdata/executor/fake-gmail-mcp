@@ -6,6 +6,8 @@ It answers `<namespace>.<tool>` from the canned tool outputs in `gmail-mcp/`, ea
 `structuredContent` inside Executor's envelope. A RAW `get_message` with no canned answer gets Google's
 INVALID_ARGUMENT as an MCP tool error. `FAKE_EXECUTOR_LOG` names a file each call's arguments are appended to.
 `FAKE_GMAIL_MCP_DIR` answers from another directory of canned outputs.
+`FAKE_EXECUTOR_ENVELOPE_EXTRA` is a JSON object merged into the envelope and its execution, as an
+Executor build could add fields beside the tool's value. `FAKE_EXECUTOR_FAIL` marks every answer failed, and `exit` also exits 1.
 """
 
 import json
@@ -17,7 +19,10 @@ ROOT = Path(os.environ.get("FAKE_GMAIL_MCP_DIR") or Path(__file__).resolve().par
 
 
 def envelope(path: str, value: dict) -> str:
-    return json.dumps({"status": "completed", "execution": {"ok": True, "value": {"path": path, "ok": True, "value": value}}})
+    extra = json.loads(os.environ.get("FAKE_EXECUTOR_ENVELOPE_EXTRA") or "{}")
+    ok = not os.environ.get("FAKE_EXECUTOR_FAIL")
+    execution = {**extra, "ok": ok, "value": {**extra, "path": path, "ok": ok, "value": value}}
+    return json.dumps({**extra, "status": "completed", "execution": execution})
 
 
 def main() -> int:
@@ -46,7 +51,7 @@ def main() -> int:
         return 1
     document = json.loads((ROOT / name).read_text(encoding="utf-8"))
     print(envelope(path, {"structuredContent": document, "content": [{"type": "text", "text": json.dumps(document)}]}))
-    return 0
+    return 1 if os.environ.get("FAKE_EXECUTOR_FAIL") == "exit" else 0
 
 
 if __name__ == "__main__":
