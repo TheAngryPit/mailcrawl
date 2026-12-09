@@ -1,0 +1,40 @@
+{
+  "id": "d0000000000000d2",
+  "threadId": "c0000000000000c2",
+  "labelIds": [
+    "INBOX",
+    "Label_7"
+  ],
+  "historyId": "902",
+  "internalDate": "1796637600000",
+  "sizeEstimate": 48211,
+  "sender": "shop@example.com",
+  "toRecipients": [
+    "ada@example.com"
+  ],
+  "ccRecipients": [],
+  "bccRecipients": [],
+  "addressDisplayNames": [
+    {
+      "emailAddress": "shop@example.com",
+      "displayName": "Example Shop"
+    }
+  ],
+  "subject": "Your receipt",
+  "date": "Mon, 07 Dec 2026 10:00:00 +0000",
+  "snippet": "Thanks for your order",
+  "plaintextBody": "Thanks for your order of the blue kettle.",
+  "htmlBody": "<p>Thanks for your order of the <b>blue kettle</b>.</p>",
+  "attachmentIds": [
+    "att-1"
+  ],
+  "attachments": [
+    {
+      "id": "att-1",
+      "mimeType": "application/pdf",
+      "filename": "receipt.pdf",
+      "partId": "1"
+    }
+  ],
+  "viewUrl": "https://mail.google.com/mail/u/0/#all/d0000000000000d2"
+}

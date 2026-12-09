@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""A stand-in for `executor call` on Google's Gmail MCP server, connected as an Executor app (ADR 0003).
+
+It answers `<namespace>.<tool>` from the canned tool outputs in `gmail-mcp/`, each wrapped as MCP
+`structuredContent` inside Executor's envelope. A RAW `get_message` with no canned answer gets Google's
+INVALID_ARGUMENT as an MCP tool error. `FAKE_EXECUTOR_LOG` names a file each call's arguments are appended to.
+"""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent / "gmail-mcp"
+
+
+def envelope(path: str, value: dict) -> str:
+    return json.dumps({"status": "completed", "execution": {"ok": True, "value": {"path": path, "ok": True, "value": value}}})
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    log = os.environ.get("FAKE_EXECUTOR_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(args) + "\n")
+    if len(args) != 4 or args[0] != "call" or args[2] != "--input":
+        print("usage: fake-gmail-mcp call <path> --input <json>", file=sys.stderr)
+        return 2
+    path, payload = args[1], json.loads(args[3])
+    tool, arguments = path.rsplit(".", 1)[-1], payload["input"]
+    if tool in ("list_labels", "search_threads"):
+        name = tool + ".json"
+    elif tool == "get_thread":
+        name = f"get_thread-{arguments['threadId']}.json"
+    elif tool == "get_message":
+        name = f"get_message-{arguments['messageId']}-{arguments['messageFormat']}.json"
+        if not (ROOT / name).is_file() and arguments["messageFormat"] == "RAW":
+            text = "INVALID_ARGUMENT: RAW format is only supported for body-only messages."
+            print(envelope(path, {"isError": True, "content": [{"type": "text", "text": text}]}))
+            return 0
+    else:
+        print(f"unknown tool {path}", file=sys.stderr)
+        return 1
+    document = json.loads((ROOT / name).read_text(encoding="utf-8"))
+    print(envelope(path, {"structuredContent": document, "content": [{"type": "text", "text": json.dumps(document)}]}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

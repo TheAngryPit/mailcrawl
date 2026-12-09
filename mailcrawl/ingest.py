@@ -27,7 +27,7 @@ from mailcrawl.mbox import PROVISIONAL, RAW_PATH, MboxSource, Refused
 from mailcrawl.paths import UsageError
 from mailcrawl.schema import TEXT_RULE
 from mailcrawl.taxonomy import axis_of, generic_category, load_taxonomy
-from mailcrawl.store import index_message, rederive_text
+from mailcrawl.store import _attachment_text, index_message, rederive_text
 from mailcrawl.owner import classify_from_me
 from mailcrawl.takeout_labels import checked_label_map
 from mailcrawl.takeout_repair import repair_takeout
@@ -48,6 +48,7 @@ class ImportResult:
         n_error: int,
         n_refused: int = 0,
         n_reconciled: int = 0,
+        n_completed: int = 0,
         takeout_unmapped: tuple[str, ...] = (),
     ) -> None:
         self.n_seen = n_seen
@@ -56,6 +57,7 @@ class ImportResult:
         self.n_error = n_error
         self.n_refused = n_refused
         self.n_reconciled = n_reconciled
+        self.n_completed = n_completed
         self.takeout_unmapped = takeout_unmapped
 
 
@@ -144,7 +146,7 @@ def import_mbox(
         seed,
         label_map=mapping,
         stored=lambda key: conn.execute(
-            "SELECT 1 FROM messages WHERE account_id = ? AND gmail_message_id = ? AND text_rule = ?",
+            "SELECT 1 FROM messages WHERE account_id = ? AND gmail_message_id = ? AND text_rule = ? AND raw_form = 'mime'",
             (account_id, key, TEXT_RULE),
         ).fetchone()
         is not None,
@@ -193,7 +195,7 @@ def _ingest(
     version = mailcrawl_version()
     me = account_email.strip().lower()
     started = as_of(None)
-    counts = {"new": 0, "dup": 0, "conflict": 0, "reconciled": 0}
+    counts = {"new": 0, "dup": 0, "conflict": 0, "reconciled": 0, "completed": 0}
     conflicts: list[str] = []
     reconciled: list[dict[str, str]] = []
     refused: list[dict[str, object]] = []
@@ -275,7 +277,7 @@ def _ingest(
                 finished,
                 n_seen,
                 counts["new"],
-                counts["dup"] + counts["reconciled"],
+                counts["dup"] + counts["reconciled"] + counts["completed"],
                 counts["conflict"],
                 version,
                 run_json,
@@ -287,6 +289,7 @@ def _ingest(
             ref=manifest_sha,
             detail={
                 "conflicts": conflicts,
+                "n_completed": counts["completed"],
                 "n_dup": counts["dup"],
                 "n_error": counts["conflict"],
                 "n_new": counts["new"],
@@ -313,6 +316,7 @@ def _ingest(
         n_error=counts["conflict"],
         n_refused=len(refused),
         n_reconciled=counts["reconciled"],
+        n_completed=counts["completed"],
     )
 
 
@@ -498,13 +502,19 @@ def _upsert_message(
         return "new", None
     existing = conn.execute(
         """
-        SELECT messages.msg_pk, messages.raw_sha256, messages.raw_path, threads.gmail_thread_id
+        SELECT messages.msg_pk, messages.raw_sha256, messages.raw_path, messages.raw_form, threads.gmail_thread_id
         FROM messages JOIN threads ON threads.thread_pk = messages.thread_pk
         WHERE messages.account_id = ? AND messages.gmail_message_id = ?
         """,
         (account_id, message.gmail_message_id),
     ).fetchone()
     kept_sha = str(existing["raw_sha256"])
+    if existing["raw_form"] == "record" and door == "owner-export":
+        msg_pk = int(existing["msg_pk"])
+        _complete_record(conn, account_id, msg_pk, message, source, (sender_id, is_from_me, from_me_origin, prov))
+        if str(existing["gmail_thread_id"]) != message.gmail_thread_id:
+            conn.execute("UPDATE messages SET thread_pk = ? WHERE msg_pk = ?", (thread_pk, msg_pk))
+        return "completed", kept_sha
     from_mbox = str(existing["raw_path"] or "").startswith(RAW_PATH)
     if source == "mbox" and not from_mbox:
         return "dup", kept_sha
@@ -541,6 +551,47 @@ def _upsert_message(
     if current != incoming and current.startswith(PROVISIONAL) and not incoming.startswith(PROVISIONAL):
         conn.execute("UPDATE messages SET thread_pk = ? WHERE msg_pk = ?", (thread_pk, msg_pk))
     return outcome, kept_sha
+
+
+def _complete_record(
+    conn: sqlite3.Connection,
+    account_id: int,
+    msg_pk: int,
+    message: MessageRec,
+    source: str,
+    derived: tuple[int | None, int, str | None, str],
+) -> None:
+    sender_id, is_from_me, from_me_origin, prov = derived
+    subject, body, sender = conn.execute("SELECT subject, body_text, from_hdr FROM messages WHERE msg_pk = ?", (msg_pk,)).fetchone()
+    stale = _attachment_text(conn, msg_pk)
+    for table in ("msg_fts", "msg_trigram"):
+        conn.execute(
+            f"INSERT INTO {table}({table}, rowid, subject, body_text, from_hdr, attachment_text) VALUES ('delete', ?, ?, ?, ?, ?)",
+            (msg_pk, subject or "", body or "", sender or "", stale),
+        )
+    conn.execute("DELETE FROM headers WHERE msg_pk = ?", (msg_pk,))
+    conn.execute("DELETE FROM attachments WHERE msg_pk = ?", (msg_pk,))
+    cleaned = clean_body(message.body_text)
+    conn.execute(
+        """
+        UPDATE messages SET
+          gmail_history_id = coalesce(?, gmail_history_id), internal_date = ?, rfc822_message_id = ?, in_reply_to = ?,
+          references_hdr = ?, sender_id = ?, from_hdr = ?, to_hdr = ?, cc_hdr = ?, bcc_hdr = ?, reply_to_hdr = ?,
+          subject = ?, snippet = coalesce(?, snippet), body_text_raw = ?, body_text = ?, text_rule = ?,
+          size_bytes = coalesce(?, size_bytes), is_from_me = ?, from_me_origin = ?, date_trusted = ?, raw_path = ?,
+          raw_sha256 = ?, raw_json = ?, auth_results = ?, provenance_hash = ?, door = 'owner-export', raw_form = 'mime'
+        WHERE msg_pk = ?
+        """,
+        (
+            message.gmail_history_id, message.internal_date, message.rfc822_message_id, message.in_reply_to,
+            message.references_hdr, sender_id, message.from_hdr, message.to_hdr, message.cc_hdr, message.bcc_hdr,
+            message.reply_to_hdr, message.subject, message.snippet, message.body_text, cleaned, TEXT_RULE,
+            message.size_bytes, is_from_me, from_me_origin, message.date_trusted, message.raw_path,
+            message.raw_sha256, message.raw_json, message.auth_results, prov, msg_pk,
+        ),
+    )
+    _write_children(conn, account_id, msg_pk, message, source)
+    index_message(conn, msg_pk, message.subject, cleaned, message.from_hdr, _attachment_text(conn, msg_pk))
 
 
 def _write_children(

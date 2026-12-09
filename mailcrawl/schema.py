@@ -3,6 +3,7 @@
 
 USER_VERSION = 17
 TEXT_RULE = 1
+RECORD_SCHEMA = "mailcrawl.gmail-mcp.v0"
 
 RETENTION_MS = 30 * 86_400 * 1000
 
