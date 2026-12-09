@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """`fetch` through Google's Gmail MCP server, structured records, export completion and `forget` (ADR 0003, ISC-25 to ISC-28)."""
 
+import base64
 import calendar
 import hashlib
 import io
@@ -13,7 +14,9 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from mailcrawl import agentfetch
 from mailcrawl.cli import main
+from mailcrawl.contract import LabelRec
 from mailcrawl.schema import RECORD_SCHEMA
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,8 +24,32 @@ FAKE = ROOT / "testdata" / "executor" / "fake-gmail-mcp"
 NAMESPACE = "tools.gmailmcp"
 MCP_TOOLS = {"list_labels", "search_threads", "get_thread", "get_message"}
 PLAIN, RECORD = "d0000000000000d1", "d0000000000000d2"
+PLAIN_THREAD = "c0000000000000c1"
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 RECORD_THREAD = "c0000000000000c2"
 AFTER_REST = calendar.timegm((2027, 2, 1, 0, 0, 0))
+
+
+def _plain_takeout(path: Path) -> None:
+    ident = str(int(PLAIN, 16)).encode()
+    thread = str(int(PLAIN_THREAD, 16)).encode()
+    lines = [
+        b"From " + ident + b"@xxx Mon Dec 07 09:00:00 +0000 2026",
+        b"X-GM-THRID: " + thread,
+        b"X-GM-MSGID: " + ident,
+        b"X-Gmail-Labels: Inbox",
+        b"From: Ada Example <ada@example.com>",
+        b"To: Bo Example <bo@example.com>",
+        b"Subject: Plain hello",
+        b"Date: Mon, 07 Dec 2026 09:00:00 +0000",
+        b"Message-ID: <plain-1@example.com>",
+        b"MIME-Version: 1.0",
+        b"Content-Type: text/plain; charset=utf-8",
+        b"",
+        b"Hello from a body-only message.",
+        b"",
+    ]
+    path.write_bytes(b"\n".join(lines))
 
 
 def _takeout(path: Path) -> None:
@@ -142,6 +169,42 @@ class GmailMcpFetchTest(unittest.TestCase):
         self.assertEqual(list((self.home / "personal.raw").iterdir()), [])
         self.assertEqual(self._hits("hello"), [])
         self.assertEqual(self._hits("teapot"), [RECORD])
+
+    def test_an_export_of_a_fetched_message_keeps_it_through_forget(self) -> None:
+        self._fetch()
+        mbox = self.home / "plain.mbox"
+        _plain_takeout(mbox)
+        self._ok(["import", "mbox", str(mbox), "--account", "personal"])
+        self.assertEqual(self._rows("SELECT gmail_message_id, door FROM messages")[PLAIN], ("owner-export",))
+        done = self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual(done["messages"], 1)
+        self.assertEqual(self._query("SELECT gmail_message_id, door FROM messages"), [(PLAIN, "owner-export")])
+        self.assertEqual(self._hits("hello"), [PLAIN])
+
+    def test_forget_removes_the_senders_only_agent_fetched_mail_named(self) -> None:
+        self._fetch()
+        self.assertIn(("shop@example.com",), self._query("SELECT address_norm FROM senders"))
+        self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual(self._query("SELECT address_norm FROM senders"), [])
+
+    def test_forget_removes_the_image_files_of_agent_fetched_attachments(self) -> None:
+        body = (
+            b"From: Bob <bob@example.com>\r\nTo: ada@example.com\r\nSubject: logo\r\nDate: Mon, 07 Dec 2026 09:00:00 +0000\r\n"
+            b"Message-ID: <logo@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n"
+            b"--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nsee logo\r\n"
+            b"--b\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=\"logo.png\"\r\n"
+            b"Content-Transfer-Encoding: base64\r\n\r\n" + base64.encodebytes(PNG) + b"--b--\r\n"
+        )
+        raw_dir = self.home / "personal.raw"
+        value = {"id": "e1", "threadId": "f1", "internalDate": "1796634000000", "labelIds": ["INBOX"], "raw": base64.urlsafe_b64encode(body).decode()}
+        executor_answer = agentfetch._keep_all((LabelRec("INBOX", "INBOX", "system"),), [agentfetch._message(value, "e1", raw_dir)], raw_dir)
+        with mock.patch("mailcrawl.agentfetch.fetch", return_value=executor_answer):
+            self._ok(["fetch", "--account", "personal", "--executor-account", "acc_synthetic", "--executor", str(FAKE)])
+        images = [Path(row[0]) for row in self._query("SELECT stored_path FROM attachments WHERE stored_path IS NOT NULL")]
+        self.assertEqual(len(images), 1)
+        self.assertTrue(images[0].is_file())
+        self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertFalse(images[0].exists())
 
     def _fetch(self) -> dict:
         code, doc = self._fetch_with(["--executor-namespace", NAMESPACE])

@@ -577,18 +577,19 @@ An owner export (`import mbox` or `import gog-export`) may later bring a message
 
 The import reply counts these as `n_completed`, and the run row counts them in `n_dup`. A `mime` row is never replaced this way.
 
-`mailcrawl forget --account <alias> [--yes]` forgets what an agent fetched. The owner runs it after disconnecting the Executor app or revoking its access (the Addendum's term 2(d)). It acts on every message whose door is still `agent-fetch`; such a message has no owner-export copy, because an export of the same message moves it to `owner-export`.
+`mailcrawl forget --account <alias> [--yes]` forgets what an agent fetched. The owner runs it after disconnecting the Executor app or revoking its access (the Addendum's term 2(d)). It acts on every message whose door is still `agent-fetch`; such a message has no owner-export copy. An owner export that brings a message an agent fetched moves its row to `owner-export`, whether it replaces a record, refreshes the same bytes or reconciles a gog copy with a Takeout one. A copy whose bytes conflict moves nothing.
 
-Without `--yes` it changes nothing. It reports `messages`, `raw_files`, `threads_emptied` and `threads_kept`.
+Without `--yes` it changes nothing. It reports `messages`, `raw_files`, `image_files`, `threads_emptied` and `threads_kept`.
 
 With `--yes` it does the following in one transaction:
 
 - removes those messages with their labels, headers and attachment rows;
 - removes their search index entries, and the model answers and vectors of their threads;
 - removes every thread they leave empty, with its decisions and mutes;
-- recounts the threads that still hold owner-export mail.
+- recounts the threads that still hold owner-export mail;
+- removes each sender only those messages named, unless the owner recorded a decision about that sender.
 
-After the transaction it deletes the kept `.eml` files under `<home>/<alias>.raw/`. It exits 0 with `"applied": true`.
+The lock is taken before it reads which messages to forget, so a fetch or import running at the same time waits. After the transaction it deletes the kept `.eml` files under `<home>/<alias>.raw/`, and each attachment image under `<home>/images/` that no remaining attachment points to. It exits 0 with `"applied": true`.
 
 ### Not yet specified
 The phase plan leaves these items unspecified. They are undecided.

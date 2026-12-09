@@ -347,6 +347,7 @@ def _forget(args: argparse.Namespace) -> int:
             "door": "agent-fetch",
             "messages": result.messages,
             "ok": True,
+            "image_files": result.image_files,
             "raw_files": result.raw_files,
             "threads_emptied": result.threads_emptied,
             "threads_kept": result.threads_kept,

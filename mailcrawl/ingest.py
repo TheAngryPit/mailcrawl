@@ -146,7 +146,7 @@ def import_mbox(
         seed,
         label_map=mapping,
         stored=lambda key: conn.execute(
-            "SELECT 1 FROM messages WHERE account_id = ? AND gmail_message_id = ? AND text_rule = ? AND raw_form = 'mime'",
+            "SELECT 1 FROM messages WHERE account_id = ? AND gmail_message_id = ? AND text_rule = ? AND door = 'owner-export'",
             (account_id, key, TEXT_RULE),
         ).fetchone()
         is not None,
@@ -502,7 +502,7 @@ def _upsert_message(
         return "new", None
     existing = conn.execute(
         """
-        SELECT messages.msg_pk, messages.raw_sha256, messages.raw_path, messages.raw_form, threads.gmail_thread_id
+        SELECT messages.msg_pk, messages.raw_sha256, messages.raw_path, messages.raw_form, messages.door, threads.gmail_thread_id
         FROM messages JOIN threads ON threads.thread_pk = messages.thread_pk
         WHERE messages.account_id = ? AND messages.gmail_message_id = ?
         """,
@@ -517,6 +517,7 @@ def _upsert_message(
         return "completed", kept_sha
     from_mbox = str(existing["raw_path"] or "").startswith(RAW_PATH)
     if source == "mbox" and not from_mbox:
+        _claim_for_owner_export(conn, existing, door)
         return "dup", kept_sha
     if kept_sha == message.raw_sha256:
         outcome = "dup"
@@ -525,6 +526,7 @@ def _upsert_message(
     else:
         return "conflict", kept_sha
     msg_pk = int(existing["msg_pk"])
+    _claim_for_owner_export(conn, existing, door)
     if outcome == "dup":
         rederive_text(conn, msg_pk, message.body_text)
     if source == "mbox":
@@ -591,7 +593,11 @@ def _complete_record(
         ),
     )
     _write_children(conn, account_id, msg_pk, message, source)
-    index_message(conn, msg_pk, message.subject, cleaned, message.from_hdr, _attachment_text(conn, msg_pk))
+
+
+def _claim_for_owner_export(conn: sqlite3.Connection, existing: sqlite3.Row, door: str) -> None:
+    if door == "owner-export" and existing["door"] == "agent-fetch":
+        conn.execute("UPDATE messages SET door = 'owner-export' WHERE msg_pk = ?", (int(existing["msg_pk"]),))
 
 
 def _write_children(
