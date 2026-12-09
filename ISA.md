@@ -1,6 +1,6 @@
 ---
 phase: climbing
-progress: 24/28
+progress: 25/29
 name: "mailcrawl"
 task: "Own every inbox locally, readable by any agent"
 slug: 20261207-mailcrawl
@@ -105,6 +105,7 @@ Reach: a `mailcrawl fetch` command that calls one Executor app.
 - [x] ISC-26: A Gmail MCP message without raw MIME is stored as a structured record that nothing reads as original bytes (ADR 0003)
 - [x] ISC-27: A later owner export of the same message replaces its structured record with the original bytes
 - [x] ISC-28: One command deletes every agent-fetch message of an account that has no owner-export copy, with its raw files, search rows and derived data (Addendum term 2(d))
+- [x] ISC-32: Any account alias that is safe as a file name works, so the owner names their own accounts; a name that could escape the archive directory or the archive key is refused (`tests/test_account_alias.py`: `Work-2` initializes, imports and lists as `gmail:work-2/…`; seven unsafe names exit 2 before a file is written; a v17 archive keeps its rows and migrates, also under two concurrent opens; two of the four fail on `main`, 2026-12-09)
 - [x] ISC-13: Gmail Executor app returns messages in the published neutral shape (`tests/test_agent_fetch.py`)
 - [x] ISC-14: An unrecognised Executor payload exits with `unsupported_schema` (`tests/test_agent_fetch.py`)
 - [x] ISC-15: Anti: agent fetch never calls a Google REST endpoint directly (`agentfetch.py` holds no network module, R16; a planted `urllib` import fails `tests/test_inference_boundary.py`)

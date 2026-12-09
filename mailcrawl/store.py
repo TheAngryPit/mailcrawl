@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mailcrawl.clock import as_of, now_ms
 from mailcrawl.paths import UsageError, canonical_alias, ensure_private_directory, refuse_protected_path
-from mailcrawl.schema import CHANGE_SQL, DERIVED_TABLES, DOOR_SQL, FORM_SQL, RETENTION_MS, RETENTION_SQL, FTS_SQL, JEV_SQL, KEY_SQL, SCHEMA_SQL, TEXT_RULE, TRIGRAM_SQL, USER_VERSION, V2_TABLES_SQL
+from mailcrawl.schema import ALIAS_CHECK, CHANGE_SQL, DERIVED_TABLES, DOOR_SQL, FORM_SQL, RETENTION_MS, RETENTION_SQL, FTS_SQL, JEV_SQL, KEY_SQL, SCHEMA_SQL, TEXT_RULE, TRIGRAM_SQL, USER_VERSION, V2_TABLES_SQL
 from mailcrawl.takeout_repair import repair_takeout
 from mailcrawl.textnorm import clean_body
 from mailcrawl.threads import mark_image_only
@@ -88,6 +88,9 @@ def migrate(conn: sqlite3.Connection) -> None:
         version = 16
     if version == 16:
         _migrate_v16(conn)
+        version = 17
+    if version == 17:
+        _migrate_v17(conn)
         return
     raise UnsupportedSchema(f"user_version {version}")
 
@@ -448,8 +451,46 @@ def _migrate_v16(conn: sqlite3.Connection) -> None:
                 "ALTER TABLE messages ADD COLUMN raw_form TEXT NOT NULL DEFAULT 'mime' CHECK (raw_form IN ('mime','record'))"
             )
         _execute_statements(conn, FORM_SQL)
-    conn.execute(f"PRAGMA user_version = {USER_VERSION}")
+    conn.execute("PRAGMA user_version = 17")
     conn.commit()
+
+
+def _migrate_v17(conn: sqlite3.Connection) -> None:
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("PRAGMA legacy_alter_table = ON")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if int(conn.execute("PRAGMA user_version").fetchone()[0]) != 17:
+            conn.rollback()
+            return
+        names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "accounts" not in names:
+            conn.execute(f"PRAGMA user_version = {USER_VERSION}")
+            conn.commit()
+            return
+        conn.execute(
+            f"""
+            CREATE TABLE accounts_v18 (
+              account_id INTEGER PRIMARY KEY,
+              alias TEXT NOT NULL UNIQUE CHECK ({ALIAS_CHECK}),
+              email_hash TEXT NOT NULL,
+              gog_account_hash TEXT,
+              created_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO accounts_v18(account_id, alias, email_hash, gog_account_hash, created_at) "
+            "SELECT account_id, alias, email_hash, gog_account_hash, created_at FROM accounts"
+        )
+        conn.execute("DROP TABLE accounts")
+        conn.execute("ALTER TABLE accounts_v18 RENAME TO accounts")
+        conn.execute(f"PRAGMA user_version = {USER_VERSION}")
+        conn.commit()
+    finally:
+        conn.execute("PRAGMA legacy_alter_table = OFF")
+        conn.execute("PRAGMA foreign_keys = ON")
 
 
 def purge_expired(conn: sqlite3.Connection, now_ms: int) -> int:

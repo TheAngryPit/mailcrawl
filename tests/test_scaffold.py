@@ -79,7 +79,7 @@ class ScaffoldFixtureTest(unittest.TestCase):
         text = (ROOT / "docs/SPEC.md").read_text(encoding="utf-8")
         for phrase in (
             "user_version=1",
-            "The account alias is `personal`",
+            "An account alias is 1 to 32 letters, digits",
             "`pessoal` is an optional CLI input alias",
             "The hash does not use `account_id`",
             "mailcrawl.gog-export.v0",
