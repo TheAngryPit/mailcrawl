@@ -25,11 +25,12 @@ SECRETS = {
     "TYPESAFE_API_KEY": "tsk_planted_2e7f9a4c1b8d",
     "JEV_API_KEY": "jev_planted_6c3a1f8e2d9b",
 }
+BEARER = "planted-envelope-bearer-4b7c"
 ENVELOPE = {
     "credential": {"access_token": "ya29.planted-envelope-access-3d9e", "refresh_token": "1//planted-envelope-refresh-8f2a"},
-    "headers": {"Authorization": "Bearer planted-envelope-bearer-4b7c"},
+    "headers": {"Authorization": " ".join(("Bearer", BEARER))},
 }
-PLANTED = [*SECRETS.values(), "ya29.planted-envelope-access-3d9e", "1//planted-envelope-refresh-8f2a", "planted-envelope-bearer-4b7c"]
+PLANTED = [*SECRETS.values(), "ya29.planted-envelope-access-3d9e", "1//planted-envelope-refresh-8f2a", BEARER]
 
 
 class NoCredentialsTest(unittest.TestCase):
