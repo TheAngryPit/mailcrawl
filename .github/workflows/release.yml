@@ -40,8 +40,8 @@ jobs:
       - name: Build the sdist and wheel
         shell: bash
         run: |
-          python -m pip install build==1.6.1
-          python -m build --sdist --wheel --outdir dist
+          python -m pip install --require-hashes --only-binary :all: -r scripts/release-requirements.txt
+          python -m build --no-isolation --sdist --wheel --outdir dist
           (cd dist && sha256sum -- * > SHA256SUMS)
 
       - name: Attest where the files were built
