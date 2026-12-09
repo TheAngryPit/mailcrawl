@@ -1,11 +1,11 @@
 ---
 phase: climbing
-progress: 25/29
+progress: 28/32
 name: "mailcrawl"
 task: "Own every inbox locally, readable by any agent"
 slug: 20261207-mailcrawl
 started: 2026-12-07T23:30:00Z
-updated: 2026-12-09T18:15:32Z
+updated: 2026-12-09T19:15:59Z
 ---
 
 # mailcrawl
@@ -136,6 +136,14 @@ Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of 
 - [x] ISC-23: A mailcrawl reader script feeds `source-manifest.mjs snapshot` without errors (`scripts/knowledge/mailcrawl-read.mjs` over `thread --format gmail`; `tests/test_knowledge_reader.py` runs it with Knowledge's own `gmail-normalize.mjs` and `source-manifest.mjs` at `4db56b1` and holds their rows to `mailcrawl thread`, and fails when labels are dropped; live 2026-12-09 on 48 real threads of the owner's personal account: check, list and threads exit 0, triage read all 48, normalized rows byte-identical to `mailcrawl thread` for 48 of 48, 48 snapshots with exit 0)
 - [ ] ISC-24: A scribe run on ten real threads publishes pages and checkpoint
 
+### F7 · Distribution
+
+Why: a friend installs mailcrawl from the README, and any agent finds it on ClawHub like the other crawlers' skills.
+
+- [x] ISC-29: A wheel install gives a `mailcrawl` command, and every command in the README quickstart runs from it in a fresh venv outside the checkout (`[project.scripts]` adds the command; `scripts/wheel-install.sh`, which CI runs, fails unless the venv's own `mailcrawl` is first on `PATH` and then runs the README quick start from the checkout under a throwaway `HOME`; it failed on `main`'s `pyproject.toml` with "the wheel did not install a mailcrawl command" and passes on this branch, 2026-12-09)
+- [x] ISC-30: The mailcrawl skill (`.agents/skills/mailcrawl/`) names only commands and flags the installed CLI accepts, and its read commands run on the synthetic fixture (`tests/test_doc_commands.py` parses every `mailcrawl` line in the README and skill fences with the CLI's own parser, and failed on two real mistakes before it passed: `search --since` took a date where the CLI takes unix seconds, and a `<thread id>` placeholder; live on the synthetic fixture: `stats` on an uninitialized alias gives `usage`, `search` hits, `threads` pages 2, 1, 0 with `next` 2, 3, 3)
+- [x] ISC-31: `clawhub publish --dry-run` accepts the skill folder, and the README follows the OpenClaw README standard: its relative links resolve and its badges render (`clawhub publish .agents/skills/mailcrawl --dry-run` as TheAngryPit printed `Would publish mailcrawl@0.1.0`, and the slug is free; README to the OpenClaw README standard with long reference sections moved verbatim to `docs/IMPORTING.md` and `docs/TRIAGE.md`; every relative link resolves and the three badges render (shields 200, no invalid card), 2026-12-09)
+
 ## Not yet specified
 
 - fog: does the AI Tools Addendum treat a personal local archive as a GWS access tool — needs the owner's call or legal advice
@@ -165,6 +173,9 @@ Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of 
 | ISC-26 | bash | a body-only message keeps its bytes; one Google will not give as RAW becomes a `record` with no file, its JSON hashed, attachments without bytes; `thread` reads it by thread id with no reply id; the schema refuses a record with a file and a `mime` row turned record | pass | `python3 -m unittest tests.test_gmail_mcp tests.test_raw_form` |
 | ISC-27 | bash | a Takeout of a recorded message replaces it: `mime`, `owner-export`, the export's headers, attachments and search text, the record's text gone from search | pass | `python3 -m unittest tests.test_gmail_mcp.GmailMcpFetchTest.test_a_later_owner_export_replaces_the_record_with_the_original_bytes` |
 | ISC-28 | bash | `forget` without `--yes` counts and changes nothing; with `--yes` it removes only agent-fetch rows, their files, image files, senders, search rows and emptied threads; a fetched message a Takeout also holds survives | pass | `python3 -m unittest tests.test_gmail_mcp` (the three `forget` tests and `test_an_export_of_a_fetched_message_keeps_it_through_forget`) |
+| ISC-29 | bash | a wheel in a fresh venv gives `mailcrawl` and runs the README quick start | exit 0 | `scripts/wheel-install.sh` |
+| ISC-30 | bash | every `mailcrawl` line in the README and skill parses | pass | `python3 -m unittest tests.test_doc_commands` |
+| ISC-31 | bash | the skill folder would publish | `Would publish mailcrawl@<version>` | `clawhub publish .agents/skills/mailcrawl --slug mailcrawl --dry-run` |
 
 ## Harness
 
@@ -205,3 +216,4 @@ teardown: rm -rf "$ARCHIVE"
 - 2026-12-09: round 2 (on `2de4805`) found the image cleanup unsafe across accounts: images live in `<home>/images/`, shared by every account in that home, and `forget` checked only its own archive, so forgetting one account deleted a logo another still used. `forget` now keeps an image that an exported message of its account or any attachment in another archive in the home points to, decides that inside its lock, and `image_files` counts only what it deletes; a two-account test failed before the fix. The review also showed a Takeout moves the door even when its bytes differ from the fetched ones, keeping the fetched text and file; SPEC now says so. Whether keeping the fetched bytes in that case meets term 2(d) is the owner's call. The expiry stamp a moved thread keeps drops its vectors and model answers after 30 days, which was already true before; it becomes an issue, not a blocker.
 - 2026-12-09: K would not publish on a PASS that covered only the last delta, and flagged a test address on `hive.example.com`. The address is a reserved subdomain, but it became `hive@example.com` in the unpushed last commit (`74e7e24`). A full-range review of `0805e10..74e7e24` then found the daily refetch broken: a record's hash covers `labelIds` and `historyId`, which Gmail changes as the owner reads and files mail, so a refetch counted as a conflict and left labels frozen. A fetched record now refreshes a stored record (JSON, hash, history id, labels), or only the labels of a stored original; a test that changes a record's labels and history id between two fetches failed before the fix. ADR 0003 decision 2 now names `get_thread`.
 - 2026-12-09: the owner asked for F1 and F6 to be finished without stopping. ISC-23's fog is settled by a local run: the reader ships in this repository as `scripts/knowledge/mailcrawl-read.mjs`, with the commands and output of Knowledge's Composio `gmail-read.mjs`, so the scribe's procedure changes only in which reader it runs; offering it upstream stays the owner's call. The reader asks mailcrawl for the thread in Gmail's own thread shape (`thread --format gmail`), built from the stored raw body text, so Knowledge's unchanged `gmail-normalize.mjs` does triage and rows, and its rows match `mailcrawl thread` byte for byte. The one known difference is a message mailcrawl marked from me through another owner address, which upstream cannot see. Its `list` does not drop bulk or owner-only threads, as the Composio reader does through Gmail search; the upstream triage prefilter does that. `threads` now names the account address so the reader's `check` can print it.
+- 2026-12-09: the owner asked to release mailcrawl on ClawHub like the other crawlers (discrawl and slacrawl ship a skill in their repo and on ClawHub). The skill lives at `.agents/skills/mailcrawl/`, as theirs do, with a README and banner in the owner's skill style (banners made by K). The quick start found that account aliases are a closed list (`thehive`, `vcl`, `personal`) in `paths.py`, `taxonomy.py` and a `CHECK` on `accounts.alias`, so a friend could use only `personal`. Opening it needs a v18 table rebuild, more than this change, so it is its own pull request and the quick start uses `personal` meanwhile.
