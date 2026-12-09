@@ -1,0 +1,14 @@
+{
+  "labels": [
+    {
+      "labelId": "INBOX",
+      "name": "INBOX",
+      "labelType": "SYSTEM"
+    },
+    {
+      "labelId": "Label_7",
+      "name": "Receipts",
+      "labelType": "USER"
+    }
+  ]
+}

@@ -27,7 +27,7 @@ Writes to a provider (labels, archive, send) are not mailcrawl's job. They belon
 There are two doors, and the rules differ by door. See `docs/adr/0001-two-intake-doors.md`.
 
 - **Owner export.** The owner exports their own mail (Google Takeout mbox, `gog backup export`, later Outlook PST or IMAP dumps) and points mailcrawl at the file. No API access happens inside mailcrawl. The Takeout importer computes a SHA-256 fingerprint of the [normalized message bytes](docs/SPEC.md#41-takeout-mbox-import), excluding the mbox framing.
-- **Agent fetch.** An agent pulls mail through Executor, which holds the account (`docs/adr/0002-executor-as-source-layer.md`). mailcrawl never calls a Google endpoint itself. Until 1 February 2027, Executor's Google app reads Gmail over REST on its behalf under a dated exception in ADR 0001; from that date Google Workspace must go through Google's Workspace MCP servers or `gwscli` (ADR 0001, ISC-25). Google's AI Tools Addendum applies: derived data such as embeddings and memory indexes may not be kept more than 30 days.
+- **Agent fetch.** An agent pulls mail through Executor, which holds the account (`docs/adr/0002-executor-as-source-layer.md`). mailcrawl never calls a Google endpoint itself. Until 1 February 2027, Executor's Google app reads Gmail over REST on its behalf under a dated exception in ADR 0001. From that date `fetch` refuses that route and reads through Google's Gmail MCP server connected as an Executor app (ADR 0003, ISC-25). A message Google gives only as fields, not raw MIME, is kept as a structured record until an owner export brings its original bytes, and `forget` removes everything an agent fetched when the app is disconnected. Google's AI Tools Addendum applies: derived data such as embeddings and memory indexes may not be kept more than 30 days.
 
 ## Google Workspace terms (checked 2026-12-07)
 
@@ -47,7 +47,8 @@ Whether a personal, local archive with no model on the fetch path counts as an a
 ## What is proven
 
 - Agent fetch is held by `tests/test_agent_fetch.py` against a stand-in `executor`: every row `agent-fetch`, every thread stamped to expire, the original bytes kept, and a second fetch adds nothing.
-- 419 unit tests pass on Python 3.15 (run 2026-12-08: 24 skipped without sqlite-vec, none with sqlite-vec and pillow installed).
+- Fetch through Google's Gmail MCP server is held by `tests/test_gmail_mcp.py` against a stand-in shaped like Google's published tool reference (read 2026-12-09): only the four read tools under the given namespace, raw bytes for a body-only message, a structured record otherwise, a later Takeout replacing the record, and `forget` removing only agent-fetch mail. No call has reached the real Gmail MCP server or a real Executor app yet.
+- 437 unit tests pass on Python 3.15 (run 2026-12-09: 24 skipped without sqlite-vec).
 - A real Takeout of 2,055 messages (1,275 threads, 49 labels) imported with 0 errors on 2026-10-11. A second import added 0 messages. A `gog` export over it reconciled 1,634 messages and added 4. No Gmail writes. The run record stays on the owner's machine.
 - Every stored message records its intake door (schema v12). A v11 archive built by the previous code migrated in place on 2026-12-07: all rows became `owner-export`, and an empty or unknown door was refused even from the raw `sqlite3` shell. Synthetic fixtures only.
 - Every message has an archive key, `provider:account/message-id` (schema v13). On 2026-12-08 a v12 archive with 8 messages, built by the code at `main` (`30c5a1f`), migrated in place: 8 of 8 keys became `gmail:personal/<id>`, `search --json` returned the key, a reimport added 0, and an empty, malformed or duplicate key was refused from the raw `sqlite3` shell. Synthetic fixtures only.
@@ -58,6 +59,6 @@ Whether a personal, local archive with no model on the fetch path counts as an a
 ## Words
 
 - **Archive**: the local SQLite database for one account.
-- **Door**: the path a message took into the archive. Every message has exactly one first door.
+- **Door**: the path a message took into the archive. Every message has exactly one door: the one it first came through, until an owner export of the same message moves it to `owner-export` (ADR 0003).
 - **Derived data**: anything computed from messages, such as embeddings, kNN neighbours, Jev answers and review decisions.
 - **Consumer**: a program outside this repository that reads the archive through the read surface.

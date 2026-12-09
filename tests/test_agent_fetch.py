@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """`fetch` reads recent mail through Executor and records it through the agent-fetch door (ADR 0002, ISC-13 to ISC-16)."""
 
+import calendar
 import hashlib
 import io
 import json
@@ -27,6 +28,9 @@ READ_TOOLS = {
 
 class AgentFetchTest(unittest.TestCase):
     def setUp(self) -> None:
+        before_rest_ends = mock.patch("mailcrawl.clock.time.time", return_value=calendar.timegm((2027, 1, 15, 0, 0, 0)))
+        before_rest_ends.start()
+        self.addCleanup(before_rest_ends.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.log = self.home / "calls.jsonl"

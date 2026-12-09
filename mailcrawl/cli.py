@@ -38,6 +38,7 @@ from mailcrawl.configfile import (
 from mailcrawl.contract import ExportRejected, ManifestMismatch
 from mailcrawl.gognative import ExportInvalid
 from mailcrawl import agentfetch
+from mailcrawl.forget import forget_agent_fetch
 from mailcrawl.ingest import ImportResult, import_agent_fetch, import_gog_export, import_mbox
 from mailcrawl.output import spreadsheet_cell, terminal_text
 from mailcrawl.owner import recompute_from_me
@@ -88,6 +89,8 @@ def main(argv: list[str] | None = None) -> int:
             return _import(args)
         if args.command == "fetch":
             return _fetch(args)
+        if args.command == "forget":
+            return _forget(args)
         if args.command == "takeout":
             return _takeout(args)
         if args.command == "search":
@@ -178,7 +181,12 @@ def _parser() -> argparse.ArgumentParser:
     fetch.add_argument("--executor-account", required=True)
     fetch.add_argument("--max", type=int, default=50)
     fetch.add_argument("--executor", default="executor")
+    fetch.add_argument("--executor-namespace")
     fetch.add_argument("--taxonomy")
+
+    forgetting = sub.add_parser("forget")
+    forgetting.add_argument("--account", required=True)
+    forgetting.add_argument("--yes", action="store_true")
 
     takeout = sub.add_parser("takeout")
     takeout_sub = takeout.add_subparsers(dest="takeout_command", required=True)
@@ -317,6 +325,37 @@ def _init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _forget(args: argparse.Namespace) -> int:
+    alias = canonical_alias(args.account)
+    home = data_dir(args.home)
+    db_path = home / f"{alias}.db"
+    if not db_path.is_file():
+        raise UsageError("account is not initialized")
+    conn = connect(db_path)
+    try:
+        found = conn.execute("SELECT account_id FROM accounts WHERE alias = ?", (alias,)).fetchone()
+        if found is None:
+            raise UsageError("account is not initialized")
+        result = forget_agent_fetch(conn, int(found[0]), home / f"{alias}.raw", apply=args.yes)
+    finally:
+        conn.close()
+    _emit(
+        args,
+        {
+            "account": alias,
+            "applied": bool(args.yes),
+            "door": "agent-fetch",
+            "messages": result.messages,
+            "ok": True,
+            "image_files": result.image_files,
+            "raw_files": result.raw_files,
+            "threads_emptied": result.threads_emptied,
+            "threads_kept": result.threads_kept,
+        },
+    )
+    return 0
+
+
 def _fetch(args: argparse.Namespace) -> int:
     alias = canonical_alias(args.account)
     cfg = config_path(args.config)
@@ -331,7 +370,9 @@ def _fetch(args: argparse.Namespace) -> int:
         result = import_agent_fetch(
             conn,
             alias=alias,
-            fetch=lambda: agentfetch.fetch(args.executor, args.executor_account, args.max, home / f"{alias}.raw"),
+            fetch=lambda: agentfetch.fetch(
+                args.executor, args.executor_account, args.max, home / f"{alias}.raw", namespace=args.executor_namespace
+            ),
             taxonomy_path=catalogue,
             account_email=email,
             aliases=owner_addresses(cfg, alias),
@@ -349,6 +390,7 @@ def _fetch(args: argparse.Namespace) -> int:
             "n_dup": result.n_dup,
             "n_error": result.n_error,
             "n_new": result.n_new,
+            "n_completed": result.n_completed,
             "n_reconciled": result.n_reconciled,
             "n_refused": result.n_refused,
             "n_seen": result.n_seen,
@@ -407,6 +449,7 @@ def _import(args: argparse.Namespace) -> int:
             "n_dup": result.n_dup,
             "n_error": result.n_error,
             "n_new": result.n_new,
+            "n_completed": result.n_completed,
             "n_reconciled": result.n_reconciled,
             "n_refused": result.n_refused,
             "n_seen": result.n_seen,

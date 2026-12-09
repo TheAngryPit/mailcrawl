@@ -1,0 +1,277 @@
+# SPDX-License-Identifier: MIT
+"""`fetch` through Google's Gmail MCP server, structured records, export completion and `forget` (ADR 0003, ISC-25 to ISC-28)."""
+
+import base64
+import calendar
+import hashlib
+import io
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from mailcrawl import agentfetch
+from mailcrawl.cli import main
+from mailcrawl.contract import LabelRec
+from mailcrawl.schema import RECORD_SCHEMA
+
+ROOT = Path(__file__).resolve().parents[1]
+FAKE = ROOT / "testdata" / "executor" / "fake-gmail-mcp"
+NAMESPACE = "tools.gmailmcp"
+MCP_TOOLS = {"list_labels", "search_threads", "get_thread", "get_message"}
+PLAIN, RECORD = "d0000000000000d1", "d0000000000000d2"
+PLAIN_THREAD = "c0000000000000c1"
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+RECORD_THREAD = "c0000000000000c2"
+AFTER_REST = calendar.timegm((2027, 2, 1, 0, 0, 0))
+
+
+def _plain_takeout(path: Path) -> None:
+    ident = str(int(PLAIN, 16)).encode()
+    thread = str(int(PLAIN_THREAD, 16)).encode()
+    lines = [
+        b"From " + ident + b"@xxx Mon Dec 07 09:00:00 +0000 2026",
+        b"X-GM-THRID: " + thread,
+        b"X-GM-MSGID: " + ident,
+        b"X-Gmail-Labels: Inbox",
+        b"From: Ada Example <ada@example.com>",
+        b"To: Bo Example <bo@example.com>",
+        b"Subject: Plain hello",
+        b"Date: Mon, 07 Dec 2026 09:00:00 +0000",
+        b"Message-ID: <plain-1@example.com>",
+        b"MIME-Version: 1.0",
+        b"Content-Type: text/plain; charset=utf-8",
+        b"",
+        b"Hello from a body-only message.",
+        b"",
+    ]
+    path.write_bytes(b"\n".join(lines))
+
+
+def _takeout(path: Path) -> None:
+    ident = str(int(RECORD, 16)).encode()
+    thread = str(int(RECORD_THREAD, 16)).encode()
+    lines = [
+        b"From " + ident + b"@xxx Mon Dec 07 10:00:00 +0000 2026",
+        b"X-GM-THRID: " + thread,
+        b"X-GM-MSGID: " + ident,
+        b"X-Gmail-Labels: Inbox",
+        b"From: Example Shop <shop@example.com>",
+        b"Reply-To: help@example.com",
+        b"To: Ada <ada@example.com>",
+        b"Subject: Your receipt",
+        b"Date: Mon, 07 Dec 2026 10:00:00 +0000",
+        b"Message-ID: <receipt-2@example.com>",
+        b"MIME-Version: 1.0",
+        b'Content-Type: multipart/mixed; boundary="b"',
+        b"",
+        b"--b",
+        b"Content-Type: text/plain; charset=utf-8",
+        b"",
+        b"Thanks for your order of the green teapot.",
+        b"--b",
+        b'Content-Type: text/plain; name="note.txt"',
+        b'Content-Disposition: attachment; filename="note.txt"',
+        b"",
+        b"Gift wrap requested.",
+        b"--b--",
+        b"",
+    ]
+    path.write_bytes(b"\n".join(lines))
+
+
+class GmailMcpFetchTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.log = self.home / "calls.jsonl"
+        self._ok(["init", "--account", "personal", "--email", "ada@example.com"])
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_mcp_fetch_reaches_only_the_gmail_mcp_read_tools(self) -> None:
+        self._fetch()
+        paths = [json.loads(line)[1] for line in self.log.read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(paths)
+        for path in paths:
+            self.assertNotIn("tools.google.api.gmail", path)
+            prefix, tool = path.rsplit(".", 1)
+            self.assertEqual(prefix, NAMESPACE)
+            self.assertIn(tool, MCP_TOOLS)
+
+    def test_a_namespace_inside_the_google_rest_app_is_refused_before_any_call(self) -> None:
+        code, doc = self._fetch_with(["--executor-namespace", "tools.google.api.gmail.users"])
+        self.assertEqual((code, doc["error"]), (2, "usage"))
+        self.assertFalse(self.log.exists())
+
+    def test_the_rest_route_is_refused_from_1_february_2027(self) -> None:
+        with mock.patch("mailcrawl.clock.time.time", return_value=AFTER_REST):
+            code, doc = self._run(["fetch", "--account", "personal", "--executor-account", "acc_synthetic", "--executor", str(FAKE)])
+        self.assertEqual((code, doc["error"]), (2, "usage"))
+        self.assertIn("ADR 0003", doc["detail"])
+        self.assertFalse(self.log.exists())
+
+    def test_a_body_only_message_keeps_its_bytes_and_one_google_will_not_give_raw_becomes_a_record(self) -> None:
+        doc = self._fetch()
+        self.assertEqual((doc["n_new"], doc["n_error"]), (2, 0))
+        rows = self._rows("SELECT gmail_message_id, raw_form, raw_path, raw_sha256, raw_json, door FROM messages")
+        plain, record = rows[PLAIN], rows[RECORD]
+        self.assertEqual(plain[0], "mime")
+        self.assertEqual(hashlib.sha256(Path(plain[1]).read_bytes()).hexdigest(), plain[2])
+        self.assertEqual((record[0], record[1], record[4]), ("record", None, "agent-fetch"))
+        self.assertEqual(hashlib.sha256(record[3].encode()).hexdigest(), record[2])
+        stored = json.loads(record[3])
+        self.assertEqual((stored["schema"], stored["id"]), (RECORD_SCHEMA, RECORD))
+        self.assertEqual(len(list((self.home / "personal.raw").iterdir())), 1)
+        attachments = self._query("SELECT filename, size_bytes, stored_path, extracted_text FROM attachments")
+        self.assertEqual(attachments, [("receipt.pdf", None, None, None)])
+
+    def test_the_thread_reader_threads_a_record_by_thread_id_with_no_reply_id(self) -> None:
+        self._fetch()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = main(["--home", str(self.home), "--config", str(self.home / "config.toml"), "thread", "--account", "personal", "--id", RECORD_THREAD])
+        self.assertEqual(code, 0)
+        payload = json.loads(buf.getvalue().splitlines()[0])["payload"]
+        self.assertEqual((payload["message_id"], payload["reply_to_message_id"]), (RECORD, None))
+        self.assertEqual((payload["author_name"], payload["content"]), ("Example Shop", "Thanks for your order of the blue kettle."))
+
+    def test_a_later_owner_export_replaces_the_record_with_the_original_bytes(self) -> None:
+        self._fetch()
+        mbox = self.home / "takeout.mbox"
+        _takeout(mbox)
+        doc = self._ok(["import", "mbox", str(mbox), "--account", "personal"])
+        self.assertEqual((doc["n_completed"], doc["n_error"]), (1, 0))
+        row = self._rows("SELECT gmail_message_id, raw_form, door, raw_path, rfc822_message_id, reply_to_hdr FROM messages")[RECORD]
+        self.assertEqual(row[:2], ("mime", "owner-export"))
+        self.assertTrue(row[2].startswith("mbox:"))
+        self.assertEqual(row[3:], ("<receipt-2@example.com>", "help@example.com"))
+        self.assertEqual(self._hits("teapot"), [RECORD])
+        self.assertEqual(self._hits("kettle"), [])
+        self.assertEqual(self._query("SELECT filename FROM attachments"), [("note.txt",)])
+
+    def test_forget_counts_without_yes_and_with_yes_removes_only_agent_fetch_mail(self) -> None:
+        self._fetch()
+        mbox = self.home / "takeout.mbox"
+        _takeout(mbox)
+        self._ok(["import", "mbox", str(mbox), "--account", "personal"])
+        dry = self._ok(["forget", "--account", "personal"])
+        self.assertEqual((dry["applied"], dry["messages"], dry["raw_files"]), (False, 1, 1))
+        self.assertEqual(len(self._query("SELECT 1 FROM messages")), 2)
+        done = self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual((done["messages"], done["threads_emptied"], done["threads_kept"]), (1, 1, 0))
+        self.assertEqual(self._query("SELECT gmail_message_id, door FROM messages"), [(RECORD, "owner-export")])
+        self.assertEqual(list((self.home / "personal.raw").iterdir()), [])
+        self.assertEqual(self._hits("hello"), [])
+        self.assertEqual(self._hits("teapot"), [RECORD])
+
+    def test_an_export_of_a_fetched_message_keeps_it_through_forget(self) -> None:
+        self._fetch()
+        mbox = self.home / "plain.mbox"
+        _plain_takeout(mbox)
+        self._ok(["import", "mbox", str(mbox), "--account", "personal"])
+        self.assertEqual(self._rows("SELECT gmail_message_id, door FROM messages")[PLAIN], ("owner-export",))
+        done = self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual(done["messages"], 1)
+        self.assertEqual(self._query("SELECT gmail_message_id, door FROM messages"), [(PLAIN, "owner-export")])
+        self.assertEqual(self._hits("hello"), [PLAIN])
+
+    def test_forget_removes_the_senders_only_agent_fetched_mail_named(self) -> None:
+        self._fetch()
+        self.assertIn(("shop@example.com",), self._query("SELECT address_norm FROM senders"))
+        self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual(self._query("SELECT address_norm FROM senders"), [])
+
+    def test_forget_removes_the_image_files_of_agent_fetched_attachments(self) -> None:
+        self._fetch_logo("personal")
+        images = [Path(row[0]) for row in self._query("SELECT stored_path FROM attachments WHERE stored_path IS NOT NULL")]
+        self.assertEqual(len(images), 1)
+        self.assertTrue(images[0].is_file())
+        done = self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual(done["image_files"], 1)
+        self.assertFalse(images[0].exists())
+
+    def test_forget_keeps_an_image_another_account_in_the_same_home_still_uses(self) -> None:
+        self._ok(["init", "--account", "thehive", "--email", "hive@example.com"])
+        self._fetch_logo("personal")
+        self._fetch_logo("thehive")
+        images = [Path(row[0]) for row in self._query("SELECT stored_path FROM attachments WHERE stored_path IS NOT NULL")]
+        self.assertEqual(len(images), 1)
+        done = self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual(done["image_files"], 0)
+        self.assertTrue(images[0].is_file())
+
+    def _fetch_logo(self, alias: str) -> None:
+        body = (
+            b"From: Bob <bob@example.com>\r\nTo: ada@example.com\r\nSubject: logo\r\nDate: Mon, 07 Dec 2026 09:00:00 +0000\r\n"
+            b"Message-ID: <logo@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n"
+            b"--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nsee logo\r\n"
+            b"--b\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=\"logo.png\"\r\n"
+            b"Content-Transfer-Encoding: base64\r\n\r\n" + base64.encodebytes(PNG) + b"--b--\r\n"
+        )
+        raw_dir = self.home / f"{alias}.raw"
+        value = {"id": "e1", "threadId": "f1", "internalDate": "1796634000000", "labelIds": ["INBOX"], "raw": base64.urlsafe_b64encode(body).decode()}
+        executor_answer = agentfetch._keep_all((LabelRec("INBOX", "INBOX", "system"),), [agentfetch._message(value, "e1", raw_dir)], raw_dir)
+        with mock.patch("mailcrawl.agentfetch.fetch", return_value=executor_answer):
+            self._ok(["fetch", "--account", alias, "--executor-account", "acc_synthetic", "--executor", str(FAKE)])
+
+    def test_a_refetch_after_gmail_changed_a_record_refreshes_its_labels_without_an_error(self) -> None:
+        self._fetch()
+        changed = self.home / "gmail-mcp"
+        shutil.copytree(FAKE.parent / "gmail-mcp", changed)
+        answer = changed / f"get_message-{RECORD}-FULL_CONTENT.json"
+        record = json.loads(answer.read_text(encoding="utf-8"))
+        record.update(labelIds=["INBOX", "Label_9"], historyId="955")
+        answer.write_text(json.dumps(record), encoding="utf-8")
+        labels = json.loads((changed / "list_labels.json").read_text(encoding="utf-8"))
+        labels["labels"].append({"labelId": "Label_9", "name": "Archive", "labelType": "USER"})
+        (changed / "list_labels.json").write_text(json.dumps(labels), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"FAKE_GMAIL_MCP_DIR": str(changed)}):
+            doc = self._fetch()
+        self.assertEqual((doc["n_new"], doc["n_dup"], doc["n_error"]), (0, 2, 0))
+        stored = self._query(f"SELECT gmail_label_id FROM message_labels JOIN messages USING (msg_pk) WHERE gmail_message_id = '{RECORD}' ORDER BY 1")
+        self.assertEqual(stored, [("INBOX",), ("Label_9",)])
+        self.assertEqual(json.loads(self._query(f"SELECT raw_json FROM messages WHERE gmail_message_id = '{RECORD}'")[0][0])["historyId"], "955")
+
+    def _fetch(self) -> dict:
+        code, doc = self._fetch_with(["--executor-namespace", NAMESPACE])
+        self.assertEqual(code, 0, doc)
+        return doc
+
+    def _fetch_with(self, extra: list[str]) -> tuple[int, dict]:
+        with mock.patch.dict(os.environ, {"FAKE_EXECUTOR_LOG": str(self.log)}):
+            return self._run(["fetch", "--account", "personal", "--executor-account", "acc_synthetic", "--max", "5", "--executor", str(FAKE), *extra])
+
+    def _hits(self, query: str) -> list[str]:
+        return [hit["gmail_message_id"] for hit in self._ok(["search", "--account", "personal", query])["hits"]]
+
+    def _rows(self, sql: str) -> dict[str, tuple]:
+        return {row[0]: tuple(row[1:]) for row in self._query(sql)}
+
+    def _query(self, sql: str) -> list[tuple]:
+        raw = sqlite3.connect(self.home / "personal.db")
+        try:
+            return [tuple(row) for row in raw.execute(sql)]
+        finally:
+            raw.close()
+
+    def _ok(self, args: list[str]) -> dict:
+        code, doc = self._run(args)
+        self.assertEqual(code, 0, doc)
+        return doc
+
+    def _run(self, args: list[str]) -> tuple[int, dict]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = main(["--json", "--home", str(self.home), "--config", str(self.home / "config.toml"), *args])
+        return code, json.loads(buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

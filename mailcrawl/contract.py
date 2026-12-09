@@ -149,6 +149,7 @@ class MessageRec:
     references_hdr: str | None
     auth_results: str | None
     date_trusted: int = 1
+    raw_form: str = "mime"
 
 
 @dataclass(frozen=True)
