@@ -1,6 +1,6 @@
 # 0003. Gmail agent fetch through Google's Gmail MCP server
 
-Status: proposed, 2026-12-09. Needs the owner's yes.
+Status: accepted, 2026-12-09 (owner: "Yes, build it").
 
 ## Context
 
