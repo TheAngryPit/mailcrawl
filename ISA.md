@@ -1,11 +1,11 @@
 ---
 phase: climbing
-progress: 12/24
+progress: 13/24
 name: "mailcrawl"
 task: "Own every inbox locally, readable by any agent"
 slug: 20261207-mailcrawl
 started: 2026-12-07T23:30:00Z
-updated: 2026-12-08T00:39:57Z
+updated: 2026-12-09T16:48:58Z
 ---
 
 # mailcrawl
@@ -74,7 +74,7 @@ Why: the privacy floor that makes the archive safe to own.
 - [x] ISC-2: Anti: no model call runs outside a declared inference point
 - [x] ISC-3: Archive database files are created with mode 0600
 - [x] ISC-4: An unverified export layout exits with error `unsupported_schema`
-- [ ] ISC-5: Anti: no provider or Executor credential appears in the archive
+- [x] ISC-5: Anti: no provider or Executor credential appears in the archive (R20, `tests/test_no_credentials.py`, which fails on a stored copy of Executor's answer and on a printed failure detail; live 2026-12-09: the owner's real archive after its first 1,583 messages held 0 matches for 7 credential patterns, OAuth access and refresh tokens, Bearer values, client secrets, Executor keys and account ids)
 
 ### F1 · Owner-export intake
 
