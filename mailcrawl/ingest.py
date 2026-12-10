@@ -232,7 +232,7 @@ def _ingest(
                 fetch_dir=fetch_dir,
             )
             counts[outcome] += 1
-            if source == "agent-fetch" and outcome == "reconciled" and item.raw_path and not item.raw_path.startswith(RAW_PATH):
+            if source == "agent-fetch" and item.raw_path and not item.raw_path.startswith(RAW_PATH):
                 budget.replaced_files.append(Path(item.raw_path))
             if outcome == "conflict":
                 conflicts.append(item.gmail_message_id)

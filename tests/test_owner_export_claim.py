@@ -47,6 +47,15 @@ class OwnerExportClaimTest(unittest.TestCase):
         self._import_gog(None)
         self._assert_nothing_of_the_thread_can_expire()
 
+    def test_the_daily_fetch_after_a_same_bytes_gog_export_leaves_no_fetched_file(self) -> None:
+        self._import_gog(self.fetched_bytes)
+        self.assertFalse(self.fetched.exists())
+        for _ in range(2):
+            with mock.patch.dict(os.environ, {"FAKE_EXECUTOR_LOG": str(self.home / "calls.jsonl")}):
+                doc = self._ok(["fetch", "--account", "personal", "--executor-account", "acc_synthetic", "--max", "5", "--executor", str(FAKE), "--executor-namespace", NAMESPACE])
+            self.assertEqual(doc["n_error"], 0)
+            self.assertFalse(self.fetched.exists(), "a daily fetch left the fetched file with no row naming it")
+
     def test_a_gog_export_with_the_same_bytes_lifts_the_thread_expiry(self) -> None:
         self._import_gog(self.fetched_bytes)
         self._assert_nothing_of_the_thread_can_expire()
