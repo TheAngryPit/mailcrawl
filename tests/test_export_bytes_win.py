@@ -134,6 +134,28 @@ class ExportBytesWinTest(unittest.TestCase):
             self.assertEqual(doc["n_error"], 0)
             self.assertTrue(self.fetched.is_file(), f"a refetch through {home} deleted the raw file the row names")
 
+    def test_a_refetch_from_another_folder_keeps_a_file_a_relative_home_stored(self) -> None:
+        work, other = self.home / "work", self.home / "other"
+        work.mkdir()
+        other.mkdir()
+        start = Path.cwd()
+        self.addCleanup(os.chdir, start)
+        os.chdir(work)
+        self._ok(["init", "--account", "personal", "--email", "ada@example.com"], Path("arch"))
+        self._fetch(Path("arch"))
+        stored = work / Path(self._query(work / "arch", "SELECT raw_path FROM messages WHERE gmail_message_id = ?", PLAIN))
+        self.assertTrue(stored.is_file())
+        os.chdir(other)
+        self._fetch(work / "arch")
+        self.assertTrue(stored.is_file(), "a refetch from another folder deleted the file a relative home stored")
+
+    def _query(self, home: Path, sql: str, arg: str) -> str:
+        raw = sqlite3.connect(home / "personal.db")
+        try:
+            return str(raw.execute(sql, (arg,)).fetchone()[0])
+        finally:
+            raw.close()
+
     def _fetch(self, home: Path | None = None) -> dict:
         with mock.patch.dict(os.environ, {"FAKE_EXECUTOR_LOG": str(self.home / "calls.jsonl")}):
             return self._ok(["fetch", "--account", "personal", "--executor-account", "acc_synthetic", "--max", "5", "--executor", str(FAKE), "--executor-namespace", NAMESPACE], home)

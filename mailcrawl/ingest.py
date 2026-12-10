@@ -366,7 +366,7 @@ def _named_by_a_row(conn: sqlite3.Connection, path: Path) -> bool:
             if os.path.samefile(named, path):
                 return True
         except OSError:
-            continue
+            return True
     return False
 
 
