@@ -88,7 +88,7 @@ Report a vulnerability privately, as [SECURITY.md](SECURITY.md) describes.
 
 ## Status
 
-mailcrawl is pre-alpha, at schema v18. A real 2,055-message Takeout imported with 0 errors and a second import added none. A full multi-year mailbox is being proven now. Gmail is the only provider so far. Where it is going is in [ISA.md](ISA.md) and [docs/adr](docs/adr), and [the spec](docs/SPEC.md) is the behavior contract for every command.
+mailcrawl is pre-alpha, at schema v18. A real Gmail account of 105,568 messages from 2017 to 2026 (19 GB) imported with 0 errors; 13 were held back by the per-message size limits, and a second import added none. Gmail is the only provider so far. Where it is going is in [ISA.md](ISA.md) and [docs/adr](docs/adr), and [the spec](docs/SPEC.md) is the behavior contract for every command.
 
 ## Development
 

@@ -1,6 +1,6 @@
 ---
 phase: climbing
-progress: 29/33
+progress: 31/33
 name: "mailcrawl"
 task: "Own every inbox locally, readable by any agent"
 slug: 20261207-mailcrawl
@@ -84,8 +84,8 @@ Reach: `mailcrawl import mbox` and `mailcrawl import gog-export`.
 
 - [x] ISC-6: A real 2,055-message Takeout imports with zero errors
 - [x] ISC-7: A second import of the same Takeout adds zero messages
-- [ ] ISC-8: One full multi-year Gmail account imports with zero errors
-- [ ] ISC-9: README status matches what the archive has proven
+- [x] ISC-8: One full multi-year Gmail account imports with zero errors (2026-12-10, mailcrawl at 1bbf86d: a gog export of a real Gmail account, 105,568 messages from 2017 to 2026, 19 GB, imported with `--max-import-mib 65536`: n_error 0, n_new 103,972, n_dup 1,583 from an earlier Takeout, n_refused 13, all by the fixed per-message limits (12 `image_limit`, 1 `input_limit`, from the ledger); a second import gave n_new 0, n_dup 105,555, n_error 0. A 16,384 budget ran out of extracted text and rolled back with the archive unchanged)
+- [x] ISC-9: README status matches what the archive has proven (README Status names the 105,568-message import, its 13 refusals and the idempotent reimport, matching ISC-8)
 
 ### F2 · Intake doors
 
