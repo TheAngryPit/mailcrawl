@@ -573,15 +573,16 @@ Google returns no `Message-ID`, `In-Reply-To`, `References` or `Reply-To`, so th
 
 Each attachment becomes a row with its filename, type and Gmail id. It has no bytes, size or text, and its `extract_method` is `no_bytes`. Nothing reads a `record` row as original bytes: no file is written for it, and the schema refuses a `raw_path` on it.
 
-An owner export (`import mbox` or `import gog-export`) may later bring a message stored as a `record`. Its original bytes then replace the record:
+An owner export (`import mbox` or `import gog-export`) may later bring a message an agent fetched, stored either as a `record` or as `mime` bytes whose `raw_sha256` differs from the export's. The export's original bytes then replace the fetched copy, so an `owner-export` row never holds bytes an agent fetched (#96):
 
 - `raw_form` becomes `mime` and the door becomes `owner-export`;
 - the raw fields, headers, attachments and text are rewritten from the export;
-- both search indexes drop the record's text and index the export's.
+- both search indexes drop the fetched text and index the export's;
+- after the import commits, the fetched raw file is deleted when no row names it.
 
-The import reply counts these as `n_completed`, and the run row counts them in `n_dup`. A `mime` row is never replaced this way.
+The import reply counts these as `n_completed`, and the run row counts them in `n_dup`. A fetched `mime` copy with the same `raw_sha256` only changes its door. A row that came from an owner export is never replaced this way.
 
-`mailcrawl forget --account <alias> [--yes]` forgets what an agent fetched. The owner runs it after disconnecting the Executor app or revoking its access (the Addendum's term 2(d)). It acts on every message whose door is still `agent-fetch`; such a message has no owner-export copy. An owner export that brings a message an agent fetched moves its row to `owner-export`: a Takeout always does, because it never rewrites a row another source stored; a gog export does when it replaces a record or brings the same bytes, and a gog copy whose bytes conflict moves nothing. The row keeps the text and file it already had.
+`mailcrawl forget --account <alias> [--yes]` forgets what an agent fetched. The owner runs it after disconnecting the Executor app or revoking its access (the Addendum's term 2(d)). It acts on every message whose door is still `agent-fetch`; such a message has no owner-export copy. An owner export that brings a message an agent fetched moves its row to `owner-export`, and when the bytes differ the export's bytes replace the fetched ones, as above. A later fetch of an `owner-export` row never brings its bytes back: it refreshes labels like a reconciled import, and its raw file is deleted after the fetch commits when no row names it.
 
 Without `--yes` it changes nothing. It reports `messages`, `raw_files`, `image_files`, `threads_emptied` and `threads_kept`.
 

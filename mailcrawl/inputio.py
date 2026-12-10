@@ -166,6 +166,7 @@ class ImportBudget:
     extract_bytes: int = 0
     input_bytes: int = 0
     created_images: list[Path] = field(default_factory=list)
+    replaced_files: list[Path] = field(default_factory=list)
 
 
 import_budget: ContextVar[ImportBudget | None] = ContextVar("mailcrawl_import_budget", default=None)

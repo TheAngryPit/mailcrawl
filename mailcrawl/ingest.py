@@ -231,6 +231,8 @@ def _ingest(
                 aliases=aliases,
             )
             counts[outcome] += 1
+            if source == "agent-fetch" and outcome == "reconciled" and item.raw_path and not item.raw_path.startswith(RAW_PATH):
+                budget.replaced_files.append(Path(item.raw_path))
             if outcome == "conflict":
                 conflicts.append(item.gmail_message_id)
             elif outcome == "reconciled":
@@ -302,6 +304,9 @@ def _ingest(
             },
         )
         conn.commit()
+        for path in budget.replaced_files:
+            if not _named_by_a_row(conn, path):
+                path.unlink(missing_ok=True)
     except Exception:
         conn.rollback()
         for path in budget.created_images:
@@ -318,6 +323,22 @@ def _ingest(
         n_reconciled=counts["reconciled"],
         n_completed=counts["completed"],
     )
+
+
+def _named_by_a_row(conn: sqlite3.Connection, path: Path) -> bool:
+    if not path.exists():
+        return True
+    rows = conn.execute(
+        "SELECT raw_path FROM messages WHERE substr(raw_path, -length(?)) = ?",
+        (path.name, path.name),
+    ).fetchall()
+    for (named,) in rows:
+        try:
+            if os.path.samefile(named, path):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _load_export(export_dir: Path) -> tuple[ExportDocument, str]:
@@ -432,9 +453,9 @@ def _upsert_message(
 ) -> tuple[str, str | None]:
     """Return the outcome and, when a row already existed, its kept ``raw_sha256``.
 
-    A later gog import keeps an existing mbox row even when the hash differs,
-    refreshes its labels, and moves it off a provisional thread. An mbox import
-    never touches a row that came from another source.
+    An owner export replaces a row an agent fetched when the bytes differ. A
+    later gog import or fetch keeps an owner-export row even when the hash
+    differs, refreshes its labels, and moves it off a provisional thread.
     """
     door = DOOR_BY_SOURCE[source]
     thread_pk = _ensure_thread(conn, account_id, message.gmail_thread_id)
@@ -509,8 +530,14 @@ def _upsert_message(
         (account_id, message.gmail_message_id),
     ).fetchone()
     kept_sha = str(existing["raw_sha256"])
-    if existing["raw_form"] == "record" and door == "owner-export":
+    fetched_differs = existing["door"] == "agent-fetch" and kept_sha != message.raw_sha256
+    if door == "owner-export" and message.raw_form == "mime" and (existing["raw_form"] == "record" or fetched_differs):
         msg_pk = int(existing["msg_pk"])
+        fetched_file = str(existing["raw_path"] or "")
+        if fetched_file and not fetched_file.startswith(RAW_PATH) and fetched_file != message.raw_path:
+            budget = inputio.import_budget.get()
+            if budget is not None:
+                budget.replaced_files.append(Path(fetched_file))
         _complete_record(conn, account_id, msg_pk, message, source, (sender_id, is_from_me, from_me_origin, prov))
         if str(existing["gmail_thread_id"]) != message.gmail_thread_id:
             conn.execute("UPDATE messages SET thread_pk = ? WHERE msg_pk = ?", (thread_pk, msg_pk))
@@ -530,7 +557,7 @@ def _upsert_message(
         return "dup", kept_sha
     if kept_sha == message.raw_sha256:
         outcome = "dup"
-    elif from_mbox and source != "mbox":
+    elif (from_mbox and source != "mbox") or (source == "agent-fetch" and existing["door"] == "owner-export"):
         outcome = "reconciled"
     else:
         return "conflict", kept_sha
