@@ -374,7 +374,6 @@ BEGIN SELECT RAISE(ABORT, 'malformed archive key'); END;
 """
 
 NEXT_CHANGE = "(SELECT coalesce(max(change_seq), 0) + 1 FROM threads)"
-HAS_MESSAGES = "EXISTS (SELECT 1 FROM messages WHERE messages.thread_pk = threads.thread_pk)"
 
 READ_COLUMNS = (
     "internal_date", "date_trusted", "rfc822_message_id", "in_reply_to", "references_hdr", "sender_id",

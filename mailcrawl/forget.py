@@ -120,13 +120,11 @@ def _remove(conn: sqlite3.Connection, found: _Found, names: set[str], account_id
         for table in THREAD_TABLES:
             if table in names:
                 conn.execute(f"DELETE FROM {table} WHERE thread_pk IN ({gone})", found.emptied)
-        conn.execute(
-            f"UPDATE threads SET has_human_participant = NULL, derived_expires_at_ms = NULL WHERE thread_pk IN ({gone})",
-            found.emptied,
-        )
+        conn.execute(f"DELETE FROM threads WHERE thread_pk IN ({gone})", found.emptied)
     _recompute_threads(conn, account_id)
     for thread_pk in found.threads:
-        conn.execute(f"UPDATE threads SET change_seq = {NEXT_CHANGE} WHERE thread_pk = ?", (thread_pk,))
+        if thread_pk not in found.emptied:
+            conn.execute(f"UPDATE threads SET change_seq = {NEXT_CHANGE} WHERE thread_pk = ?", (thread_pk,))
     for sender_id in sorted({sender for _msg, _thread, sender in found.rows if sender is not None}):
         conn.execute(
             "DELETE FROM senders WHERE sender_id = ?"

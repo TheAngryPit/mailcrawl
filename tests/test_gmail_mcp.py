@@ -232,26 +232,32 @@ class GmailMcpFetchTest(unittest.TestCase):
         self.assertEqual(done["image_files"], 0)
         self.assertTrue(images[0].is_file())
 
-    def test_forget_lists_every_thread_it_changes_and_reports_an_emptied_one_as_gone(self) -> None:
+    def test_forget_lists_a_shrunk_thread_and_leaves_no_id_of_an_emptied_one(self) -> None:
         self._fetch()
         mbox = self.home / "sibling.mbox"
         _sibling_takeout(mbox)
         self._ok(["import", "mbox", str(mbox), "--account", "personal"])
         before = self._ok(["threads", "--account", "personal", "--changed-since", "0"])
         self.assertEqual(self._counts(before), {PLAIN_THREAD: 2, RECORD_THREAD: 1})
-        self._ok(["forget", "--account", "personal", "--yes"])
-        after = self._ok(["threads", "--account", "personal", "--changed-since", str(before["next"])])
-        self.assertEqual(self._counts(after), {PLAIN_THREAD: 1, RECORD_THREAD: 0})
-        gone = next(row for row in after["threads"] if row["thread_key"].endswith(RECORD_THREAD))
-        self.assertEqual((gone["first_msg_at"], gone["last_msg_at"], gone["subject_norm"]), (None, None, None))
-        self.assertEqual(self._ok(["threads", "--account", "personal", "--changed-since", str(after["next"])])["threads"], [])
-
-    def test_a_thread_forget_emptied_is_not_counted_as_mail(self) -> None:
-        self._fetch()
         self.assertEqual(self._ok(["stats", "--account", "personal"])["threads"], 2)
+        dump = self._archive_dump()
+        for ident in (PLAIN, RECORD, PLAIN_THREAD, RECORD_THREAD, SIBLING):
+            self.assertTrue(ident in dump, f"{ident} is missing before forget")
         self._ok(["forget", "--account", "personal", "--yes"])
-        self.assertEqual(self._query("SELECT count(*) FROM threads WHERE msg_count = 0"), [(2,)])
-        self.assertEqual(self._ok(["stats", "--account", "personal"])["threads"], 0)
+        dump = self._archive_dump()
+        for ident in (PLAIN, RECORD, RECORD_THREAD):
+            self.assertFalse(ident in dump, f"{ident} is still in the archive")
+        for ident in (PLAIN_THREAD, SIBLING):
+            self.assertTrue(ident in dump, f"{ident} was lost")
+        after = self._ok(["threads", "--account", "personal", "--changed-since", str(before["next"])])
+        self.assertEqual(self._counts(after), {PLAIN_THREAD: 1})
+        self.assertEqual(self._ok(["threads", "--account", "personal", "--changed-since", str(after["next"])])["threads"], [])
+        self.assertEqual(self._counts(self._ok(["threads", "--account", "personal", "--changed-since", "0"])), {PLAIN_THREAD: 1})
+        self.assertEqual(self._ok(["stats", "--account", "personal"])["threads"], 1)
+        self.assertEqual(self._hits("kettle"), [])
+        self.assertEqual(self._hits("hello"), [SIBLING])
+        code, doc = self._run(["thread", "--account", "personal", "--id", RECORD_THREAD])
+        self.assertEqual((code, doc["error"]), (2, "usage"))
 
     def test_forget_keeps_an_image_another_account_names_by_another_spelling(self) -> None:
         self._ok(["init", "--account", "thehive", "--email", "hive@example.com"])
@@ -299,6 +305,20 @@ class GmailMcpFetchTest(unittest.TestCase):
                     raw.execute(sql)
         finally:
             raw.close()
+
+    def _archive_dump(self) -> str:
+        raw = sqlite3.connect(self.home / "personal.db")
+        try:
+            tables = [row[0] for row in raw.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+            cells = [
+                cell.decode("latin-1") if isinstance(cell, bytes) else str(cell)
+                for table in tables
+                for row in raw.execute(f'SELECT * FROM "{table}"')
+                for cell in row
+            ]
+        finally:
+            raw.close()
+        return "\n".join(cells).lower()
 
     def _counts(self, listing: dict) -> dict[str, int]:
         return {row["thread_key"].split("/", 1)[1]: row["msg_count"] for row in listing["threads"]}

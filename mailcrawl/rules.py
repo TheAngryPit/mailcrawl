@@ -13,7 +13,6 @@ from pathlib import Path
 
 from mailcrawl.contract import GMAIL_LABEL_SQL
 from mailcrawl.paths import UsageError
-from mailcrawl.schema import HAS_MESSAGES
 from mailcrawl.taxonomy import CONTENT, ORIGIN, effective_keys
 from mailcrawl.textnorm import parse_address
 
@@ -157,7 +156,7 @@ def preview_rules(
     review: bool = False,
 ) -> list[Preview]:
     found: list[Preview] = []
-    threads = conn.execute(f"SELECT thread_pk FROM threads WHERE {HAS_MESSAGES} ORDER BY thread_pk").fetchall()
+    threads = conn.execute("SELECT thread_pk FROM threads ORDER BY thread_pk").fetchall()
     for thread in threads:
         thread_pk = int(thread[0])
         facts = _load(
@@ -197,7 +196,7 @@ def apply_rules(
     policy=None,
     review: bool = False,
 ) -> Coverage:
-    threads = conn.execute(f"SELECT thread_pk FROM threads WHERE {HAS_MESSAGES} ORDER BY thread_pk").fetchall()
+    threads = conn.execute("SELECT thread_pk FROM threads ORDER BY thread_pk").fetchall()
     for thread in threads:
         thread_pk = int(thread[0])
         _apply_thread(
@@ -217,7 +216,7 @@ def apply_rules(
 
 
 def coverage_counts(conn: sqlite3.Connection) -> Coverage:
-    threads = int(conn.execute(f"SELECT count(*) FROM threads WHERE {HAS_MESSAGES}").fetchone()[0])
+    threads = int(conn.execute("SELECT count(*) FROM threads").fetchone()[0])
     rows = conn.execute(
         """
         SELECT next_state, rule_id FROM decisions

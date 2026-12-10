@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from typing import Callable
 
 from mailcrawl.rules import supersede_current
-from mailcrawl.schema import HAS_MESSAGES
 
 ORIGINS = ("rule", "knn", "model", "human")
 _SOURCE_FOR_ORIGIN = {
@@ -55,7 +54,7 @@ def eligible_thread_pks(conn: sqlite3.Connection, *, include_image_only: bool = 
     rows = conn.execute(
         f"""
         SELECT thread_pk FROM threads
-        WHERE {HAS_MESSAGES} AND (
+        WHERE (
           NOT EXISTS (
             SELECT 1 FROM decisions
             WHERE decisions.thread_pk = threads.thread_pk

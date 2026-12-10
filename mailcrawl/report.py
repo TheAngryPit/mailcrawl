@@ -18,7 +18,6 @@ from mailcrawl.clock import as_of
 from mailcrawl.contract import GMAIL_LABEL_SQL
 from mailcrawl.reevaluate import revive_kind
 from mailcrawl.rules import RulesConfig, bundled_rules_path, load_rules, preview_rules
-from mailcrawl.schema import HAS_MESSAGES
 from mailcrawl.timefacts import thread_time_facts
 from mailcrawl.taxonomy import (
     GMAIL_CATEGORIES,
@@ -41,7 +40,7 @@ def stats(
     test_recipients: frozenset[str] = frozenset(),
 ) -> dict[str, object]:
     messages = int(conn.execute("SELECT count(*) FROM messages").fetchone()[0])
-    threads = int(conn.execute(f"SELECT count(*) FROM threads WHERE {HAS_MESSAGES}").fetchone()[0])
+    threads = int(conn.execute("SELECT count(*) FROM threads").fetchone()[0])
     senders = int(conn.execute("SELECT count(*) FROM senders").fetchone()[0])
     by_month: dict[str, int] = {}
     for (stamp,) in conn.execute(
