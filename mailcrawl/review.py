@@ -22,6 +22,7 @@ from mailcrawl.inference import enabled_points, enter_model, invoke
 from mailcrawl.paths import UsageError
 from mailcrawl.reevaluate import revive_kind
 from mailcrawl.rules import supersede_current
+from mailcrawl.schema import HAS_MESSAGES
 from mailcrawl.store import derived_expired
 from mailcrawl.threads import embeddable_image
 from mailcrawl.textnorm import parse_address
@@ -1017,7 +1018,7 @@ def _queue_sql(scope: ReviewScope) -> tuple[str, list[object]]:
         LEFT JOIN decisions
           ON decisions.thread_pk = threads.thread_pk
          AND decisions.superseded_by IS NULL
-        WHERE {where}
+        WHERE {HAS_MESSAGES} AND ({where})
         ORDER BY threads.thread_pk
     """
     if scope.limit is not None:

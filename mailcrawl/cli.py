@@ -350,6 +350,7 @@ def _forget(args: argparse.Namespace) -> int:
             "messages": result.messages,
             "ok": True,
             "image_files": result.image_files,
+            "ledger_entries": result.ledger_entries,
             "raw_files": result.raw_files,
             "threads_emptied": result.threads_emptied,
             "threads_kept": result.threads_kept,

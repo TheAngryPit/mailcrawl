@@ -47,6 +47,12 @@ HEADER_ALLOW = (
 
 ALIAS_CHECK = "length(alias) BETWEEN 1 AND 32 AND alias GLOB '[a-z0-9]*' AND alias NOT GLOB '*[^a-z0-9_-]*'"
 
+LEDGER_NO_UPDATE_SQL = """CREATE TRIGGER IF NOT EXISTS ledger_no_update
+BEFORE UPDATE ON ledger
+BEGIN
+  SELECT RAISE(ABORT, 'ledger is append-only');
+END;"""
+
 _SCHEMA_PREFIX = """
 CREATE TABLE IF NOT EXISTS accounts (
   account_id INTEGER PRIMARY KEY,
@@ -216,11 +222,7 @@ CREATE TABLE IF NOT EXISTS ledger (
   prev_hash TEXT NOT NULL,
   row_hash TEXT NOT NULL
 );
-CREATE TRIGGER IF NOT EXISTS ledger_no_update
-BEFORE UPDATE ON ledger
-BEGIN
-  SELECT RAISE(ABORT, 'ledger is append-only');
-END;
+""" + LEDGER_NO_UPDATE_SQL + """
 CREATE TRIGGER IF NOT EXISTS ledger_no_delete
 BEFORE DELETE ON ledger
 BEGIN
@@ -371,7 +373,8 @@ WHEN {_KEY_SHAPE}
 BEGIN SELECT RAISE(ABORT, 'malformed archive key'); END;
 """
 
-_NEXT_CHANGE = "(SELECT coalesce(max(change_seq), 0) + 1 FROM threads)"
+NEXT_CHANGE = "(SELECT coalesce(max(change_seq), 0) + 1 FROM threads)"
+HAS_MESSAGES = "EXISTS (SELECT 1 FROM messages WHERE messages.thread_pk = threads.thread_pk)"
 
 READ_COLUMNS = (
     "internal_date", "date_trusted", "rfc822_message_id", "in_reply_to", "references_hdr", "sender_id",
@@ -387,20 +390,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS thread_change ON threads(change_seq);
 CREATE TRIGGER IF NOT EXISTS threads_change_on_insert
 AFTER INSERT ON messages
 BEGIN
-  UPDATE threads SET change_seq = {_NEXT_CHANGE} WHERE thread_pk = NEW.thread_pk;
+  UPDATE threads SET change_seq = {NEXT_CHANGE} WHERE thread_pk = NEW.thread_pk;
 END;
 CREATE TRIGGER IF NOT EXISTS threads_change_on_move
 AFTER UPDATE OF thread_pk ON messages
 WHEN OLD.thread_pk IS NOT NEW.thread_pk
 BEGIN
-  UPDATE threads SET change_seq = {_NEXT_CHANGE} WHERE thread_pk = OLD.thread_pk;
-  UPDATE threads SET change_seq = {_NEXT_CHANGE} WHERE thread_pk = NEW.thread_pk;
+  UPDATE threads SET change_seq = {NEXT_CHANGE} WHERE thread_pk = OLD.thread_pk;
+  UPDATE threads SET change_seq = {NEXT_CHANGE} WHERE thread_pk = NEW.thread_pk;
 END;
 CREATE TRIGGER IF NOT EXISTS threads_change_on_edit
 AFTER UPDATE ON messages
 WHEN OLD.thread_pk IS NEW.thread_pk AND ({_CONTENT_CHANGED})
 BEGIN
-  UPDATE threads SET change_seq = {_NEXT_CHANGE} WHERE thread_pk = NEW.thread_pk;
+  UPDATE threads SET change_seq = {NEXT_CHANGE} WHERE thread_pk = NEW.thread_pk;
 END;
 """
 

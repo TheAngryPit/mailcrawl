@@ -246,6 +246,13 @@ class GmailMcpFetchTest(unittest.TestCase):
         self.assertEqual((gone["first_msg_at"], gone["last_msg_at"], gone["subject_norm"]), (None, None, None))
         self.assertEqual(self._ok(["threads", "--account", "personal", "--changed-since", str(after["next"])])["threads"], [])
 
+    def test_a_thread_forget_emptied_is_not_counted_as_mail(self) -> None:
+        self._fetch()
+        self.assertEqual(self._ok(["stats", "--account", "personal"])["threads"], 2)
+        self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual(self._query("SELECT count(*) FROM threads WHERE msg_count = 0"), [(2,)])
+        self.assertEqual(self._ok(["stats", "--account", "personal"])["threads"], 0)
+
     def test_forget_keeps_an_image_another_account_names_by_another_spelling(self) -> None:
         self._ok(["init", "--account", "thehive", "--email", "hive@example.com"])
         self._fetch_logo("personal")
