@@ -121,12 +121,14 @@ class BudgetFromExportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             mbox = root / "big.mbox"
-            _write_mbox(mbox, messages=18, body_mib=29)
+            _write_mbox(mbox, messages=2, body_mib=0)
+            with mbox.open("r+b") as out:
+                out.seek(0, 2)
+                out.truncate(out.tell() + ((OLD_DEFAULT_MIB + 8) << 20))
             self.assertGreater(mbox.stat().st_size, OLD_DEFAULT_MIB << 20)
             code, doc = _run([*_init(root, "big"), "import", "mbox", str(mbox), "--alias", "personal"])
             self.assertEqual(code, 0, doc)
-            self.assertEqual(doc["n_new"], 18)
-            self.assertEqual(doc["n_error"], 0)
+            self.assertEqual((doc["n_new"], doc["n_refused"], doc["n_error"]), (1, 1, 0))
             self.assertGreaterEqual(doc["max_import_mib"], mbox.stat().st_size >> 20)
             self.assertLessEqual(doc["max_import_mib"], inputio.MAX_IMPORT_MIB)
 
