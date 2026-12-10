@@ -589,13 +589,13 @@ Without `--yes` it changes nothing. It reports `messages`, `raw_files`, `image_f
 With `--yes` it does the following in one transaction:
 
 - removes those messages with their labels, headers and attachment rows;
-- removes their search index entries, and the model answers and vectors of their threads;
+- removes their search index entries and merges both index tables (`optimize`), so no word of them stays in an index segment, and removes the model answers and vectors of their threads;
 - removes every thread they leave without a message, with its decisions, mutes and derived rows, so that no row of the archive holds its Gmail thread id;
 - recounts the threads that still hold owner-export mail, and gives each of them the next change number;
 - removes each sender only those messages named, unless the owner recorded a decision about that sender;
 - removes the ids of those messages from the ledger: each row that names one is rewritten without it, the hash chain is written again from the first rewritten row on, and one `forget` row records `messages` and `ledger_entries` and no id. The ledger refuses every other update and delete.
 
-The lock is taken before it reads which messages to forget, so a fetch or import running at the same time waits. After the transaction it deletes the kept `.eml` files under `<home>/<alias>.raw/`, and each attachment image under `<home>/images/` that no exported message of this account and no attachment in another account's archive in the same home still points to. A path points to an image when it is the same file, however the path is spelled (a symlinked or relative home). `image_files` counts those images. It exits 0 with `"applied": true`.
+The lock is taken before it reads which messages to forget, so a fetch or import running at the same time waits. `secure_delete` is on for the rest of the command, so the pages it frees are zeroed in the database file. After the transaction it deletes the kept `.eml` files under `<home>/<alias>.raw/`, and each attachment image under `<home>/images/` that no exported message of this account and no attachment in another account's archive in the same home still points to. A path points to an image when it is the same file, however the path is spelled (a symlinked or relative home). `image_files` counts those images. It exits 0 with `"applied": true`.
 
 ### Not yet specified
 The phase plan leaves these items unspecified. They are undecided.

@@ -306,6 +306,36 @@ class GmailMcpFetchTest(unittest.TestCase):
         finally:
             raw.close()
 
+    def test_forget_leaves_no_word_of_a_forgotten_message_in_any_table(self) -> None:
+        forgotten, kept = "e0000000000000e1", "e0000000000000e2"
+        self._fetch_logo("personal", forgotten, text="zephyrquill")
+        self._fetch_logo("personal", kept, text="marigoldstem")
+        self._query_write("UPDATE messages SET door = 'owner-export' WHERE gmail_message_id = ?", kept)
+        self.assertEqual(self._hits("zephyrquill"), [forgotten])
+        dump = self._archive_dump()
+        self.assertTrue("zephyrquill" in dump and "marigoldstem" in dump)
+        self.assertIn("zephyrquill", self._index_terms("msg_fts"))
+        self.assertIn("yrq", self._index_terms("msg_trigram"))
+        self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual((self._hits("zephyrquill"), self._hits("marigoldstem")), ([], [kept]))
+        dump = self._archive_dump()
+        self.assertFalse("zephyrquill" in dump, "a word of the forgotten message is still in a table")
+        self.assertTrue("marigoldstem" in dump, "the kept message lost its word")
+        self.assertNotIn("zephyrquill", self._index_terms("msg_fts"))
+        self.assertNotIn("yrq", self._index_terms("msg_trigram"))
+        self.assertIn("marigoldstem", self._index_terms("msg_fts"))
+        on_disk = b"".join(path.read_bytes() for path in self.home.glob("personal.db*") if path.is_file())
+        self.assertNotIn(b"zephyrquill", on_disk)
+        self.assertIn(b"marigoldstem", on_disk)
+
+    def _index_terms(self, table: str) -> set[str]:
+        raw = sqlite3.connect(self.home / "personal.db")
+        try:
+            raw.execute(f"CREATE VIRTUAL TABLE temp.terms USING fts5vocab(main, {table}, 'row')")
+            return {row[0] for row in raw.execute("SELECT term FROM temp.terms")}
+        finally:
+            raw.close()
+
     def _archive_dump(self) -> str:
         raw = sqlite3.connect(self.home / "personal.db")
         try:

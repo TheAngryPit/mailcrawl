@@ -19,6 +19,7 @@ from mailcrawl.schema import DERIVED_TABLES, NEXT_CHANGE
 from mailcrawl.store import _attachment_text
 
 VECTOR_TABLES = ("vec_classification", "vec_search", "vec_image")
+FTS_TABLES = ("msg_fts", "msg_trigram")
 THREAD_TABLES = ("decisions", "thread_mutes")
 
 
@@ -39,6 +40,7 @@ def forget_agent_fetch(conn: sqlite3.Connection, account_id: int, raw_dir: Path,
 
         require_vec(conn)
     if apply:
+        conn.execute("PRAGMA secure_delete = ON")
         conn.execute("BEGIN IMMEDIATE")
     try:
         found = _found(conn, account_id, raw_dir)
@@ -111,6 +113,9 @@ def _remove(conn: sqlite3.Connection, found: _Found, names: set[str], account_id
     for msg_pk, _thread_pk, _sender in found.rows:
         _unindex(conn, msg_pk)
         conn.execute("DELETE FROM messages WHERE msg_pk = ?", (msg_pk,))
+    for table in FTS_TABLES:
+        if table in names:
+            conn.execute(f"INSERT INTO {table}({table}) VALUES ('optimize')")
     marks = ",".join("?" * len(found.threads))
     for table in (*DERIVED_TABLES, *VECTOR_TABLES):
         if table in names:
