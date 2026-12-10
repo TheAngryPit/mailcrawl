@@ -33,6 +33,36 @@ MAX_IMPORT_EXTRACT_BYTES = 64 << 20
 
 MIN_IMPORT_MIB = 1
 MAX_IMPORT_MIB = 65536
+DEFAULT_IMPORT_MIB = 512
+IMPORT_MIB_PER_EXPORT_MIB = 4
+
+
+def export_bytes(path: Path) -> int:
+    """Bytes on disk of an export: a file's size, or every regular file under a directory."""
+    try:
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode):
+            return info.st_size
+        if not stat.S_ISDIR(info.st_mode):
+            return 0
+    except OSError:
+        return 0
+    total = 0
+    for folder, _, names in os.walk(path):
+        for name in names:
+            try:
+                entry = os.lstat(os.path.join(folder, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(entry.st_mode):
+                total += entry.st_size
+    return total
+
+
+def import_mib_for(path: Path) -> int:
+    """The budget an export needs: four times its size on disk, from 512 up to the 65536 maximum."""
+    wanted = -(-export_bytes(path) * IMPORT_MIB_PER_EXPORT_MIB // (1 << 20))
+    return min(MAX_IMPORT_MIB, max(DEFAULT_IMPORT_MIB, wanted))
 
 
 @contextmanager

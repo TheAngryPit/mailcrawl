@@ -57,7 +57,7 @@ mailcrawl reads exports you made yourself, so importing never talks to your prov
 | Google Takeout mbox | `mailcrawl --json import mbox <file.mbox> --account personal` |
 | gog backup export | `mailcrawl --json import gog-export --account personal --dir <export>` |
 
-A second import of the same export adds nothing. A Takeout over 512 MiB needs `--max-import-mib`. An export whose layout mailcrawl does not recognise exits with `unsupported_schema` instead of guessing. [docs/IMPORTING.md](docs/IMPORTING.md) has both layouts, the per-run budgets, and how a later gog export refreshes a Takeout row.
+A second import of the same export adds nothing. The import sizes its budget from the export on disk and reports it as `max_import_mib`; `--max-import-mib` overrides it. An export whose layout mailcrawl does not recognise exits with `unsupported_schema` instead of guessing. [docs/IMPORTING.md](docs/IMPORTING.md) has both layouts, the per-run budgets, and how a later gog export refreshes a Takeout row.
 
 ## Search and read
 
