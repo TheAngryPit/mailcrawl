@@ -46,11 +46,11 @@ def _owner_mbox(path: Path) -> None:
     path.write_bytes(b"\n".join(head) + b"\n" + _owner_eml().replace(b"\r\n", b"\n"))
 
 
-def _owner_gog(root: Path) -> None:
+def _owner_gog(root: Path, eml_bytes: bytes | None = None) -> None:
     account = root / "gmail" / "acct_synthetic"
     eml = account / "messages" / "2026" / "12" / "plain.eml"
     eml.parent.mkdir(parents=True)
-    eml.write_bytes(_owner_eml())
+    eml.write_bytes(_owner_eml() if eml_bytes is None else eml_bytes)
     (account / "labels.json").write_text(json.dumps([{"id": "INBOX", "name": "INBOX", "type": "system"}]), encoding="utf-8")
     entry = {
         "id": PLAIN,
@@ -133,6 +133,28 @@ class ExportBytesWinTest(unittest.TestCase):
             doc = self._fetch(home)
             self.assertEqual(doc["n_error"], 0)
             self.assertTrue(self.fetched.is_file(), f"a refetch through {home} deleted the raw file the row names")
+
+    def test_a_refetch_from_another_folder_keeps_a_file_a_relative_home_stored(self) -> None:
+        work, other = self.home / "work", self.home / "other"
+        work.mkdir()
+        other.mkdir()
+        start = Path.cwd()
+        self.addCleanup(os.chdir, start)
+        os.chdir(work)
+        self._ok(["init", "--account", "personal", "--email", "ada@example.com"], Path("arch"))
+        self._fetch(Path("arch"))
+        stored = work / Path(self._query(work / "arch", "SELECT raw_path FROM messages WHERE gmail_message_id = ?", PLAIN))
+        self.assertTrue(stored.is_file())
+        os.chdir(other)
+        self._fetch(work / "arch")
+        self.assertTrue(stored.is_file(), "a refetch from another folder deleted the file a relative home stored")
+
+    def _query(self, home: Path, sql: str, arg: str) -> str:
+        raw = sqlite3.connect(home / "personal.db")
+        try:
+            return str(raw.execute(sql, (arg,)).fetchone()[0])
+        finally:
+            raw.close()
 
     def _fetch(self, home: Path | None = None) -> dict:
         with mock.patch.dict(os.environ, {"FAKE_EXECUTOR_LOG": str(self.home / "calls.jsonl")}):
