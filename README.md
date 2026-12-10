@@ -103,4 +103,6 @@ Fixtures are synthetic and use `example.com`; real mail never enters the reposit
 
 [MIT](LICENSE). Libraries and models it can download are named in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
+The agent skill in [`.agents/skills/mailcrawl`](.agents/skills/mailcrawl) is [MIT-0](.agents/skills/mailcrawl/LICENSE), the license ClawHub requires for every skill it publishes.
+
 [Built by a storyteller who builds the worlds he imagines.](https://github.com/TheAngryPit)
