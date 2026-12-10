@@ -414,7 +414,11 @@ def _import(args: argparse.Namespace) -> int:
     conn = connect(db_path)
     try:
         result: ImportResult
-        with inputio.scaled_import_limits(args.max_import_mib):
+        source = Path(args.dir) if args.import_command == "gog-export" else Path(args.file)
+        if source.parent.name == "gmail" and args.import_command == "gog-export":
+            source = source.parent.parent
+        budget_mib = args.max_import_mib if args.max_import_mib is not None else inputio.import_mib_for(source)
+        with inputio.scaled_import_limits(budget_mib):
             if args.import_command == "gog-export":
                 aliases = owner_addresses(cfg, alias)
                 result = import_gog_export(
@@ -449,6 +453,7 @@ def _import(args: argparse.Namespace) -> int:
             "database": str(db_path),
             "missing_labels": absent,
             "n_dup": result.n_dup,
+            "max_import_mib": budget_mib,
             "n_error": result.n_error,
             "n_new": result.n_new,
             "n_completed": result.n_completed,
