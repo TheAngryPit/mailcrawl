@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Once the owner's export holds a message, agent-fetch rules no longer govern it (ADR 0001, ADR 0003, ISC-18, ISC-35, #94)."""
+"""Once the owner's export holds a message, agent-fetch rules no longer govern it (ADR 0001, ADR 0003, ISC-18, ISC-36, #94)."""
 
 import io
 import json
