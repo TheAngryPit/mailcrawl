@@ -25,7 +25,7 @@ from mailcrawl.contract import (
 from mailcrawl.gognative import load_labels, load_native
 from mailcrawl.mbox import PROVISIONAL, RAW_PATH, MboxSource, Refused
 from mailcrawl.paths import UsageError
-from mailcrawl.schema import TEXT_RULE
+from mailcrawl.schema import RETENTION_MS, TEXT_RULE
 from mailcrawl.taxonomy import axis_of, generic_category, load_taxonomy
 from mailcrawl.store import _attachment_text, index_message, rederive_text
 from mailcrawl.owner import classify_from_me
@@ -140,17 +140,16 @@ def import_mbox(
         )
     }
     known.update({label.name: label for label in seed})
-    source = MboxSource(
-        mbox_path,
-        known,
-        seed,
-        label_map=mapping,
-        stored=lambda key: conn.execute(
-            "SELECT 1 FROM messages WHERE account_id = ? AND gmail_message_id = ? AND text_rule = ? AND door = 'owner-export'",
+    fetch_dir = _fetch_dir(conn, alias)
+
+    def stored(key: str) -> bool:
+        row = conn.execute(
+            "SELECT raw_path FROM messages WHERE account_id = ? AND gmail_message_id = ? AND text_rule = ? AND door = 'owner-export'",
             (account_id, key, TEXT_RULE),
         ).fetchone()
-        is not None,
-    )
+        return row is not None and not _in_fetch_dir(str(row[0] or ""), fetch_dir)
+
+    source = MboxSource(mbox_path, known, seed, label_map=mapping, stored=stored)
     result = _ingest(
         conn,
         account_id=account_id,
@@ -202,6 +201,7 @@ def _ingest(
     known_labels = {row[0] for row in conn.execute("SELECT gmail_label_id FROM labels WHERE account_id = ?", (account_id,))}
     budget = inputio.ImportBudget()
     budget_token = inputio.import_budget.set(budget)
+    fetch_dir = _fetch_dir(conn, alias)
     try:
         for item in items:
             if isinstance(item, LabelRec):
@@ -229,6 +229,7 @@ def _ingest(
                 version=version,
                 me=me,
                 aliases=aliases,
+                fetch_dir=fetch_dir,
             )
             counts[outcome] += 1
             if source == "agent-fetch" and outcome == "reconciled" and item.raw_path and not item.raw_path.startswith(RAW_PATH):
@@ -247,6 +248,7 @@ def _ingest(
         n_seen = sum(counts.values()) + len(refused)
         _drop_empty_provisional_threads(conn, account_id)
         _recompute_threads(conn, account_id)
+        _recompute_expiry(conn, account_id)
         _recompute_senders(conn, account_id)
         _touch_label_seen(conn, account_id)
         updated_at = conn.execute(
@@ -322,6 +324,33 @@ def _ingest(
         n_refused=len(refused),
         n_reconciled=counts["reconciled"],
         n_completed=counts["completed"],
+    )
+
+
+def _fetch_dir(conn: sqlite3.Connection, alias: str) -> Path | None:
+    listed = conn.execute("PRAGMA database_list").fetchone()
+    db_file = "" if listed is None else str(listed[2] or "")
+    return Path(db_file).resolve().parent / f"{alias}.raw" if db_file else None
+
+
+def _in_fetch_dir(raw_path: str, fetch_dir: Path | None) -> bool:
+    if fetch_dir is None or not raw_path or raw_path.startswith(RAW_PATH) or Path(raw_path).parent.name != fetch_dir.name:
+        return False
+    try:
+        Path(raw_path).resolve().relative_to(fetch_dir)
+    except ValueError:
+        return False
+    return True
+
+
+def _recompute_expiry(conn: sqlite3.Connection, account_id: int) -> None:
+    oldest_fetch = f"""(
+      SELECT min(imported_at) * 1000 + {RETENTION_MS} FROM messages
+      WHERE messages.thread_pk = threads.thread_pk AND messages.door = 'agent-fetch'
+    )"""
+    conn.execute(
+        f"UPDATE threads SET derived_expires_at_ms = {oldest_fetch} WHERE account_id = ? AND derived_expires_at_ms IS NOT {oldest_fetch}",
+        (account_id,),
     )
 
 
@@ -450,6 +479,7 @@ def _upsert_message(
     version: str,
     me: str,
     aliases: frozenset[str] = frozenset(),
+    fetch_dir: Path | None = None,
 ) -> tuple[str, str | None]:
     """Return the outcome and, when a row already existed, its kept ``raw_sha256``.
 
@@ -523,17 +553,19 @@ def _upsert_message(
         return "new", None
     existing = conn.execute(
         """
-        SELECT messages.msg_pk, messages.raw_sha256, messages.raw_path, messages.raw_form, messages.door, threads.gmail_thread_id
+        SELECT messages.msg_pk, messages.thread_pk, messages.raw_sha256, messages.raw_path, messages.raw_form, messages.door, threads.gmail_thread_id
         FROM messages JOIN threads ON threads.thread_pk = messages.thread_pk
         WHERE messages.account_id = ? AND messages.gmail_message_id = ?
         """,
         (account_id, message.gmail_message_id),
     ).fetchone()
     kept_sha = str(existing["raw_sha256"])
+    fetched_file = str(existing["raw_path"] or "")
+    owner_mime = door == "owner-export" and message.raw_form == "mime"
+    fetch_held = owner_mime and _in_fetch_dir(fetched_file, fetch_dir)
     fetched_differs = existing["door"] == "agent-fetch" and kept_sha != message.raw_sha256
-    if door == "owner-export" and message.raw_form == "mime" and (existing["raw_form"] == "record" or fetched_differs):
+    if owner_mime and (existing["raw_form"] == "record" or fetched_differs or (fetch_held and kept_sha != message.raw_sha256)):
         msg_pk = int(existing["msg_pk"])
-        fetched_file = str(existing["raw_path"] or "")
         if fetched_file and not fetched_file.startswith(RAW_PATH) and fetched_file != message.raw_path:
             budget = inputio.import_budget.get()
             if budget is not None:
@@ -542,6 +574,11 @@ def _upsert_message(
         if str(existing["gmail_thread_id"]) != message.gmail_thread_id:
             conn.execute("UPDATE messages SET thread_pk = ? WHERE msg_pk = ?", (thread_pk, msg_pk))
         return "completed", kept_sha
+    if fetch_held and message.raw_path and message.raw_path != fetched_file:
+        conn.execute("UPDATE messages SET raw_path = ? WHERE msg_pk = ?", (message.raw_path, int(existing["msg_pk"])))
+        budget = inputio.import_budget.get()
+        if budget is not None:
+            budget.replaced_files.append(Path(fetched_file))
     if message.raw_form == "record":
         msg_pk = int(existing["msg_pk"])
         if existing["raw_form"] == "record":
