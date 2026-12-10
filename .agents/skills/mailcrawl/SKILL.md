@@ -16,7 +16,7 @@ mailcrawl keeps the owner's mail in a private SQLite archive on their machine, b
 
 ## Where it lives
 
-- Command: `mailcrawl` (from `python3 -m pip install .` in a checkout of `TheAngryPit/mailcrawl`). `python3 -m mailcrawl` is the same program.
+- Command: `mailcrawl`, from `brew install theangrypit/tap/mailcrawl` or `python3 -m pip install .` in a checkout of `TheAngryPit/mailcrawl`. `python3 -m mailcrawl` is the same program.
 - Archive: one `<account>.db` per account under `MAILCRAWL_HOME`, or `~/.local/share/mailcrawl` when it is unset. Pass `--home <dir>` to point at another archive. The global flags `--home`, `--config` and `--json` go before the subcommand.
 - Config: `~/.config/mailcrawl/config.toml`, or `--config <file>`. It names each account's own address.
 - Accounts are short aliases the owner chose, such as `personal`. Ask which one when the question does not say.

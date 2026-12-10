@@ -6,7 +6,7 @@ Search your local mail archive, read-only.
 
 ## Install
 
-Install [mailcrawl from ClawHub](https://clawhub.ai/theangrypit/mailcrawl). The skill uses the `mailcrawl` command; install it from [TheAngryPit/mailcrawl](https://github.com/TheAngryPit/mailcrawl#install).
+Install [mailcrawl from ClawHub](https://clawhub.ai/theangrypit/mailcrawl). The skill uses the `mailcrawl` command: `brew install theangrypit/tap/mailcrawl`, or see [TheAngryPit/mailcrawl](https://github.com/TheAngryPit/mailcrawl#install).
 
 ## Quick start
 

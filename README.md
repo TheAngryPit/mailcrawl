@@ -5,12 +5,21 @@
 [![ci](https://img.shields.io/github/actions/workflow/status/TheAngryPit/mailcrawl/check.yml?branch=main&style=flat-square&label=ci)](https://github.com/TheAngryPit/mailcrawl/actions/workflows/check.yml)
 [![python](https://img.shields.io/badge/python-3.11.10%2B-blue?style=flat-square)](pyproject.toml)
 [![license](https://img.shields.io/github/license/TheAngryPit/mailcrawl?style=flat-square)](LICENSE)
+[![homebrew](https://img.shields.io/badge/homebrew-theangrypit%2Ftap-orange?style=flat-square)](https://github.com/TheAngryPit/homebrew-tap)
 
 mailcrawl copies the mail you already exported into one private SQLite archive on your own machine, and lets you and your agents search and read it without opening the mailbox. It is for people who want their whole mail history local, and agents that learn from it without a provider login.
 
 ## Install
 
-mailcrawl needs Python 3.11.10 or newer.
+On macOS or Linux with Homebrew:
+
+```bash
+brew install theangrypit/tap/mailcrawl
+```
+
+The formula installs the attested release from [TheAngryPit/homebrew-tap](https://github.com/TheAngryPit/homebrew-tap).
+
+From source, mailcrawl needs Python 3.11.10 or newer:
 
 ```bash
 git clone https://github.com/TheAngryPit/mailcrawl.git
