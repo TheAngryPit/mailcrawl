@@ -302,6 +302,9 @@ def _ingest(
             },
         )
         conn.commit()
+        for path in budget.replaced_files:
+            if conn.execute("SELECT 1 FROM messages WHERE raw_path = ? LIMIT 1", (str(path),)).fetchone() is None:
+                path.unlink(missing_ok=True)
     except Exception:
         conn.rollback()
         for path in budget.created_images:
@@ -509,8 +512,14 @@ def _upsert_message(
         (account_id, message.gmail_message_id),
     ).fetchone()
     kept_sha = str(existing["raw_sha256"])
-    if existing["raw_form"] == "record" and door == "owner-export":
+    fetched_differs = existing["door"] == "agent-fetch" and kept_sha != message.raw_sha256
+    if door == "owner-export" and message.raw_form == "mime" and (existing["raw_form"] == "record" or fetched_differs):
         msg_pk = int(existing["msg_pk"])
+        fetched_file = str(existing["raw_path"] or "")
+        if fetched_file and not fetched_file.startswith(RAW_PATH) and fetched_file != message.raw_path:
+            budget = inputio.import_budget.get()
+            if budget is not None:
+                budget.replaced_files.append(Path(fetched_file))
         _complete_record(conn, account_id, msg_pk, message, source, (sender_id, is_from_me, from_me_origin, prov))
         if str(existing["gmail_thread_id"]) != message.gmail_thread_id:
             conn.execute("UPDATE messages SET thread_pk = ? WHERE msg_pk = ?", (thread_pk, msg_pk))
