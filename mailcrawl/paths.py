@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterable
 from pathlib import Path
 
 ALIAS = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
@@ -32,6 +33,16 @@ def refuse_protected_path(path: Path) -> None:
     for candidate in (path, path.resolve()):
         if any(PROTECTED_NAME in part.lower() for part in candidate.parts):
             raise UsageError(f"refusing a path that includes {PROTECTED_NAME}")
+
+
+def names_file(named: Iterable[object], path: Path) -> bool:
+    for value in named:
+        try:
+            if isinstance(value, str) and os.path.samefile(value, path):
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def data_dir(home_flag: str | None) -> Path:

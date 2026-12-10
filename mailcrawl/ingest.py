@@ -24,7 +24,8 @@ from mailcrawl.contract import (
 )
 from mailcrawl.gognative import load_labels, load_native
 from mailcrawl.mbox import PROVISIONAL, RAW_PATH, MboxSource, Refused
-from mailcrawl.paths import UsageError
+from mailcrawl.ledger import append_ledger
+from mailcrawl.paths import UsageError, names_file
 from mailcrawl.schema import RETENTION_MS, TEXT_RULE
 from mailcrawl.taxonomy import axis_of, generic_category, load_taxonomy
 from mailcrawl.store import _attachment_text, index_message, rederive_text
@@ -287,9 +288,10 @@ def _ingest(
                 run_json,
             ),
         )
-        _append_ledger(
+        append_ledger(
             conn,
             account_id=account_id,
+            action="import",
             ref=manifest_sha,
             detail={
                 "conflicts": conflicts,
@@ -361,13 +363,7 @@ def _named_by_a_row(conn: sqlite3.Connection, path: Path) -> bool:
         "SELECT raw_path FROM messages WHERE substr(raw_path, -length(?)) = ?",
         (path.name, path.name),
     ).fetchall()
-    for (named,) in rows:
-        try:
-            if os.path.samefile(named, path):
-                return True
-        except OSError:
-            return True
-    return False
+    return names_file((row[0] for row in rows), path)
 
 
 def _load_export(export_dir: Path) -> tuple[ExportDocument, str]:
@@ -938,40 +934,4 @@ def _touch_label_seen(conn: sqlite3.Connection, account_id: int) -> None:
         WHERE account_id = ?
         """,
         (account_id,),
-    )
-
-
-def _append_ledger(
-    conn: sqlite3.Connection,
-    *,
-    account_id: int,
-    ref: str,
-    detail: dict[str, object],
-) -> None:
-    prev = conn.execute(
-        "SELECT row_hash FROM ledger ORDER BY seq DESC LIMIT 1"
-    ).fetchone()
-    prev_hash = "" if prev is None else str(prev["row_hash"])
-    ts = as_of(None)
-    detail_json = json.dumps(detail, sort_keys=True, separators=(",", ":"))
-    canonical = json.dumps(
-        {
-            "account_id": account_id,
-            "action": "import",
-            "actor": "mailcrawl",
-            "detail": detail,
-            "prev_hash": prev_hash,
-            "ref": ref,
-            "ts": ts,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    row_hash = hashlib.sha256((prev_hash + canonical).encode()).hexdigest()
-    conn.execute(
-        """
-        INSERT INTO ledger(ts, actor, action, account_id, ref, detail_json, prev_hash, row_hash)
-        VALUES (?, 'mailcrawl', 'import', ?, ?, ?, ?, ?)
-        """,
-        (ts, account_id, ref, detail_json, prev_hash, row_hash),
     )

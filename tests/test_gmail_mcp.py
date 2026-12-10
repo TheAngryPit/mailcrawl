@@ -85,6 +85,31 @@ def _takeout(path: Path) -> None:
     path.write_bytes(b"\n".join(lines))
 
 
+SIBLING = "d0000000000000d3"
+
+
+def _sibling_takeout(path: Path) -> None:
+    ident = str(int(SIBLING, 16)).encode()
+    thread = str(int(PLAIN_THREAD, 16)).encode()
+    lines = [
+        b"From " + ident + b"@xxx Mon Dec 07 11:00:00 +0000 2026",
+        b"X-GM-THRID: " + thread,
+        b"X-GM-MSGID: " + ident,
+        b"X-Gmail-Labels: Inbox",
+        b"From: Bo Example <bo@example.com>",
+        b"To: Ada Example <ada@example.com>",
+        b"Subject: Re: Plain hello",
+        b"Date: Mon, 07 Dec 2026 11:00:00 +0000",
+        b"Message-ID: <sibling-3@example.com>",
+        b"MIME-Version: 1.0",
+        b"Content-Type: text/plain; charset=utf-8",
+        b"",
+        b"Thanks for the hello.",
+        b"",
+    ]
+    path.write_bytes(b"\n".join(lines))
+
+
 class GmailMcpFetchTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -207,19 +232,171 @@ class GmailMcpFetchTest(unittest.TestCase):
         self.assertEqual(done["image_files"], 0)
         self.assertTrue(images[0].is_file())
 
-    def _fetch_logo(self, alias: str) -> None:
+    def test_forget_lists_a_shrunk_thread_and_leaves_no_id_of_an_emptied_one(self) -> None:
+        self._fetch()
+        mbox = self.home / "sibling.mbox"
+        _sibling_takeout(mbox)
+        self._ok(["import", "mbox", str(mbox), "--account", "personal"])
+        before = self._ok(["threads", "--account", "personal", "--changed-since", "0"])
+        self.assertEqual(self._counts(before), {PLAIN_THREAD: 2, RECORD_THREAD: 1})
+        self.assertEqual(self._ok(["stats", "--account", "personal"])["threads"], 2)
+        dump = self._archive_dump()
+        for ident in (PLAIN, RECORD, PLAIN_THREAD, RECORD_THREAD, SIBLING):
+            self.assertTrue(ident in dump, f"{ident} is missing before forget")
+        self._ok(["forget", "--account", "personal", "--yes"])
+        dump = self._archive_dump()
+        for ident in (PLAIN, RECORD, RECORD_THREAD):
+            self.assertFalse(ident in dump, f"{ident} is still in the archive")
+        for ident in (PLAIN_THREAD, SIBLING):
+            self.assertTrue(ident in dump, f"{ident} was lost")
+        after = self._ok(["threads", "--account", "personal", "--changed-since", str(before["next"])])
+        self.assertEqual(self._counts(after), {PLAIN_THREAD: 1})
+        self.assertEqual(self._ok(["threads", "--account", "personal", "--changed-since", str(after["next"])])["threads"], [])
+        self.assertEqual(self._counts(self._ok(["threads", "--account", "personal", "--changed-since", "0"])), {PLAIN_THREAD: 1})
+        self.assertEqual(self._ok(["stats", "--account", "personal"])["threads"], 1)
+        self.assertEqual(self._hits("kettle"), [])
+        self.assertEqual(self._hits("hello"), [SIBLING])
+        code, doc = self._run(["thread", "--account", "personal", "--id", RECORD_THREAD])
+        self.assertEqual((code, doc["error"]), (2, "usage"))
+
+    def test_forget_keeps_an_image_another_account_names_by_another_spelling(self) -> None:
+        self._ok(["init", "--account", "thehive", "--email", "hive@example.com"])
+        self._fetch_logo("personal")
+        self._fetch_logo("thehive")
+        image = Path(self._query("SELECT stored_path FROM attachments")[0][0])
+        self._respell("thehive.db", image)
+        done = self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual(done["image_files"], 0)
+        self.assertTrue(image.is_file())
+
+    def test_forget_keeps_an_image_an_owner_export_message_names_by_another_spelling(self) -> None:
+        self._fetch_logo("personal", "e0000000000000e1")
+        self._fetch_logo("personal", "e0000000000000e2")
+        image = Path(self._query("SELECT DISTINCT stored_path FROM attachments")[0][0])
+        self._query_write("UPDATE messages SET door = 'owner-export' WHERE gmail_message_id = ?", "e0000000000000e2")
+        self._respell("personal.db", image, "e0000000000000e2")
+        done = self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual((done["messages"], done["image_files"]), (1, 0))
+        self.assertTrue(image.is_file())
+
+    def test_forget_leaves_no_forgotten_message_id_in_the_ledger(self) -> None:
+        forgotten, kept = "e0000000000000e1", "e0000000000000e2"
+        self._fetch_logo("personal", forgotten)
+        self._fetch_logo("personal", forgotten, text="other bytes")
+        self._fetch_logo("personal", kept)
+        self._fetch_logo("personal", kept, text="other bytes")
+        self._query_write("UPDATE messages SET door = 'owner-export' WHERE gmail_message_id = ?", kept)
+        self.assertEqual((self._ledger_mentions(forgotten), self._ledger_mentions(kept)), (1, 1))
+        dry = self._ok(["forget", "--account", "personal"])
+        self.assertEqual(self._ledger_mentions(forgotten), 1)
+        done = self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual((self._ledger_mentions(forgotten), self._ledger_mentions(kept)), (0, 1))
+        self.assertEqual((dry["messages"], dry["ledger_entries"]), (1, 1))
+        self.assertEqual((done["messages"], done["ledger_entries"]), (1, 1))
+        rows = self._query("SELECT seq, action, ref, detail_json, prev_hash, row_hash, ts, account_id, actor FROM ledger ORDER BY seq")
+        self.assertEqual([row[1] for row in rows], ["import"] * 4 + ["forget"])
+        self.assertEqual(json.loads(rows[-1][3]), {"ledger_entries": 1, "messages": 1})
+        self.assertEqual([json.loads(row[3])["n_error"] for row in rows[:4]], [0, 1, 0, 1])
+        self._assert_chain(rows)
+        raw = sqlite3.connect(self.home / "personal.db")
+        try:
+            for sql in ("UPDATE ledger SET actor = 'x'", "DELETE FROM ledger"):
+                with self.assertRaisesRegex(sqlite3.DatabaseError, "append-only"):
+                    raw.execute(sql)
+        finally:
+            raw.close()
+
+    def test_forget_leaves_no_word_of_a_forgotten_message_in_any_table(self) -> None:
+        forgotten, kept = "e0000000000000e1", "e0000000000000e2"
+        self._fetch_logo("personal", forgotten, text="zephyrquill")
+        self._fetch_logo("personal", kept, text="marigoldstem")
+        self._query_write("UPDATE messages SET door = 'owner-export' WHERE gmail_message_id = ?", kept)
+        self.assertEqual(self._hits("zephyrquill"), [forgotten])
+        dump = self._archive_dump()
+        self.assertTrue("zephyrquill" in dump and "marigoldstem" in dump)
+        self.assertIn("zephyrquill", self._index_terms("msg_fts"))
+        self.assertIn("yrq", self._index_terms("msg_trigram"))
+        self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual((self._hits("zephyrquill"), self._hits("marigoldstem")), ([], [kept]))
+        dump = self._archive_dump()
+        self.assertFalse("zephyrquill" in dump, "a word of the forgotten message is still in a table")
+        self.assertTrue("marigoldstem" in dump, "the kept message lost its word")
+        self.assertNotIn("zephyrquill", self._index_terms("msg_fts"))
+        self.assertNotIn("yrq", self._index_terms("msg_trigram"))
+        self.assertIn("marigoldstem", self._index_terms("msg_fts"))
+        on_disk = b"".join(path.read_bytes() for path in self.home.glob("personal.db*") if path.is_file())
+        self.assertNotIn(b"zephyrquill", on_disk)
+        self.assertIn(b"marigoldstem", on_disk)
+
+    def _index_terms(self, table: str) -> set[str]:
+        raw = sqlite3.connect(self.home / "personal.db")
+        try:
+            raw.execute(f"CREATE VIRTUAL TABLE temp.terms USING fts5vocab(main, {table}, 'row')")
+            return {row[0] for row in raw.execute("SELECT term FROM temp.terms")}
+        finally:
+            raw.close()
+
+    def _archive_dump(self) -> str:
+        raw = sqlite3.connect(self.home / "personal.db")
+        try:
+            tables = [row[0] for row in raw.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+            cells = [
+                cell.decode("latin-1") if isinstance(cell, bytes) else str(cell)
+                for table in tables
+                for row in raw.execute(f'SELECT * FROM "{table}"')
+                for cell in row
+            ]
+        finally:
+            raw.close()
+        return "\n".join(cells).lower()
+
+    def _counts(self, listing: dict) -> dict[str, int]:
+        return {row["thread_key"].split("/", 1)[1]: row["msg_count"] for row in listing["threads"]}
+
+    def _respell(self, database: str, image: Path, message_id: str | None = None) -> None:
+        link = Path(tempfile.mkdtemp()) / "home"
+        self.addCleanup(shutil.rmtree, link.parent, True)
+        os.symlink(self.home, link)
+        spelled = link / "images" / image.name
+        self.assertNotEqual(str(spelled), str(image))
+        self.assertTrue(os.path.samefile(spelled, image))
+        raw = sqlite3.connect(self.home / database)
+        try:
+            where = "" if message_id is None else f" WHERE msg_pk = (SELECT msg_pk FROM messages WHERE gmail_message_id = '{message_id}')"
+            raw.execute(f"UPDATE attachments SET stored_path = ?{where}", (str(spelled),))
+            raw.commit()
+        finally:
+            raw.close()
+
+    def _ledger_mentions(self, message_id: str) -> int:
+        return sum(message_id in " ".join(str(part) for part in row) for row in self._query("SELECT ref, detail_json FROM ledger"))
+
+    def _assert_chain(self, rows: list[tuple]) -> None:
+        previous = ""
+        for seq, action, ref, detail, prev_hash, row_hash, ts, account_id, actor in rows:
+            canonical = json.dumps(
+                {"account_id": account_id, "action": action, "actor": actor, "detail": json.loads(detail), "prev_hash": previous, "ref": ref, "ts": ts},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            self.assertEqual(prev_hash, previous, seq)
+            self.assertEqual(row_hash, hashlib.sha256((previous + canonical).encode()).hexdigest(), seq)
+            previous = row_hash
+
+    def _fetch_logo(self, alias: str, ident: str = "e1", text: str = "see logo") -> None:
         body = (
             b"From: Bob <bob@example.com>\r\nTo: ada@example.com\r\nSubject: logo\r\nDate: Mon, 07 Dec 2026 09:00:00 +0000\r\n"
-            b"Message-ID: <logo@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n"
-            b"--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nsee logo\r\n"
+            + f"Message-ID: <logo-{ident}@example.com>\r\n".encode()
+            + b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n"
+            b"--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + text.encode() + b"\r\n"
             b"--b\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=\"logo.png\"\r\n"
             b"Content-Transfer-Encoding: base64\r\n\r\n" + base64.encodebytes(PNG) + b"--b--\r\n"
         )
         raw_dir = self.home / f"{alias}.raw"
-        value = {"id": "e1", "threadId": "f1", "internalDate": "1796634000000", "labelIds": ["INBOX"], "raw": base64.urlsafe_b64encode(body).decode()}
-        executor_answer = agentfetch._keep_all((LabelRec("INBOX", "INBOX", "system"),), [agentfetch._message(value, "e1", raw_dir)], raw_dir)
+        value = {"id": ident, "threadId": "f" + ident[1:], "internalDate": "1796634000000", "labelIds": ["INBOX"], "raw": base64.urlsafe_b64encode(body).decode()}
+        executor_answer = agentfetch._keep_all((LabelRec("INBOX", "INBOX", "system"),), [agentfetch._message(value, ident, raw_dir)], raw_dir)
         with mock.patch("mailcrawl.agentfetch.fetch", return_value=executor_answer):
-            self._ok(["fetch", "--account", alias, "--executor-account", "acc_synthetic", "--executor", str(FAKE)])
+            self._run(["fetch", "--account", alias, "--executor-account", "acc_synthetic", "--executor", str(FAKE)])
 
     def test_a_refetch_after_gmail_changed_a_record_refreshes_its_labels_without_an_error(self) -> None:
         self._fetch()
@@ -253,6 +430,14 @@ class GmailMcpFetchTest(unittest.TestCase):
 
     def _rows(self, sql: str) -> dict[str, tuple]:
         return {row[0]: tuple(row[1:]) for row in self._query(sql)}
+
+    def _query_write(self, sql: str, *params: str) -> None:
+        raw = sqlite3.connect(self.home / "personal.db")
+        try:
+            raw.execute(sql, params)
+            raw.commit()
+        finally:
+            raw.close()
 
     def _query(self, sql: str) -> list[tuple]:
         raw = sqlite3.connect(self.home / "personal.db")

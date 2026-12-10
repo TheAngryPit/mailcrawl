@@ -12,10 +12,14 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
-from mailcrawl.schema import DERIVED_TABLES
+from mailcrawl.ingest import _recompute_threads
+from mailcrawl.ledger import append_ledger, erase_message_ids
+from mailcrawl.paths import names_file
+from mailcrawl.schema import DERIVED_TABLES, NEXT_CHANGE
 from mailcrawl.store import _attachment_text
 
 VECTOR_TABLES = ("vec_classification", "vec_search", "vec_image")
+FTS_TABLES = ("msg_fts", "msg_trigram")
 THREAD_TABLES = ("decisions", "thread_mutes")
 
 
@@ -26,6 +30,7 @@ class Forgotten:
     threads_kept: int
     raw_files: int
     image_files: int
+    ledger_entries: int
 
 
 def forget_agent_fetch(conn: sqlite3.Connection, account_id: int, raw_dir: Path, *, apply: bool) -> Forgotten:
@@ -35,11 +40,12 @@ def forget_agent_fetch(conn: sqlite3.Connection, account_id: int, raw_dir: Path,
 
         require_vec(conn)
     if apply:
+        conn.execute("PRAGMA secure_delete = ON")
         conn.execute("BEGIN IMMEDIATE")
     try:
         found = _found(conn, account_id, raw_dir)
         if apply and found.rows:
-            _remove(conn, found, names)
+            _remove(conn, found, names, account_id)
         if apply:
             conn.execute("COMMIT")
     except BaseException:
@@ -52,6 +58,7 @@ def forget_agent_fetch(conn: sqlite3.Connection, account_id: int, raw_dir: Path,
         len(found.threads) - len(found.emptied),
         sum(1 for path in found.files if path.exists()),
         sum(1 for path in found.images if path.exists()),
+        found.ledger_entries,
     )
     if apply:
         for path in (*found.files, *found.images):
@@ -66,13 +73,17 @@ class _Found:
     emptied: list[int]
     files: list[Path]
     images: list[Path]
+    ids: set[str]
+    ledger_entries: int
 
 
 def _found(conn: sqlite3.Connection, account_id: int, raw_dir: Path) -> _Found:
     selected = conn.execute(
-        "SELECT msg_pk, thread_pk, sender_id, raw_path FROM messages WHERE account_id = ? AND door = 'agent-fetch'",
+        "SELECT msg_pk, thread_pk, sender_id, raw_path, gmail_message_id FROM messages"
+        " WHERE account_id = ? AND door = 'agent-fetch'",
         (account_id,),
     ).fetchall()
+    ids = {str(row[4]) for row in selected}
     rows = [(int(row[0]), int(row[1]), None if row[2] is None else int(row[2])) for row in selected]
     threads = sorted({row[1] for row in rows})
     emptied = [
@@ -93,13 +104,18 @@ def _found(conn: sqlite3.Connection, account_id: int, raw_dir: Path) -> _Found:
         emptied,
         [path for path in (_owned(row[3], raw_dir) for row in selected) if path is not None],
         [path for path in owned if not _used_elsewhere(conn, path, raw_dir.parent)],
+        ids,
+        erase_message_ids(conn, account_id, ids, apply=False),
     )
 
 
-def _remove(conn: sqlite3.Connection, found: _Found, names: set[str]) -> None:
+def _remove(conn: sqlite3.Connection, found: _Found, names: set[str], account_id: int) -> None:
     for msg_pk, _thread_pk, _sender in found.rows:
         _unindex(conn, msg_pk)
         conn.execute("DELETE FROM messages WHERE msg_pk = ?", (msg_pk,))
+    for table in FTS_TABLES:
+        if table in names:
+            conn.execute(f"INSERT INTO {table}({table}) VALUES ('optimize')")
     marks = ",".join("?" * len(found.threads))
     for table in (*DERIVED_TABLES, *VECTOR_TABLES):
         if table in names:
@@ -110,11 +126,10 @@ def _remove(conn: sqlite3.Connection, found: _Found, names: set[str]) -> None:
             if table in names:
                 conn.execute(f"DELETE FROM {table} WHERE thread_pk IN ({gone})", found.emptied)
         conn.execute(f"DELETE FROM threads WHERE thread_pk IN ({gone})", found.emptied)
-    conn.execute(
-        f"UPDATE threads SET msg_count = (SELECT count(*) FROM messages WHERE messages.thread_pk = threads.thread_pk)"
-        f" WHERE thread_pk IN ({marks})",
-        found.threads,
-    )
+    _recompute_threads(conn, account_id)
+    for thread_pk in found.threads:
+        if thread_pk not in found.emptied:
+            conn.execute(f"UPDATE threads SET change_seq = {NEXT_CHANGE} WHERE thread_pk = ?", (thread_pk,))
     for sender_id in sorted({sender for _msg, _thread, sender in found.rows if sender is not None}):
         conn.execute(
             "DELETE FROM senders WHERE sender_id = ?"
@@ -122,15 +137,24 @@ def _remove(conn: sqlite3.Connection, found: _Found, names: set[str]) -> None:
             " AND NOT EXISTS (SELECT 1 FROM sender_decisions WHERE sender_decisions.sender_id = senders.sender_id)",
             (sender_id,),
         )
+    erase_message_ids(conn, account_id, found.ids, apply=True)
+    append_ledger(
+        conn,
+        account_id=account_id,
+        action="forget",
+        ref=None,
+        detail={"ledger_entries": found.ledger_entries, "messages": len(found.rows)},
+    )
 
 
 def _used_elsewhere(conn: sqlite3.Connection, image: Path, home: Path) -> bool:
+    name = image.name
     kept = conn.execute(
-        "SELECT 1 FROM attachments JOIN messages ON messages.msg_pk = attachments.msg_pk"
-        " WHERE attachments.stored_path = ? AND messages.door != 'agent-fetch' LIMIT 1",
-        (str(image),),
-    ).fetchone()
-    if kept is not None:
+        "SELECT attachments.stored_path FROM attachments JOIN messages ON messages.msg_pk = attachments.msg_pk"
+        " WHERE substr(attachments.stored_path, -length(?)) = ? AND messages.door != 'agent-fetch'",
+        (name, name),
+    ).fetchall()
+    if names_file((row[0] for row in kept), image):
         return True
     own = Path(str(conn.execute("PRAGMA database_list").fetchone()[2])).resolve()
     for other in sorted(home.glob("*.db")):
@@ -138,7 +162,10 @@ def _used_elsewhere(conn: sqlite3.Connection, image: Path, home: Path) -> bool:
             continue
         peer = sqlite3.connect(f"{other.resolve().as_uri()}?mode=ro", uri=True)
         try:
-            if peer.execute("SELECT 1 FROM attachments WHERE stored_path = ? LIMIT 1", (str(image),)).fetchone() is not None:
+            rows = peer.execute(
+                "SELECT stored_path FROM attachments WHERE substr(stored_path, -length(?)) = ?", (name, name)
+            ).fetchall()
+            if names_file((row[0] for row in rows), image):
                 return True
         except sqlite3.DatabaseError:
             return True
