@@ -220,8 +220,6 @@ def _ingest(
             if any(len(a.image_bytes or b"") > inputio.MAX_IMAGE_BYTES for a in item.attachments) or budget.image_bytes + image_size > inputio.MAX_IMPORT_IMAGE_BYTES:
                 refused.append({"offset": 0, "reason": "image_limit"})
                 continue
-            if source == "agent-fetch" and item.raw_path and not item.raw_path.startswith(RAW_PATH):
-                budget.replaced_files.append(Path(item.raw_path))
             outcome, kept_sha = _upsert_message(
                 conn,
                 account_id=account_id,
@@ -233,6 +231,8 @@ def _ingest(
                 aliases=aliases,
             )
             counts[outcome] += 1
+            if source == "agent-fetch" and outcome == "reconciled" and item.raw_path and not item.raw_path.startswith(RAW_PATH):
+                budget.replaced_files.append(Path(item.raw_path))
             if outcome == "conflict":
                 conflicts.append(item.gmail_message_id)
             elif outcome == "reconciled":
@@ -305,7 +305,7 @@ def _ingest(
         )
         conn.commit()
         for path in budget.replaced_files:
-            if conn.execute("SELECT 1 FROM messages WHERE raw_path = ? LIMIT 1", (str(path),)).fetchone() is None:
+            if not _named_by_a_row(conn, path):
                 path.unlink(missing_ok=True)
     except Exception:
         conn.rollback()
@@ -323,6 +323,22 @@ def _ingest(
         n_reconciled=counts["reconciled"],
         n_completed=counts["completed"],
     )
+
+
+def _named_by_a_row(conn: sqlite3.Connection, path: Path) -> bool:
+    if not path.exists():
+        return True
+    rows = conn.execute(
+        "SELECT raw_path FROM messages WHERE substr(raw_path, -length(?)) = ?",
+        (path.name, path.name),
+    ).fetchall()
+    for (named,) in rows:
+        try:
+            if os.path.samefile(named, path):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _load_export(export_dir: Path) -> tuple[ExportDocument, str]:

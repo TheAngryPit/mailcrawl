@@ -124,9 +124,19 @@ class ExportBytesWinTest(unittest.TestCase):
             self.assertFalse(self.fetched.exists())
         self._assert_owner_copy_won()
 
-    def _fetch(self) -> dict:
+    def test_a_refetch_through_another_spelling_of_the_home_keeps_the_file_the_row_names(self) -> None:
+        alias = self.home.parent / (self.home.name + "-link")
+        alias.symlink_to(self.home)
+        self.addCleanup(alias.unlink)
+        relative = Path(os.path.relpath(self.home, Path.cwd()))
+        for home in (alias, relative):
+            doc = self._fetch(home)
+            self.assertEqual(doc["n_error"], 0)
+            self.assertTrue(self.fetched.is_file(), f"a refetch through {home} deleted the raw file the row names")
+
+    def _fetch(self, home: Path | None = None) -> dict:
         with mock.patch.dict(os.environ, {"FAKE_EXECUTOR_LOG": str(self.home / "calls.jsonl")}):
-            return self._ok(["fetch", "--account", "personal", "--executor-account", "acc_synthetic", "--max", "5", "--executor", str(FAKE), "--executor-namespace", NAMESPACE])
+            return self._ok(["fetch", "--account", "personal", "--executor-account", "acc_synthetic", "--max", "5", "--executor", str(FAKE), "--executor-namespace", NAMESPACE], home)
 
     def _assert_owner_copy_won(self) -> None:
         door, form, _sha, path = self._row()
@@ -146,10 +156,10 @@ class ExportBytesWinTest(unittest.TestCase):
     def _hits(self, query: str) -> list[str]:
         return [hit["gmail_message_id"] for hit in self._ok(["search", "--account", "personal", query])["hits"]]
 
-    def _ok(self, args: list[str]) -> dict:
+    def _ok(self, args: list[str], home: Path | None = None) -> dict:
         buf = io.StringIO()
         with redirect_stdout(buf):
-            code = main(["--json", "--home", str(self.home), "--config", str(self.home / "config.toml"), *args])
+            code = main(["--json", "--home", str(home or self.home), "--config", str(self.home / "config.toml"), *args])
         doc = json.loads(buf.getvalue())
         self.assertEqual(code, 0, doc)
         return doc
