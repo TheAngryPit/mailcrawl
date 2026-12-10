@@ -220,6 +220,8 @@ def _ingest(
             if any(len(a.image_bytes or b"") > inputio.MAX_IMAGE_BYTES for a in item.attachments) or budget.image_bytes + image_size > inputio.MAX_IMPORT_IMAGE_BYTES:
                 refused.append({"offset": 0, "reason": "image_limit"})
                 continue
+            if source == "agent-fetch" and item.raw_path and not item.raw_path.startswith(RAW_PATH):
+                budget.replaced_files.append(Path(item.raw_path))
             outcome, kept_sha = _upsert_message(
                 conn,
                 account_id=account_id,
@@ -435,9 +437,9 @@ def _upsert_message(
 ) -> tuple[str, str | None]:
     """Return the outcome and, when a row already existed, its kept ``raw_sha256``.
 
-    A later gog import keeps an existing mbox row even when the hash differs,
-    refreshes its labels, and moves it off a provisional thread. An mbox import
-    never touches a row that came from another source.
+    An owner export replaces a row an agent fetched when the bytes differ. A
+    later gog import or fetch keeps an owner-export row even when the hash
+    differs, refreshes its labels, and moves it off a provisional thread.
     """
     door = DOOR_BY_SOURCE[source]
     thread_pk = _ensure_thread(conn, account_id, message.gmail_thread_id)
@@ -539,7 +541,7 @@ def _upsert_message(
         return "dup", kept_sha
     if kept_sha == message.raw_sha256:
         outcome = "dup"
-    elif from_mbox and source != "mbox":
+    elif (from_mbox and source != "mbox") or (source == "agent-fetch" and existing["door"] == "owner-export"):
         outcome = "reconciled"
     else:
         return "conflict", kept_sha

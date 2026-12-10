@@ -104,6 +104,30 @@ class ExportBytesWinTest(unittest.TestCase):
         self._ok(["forget", "--account", "personal", "--yes"])
         self.assertEqual(self._hits("walnut"), [PLAIN])
 
+    def test_the_next_fetch_leaves_no_fetched_file_after_a_takeout(self) -> None:
+        mbox = self.home / "owner.mbox"
+        _owner_mbox(mbox)
+        self._ok(["import", "mbox", str(mbox), "--account", "personal"])
+        doc = self._fetch()
+        self.assertEqual(doc["n_error"], 0)
+        self.assertFalse(self.fetched.exists(), "the next fetch wrote the fetched bytes back")
+        self._ok(["forget", "--account", "personal", "--yes"])
+        self.assertEqual(self._hits("walnut"), [PLAIN])
+
+    def test_the_next_fetch_after_a_gog_export_is_not_an_error(self) -> None:
+        root = self.home / "gog"
+        _owner_gog(root)
+        self._ok(["import", "gog-export", "--account", "personal", "--dir", str(root)])
+        for _ in range(2):
+            doc = self._fetch()
+            self.assertEqual(doc["n_error"], 0)
+            self.assertFalse(self.fetched.exists())
+        self._assert_owner_copy_won()
+
+    def _fetch(self) -> dict:
+        with mock.patch.dict(os.environ, {"FAKE_EXECUTOR_LOG": str(self.home / "calls.jsonl")}):
+            return self._ok(["fetch", "--account", "personal", "--executor-account", "acc_synthetic", "--max", "5", "--executor", str(FAKE), "--executor-namespace", NAMESPACE])
+
     def _assert_owner_copy_won(self) -> None:
         door, form, _sha, path = self._row()
         self.assertEqual((door, form), ("owner-export", "mime"))
