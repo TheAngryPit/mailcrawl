@@ -46,11 +46,11 @@ def _owner_mbox(path: Path) -> None:
     path.write_bytes(b"\n".join(head) + b"\n" + _owner_eml().replace(b"\r\n", b"\n"))
 
 
-def _owner_gog(root: Path) -> None:
+def _owner_gog(root: Path, eml_bytes: bytes | None = None) -> None:
     account = root / "gmail" / "acct_synthetic"
     eml = account / "messages" / "2026" / "12" / "plain.eml"
     eml.parent.mkdir(parents=True)
-    eml.write_bytes(_owner_eml())
+    eml.write_bytes(_owner_eml() if eml_bytes is None else eml_bytes)
     (account / "labels.json").write_text(json.dumps([{"id": "INBOX", "name": "INBOX", "type": "system"}]), encoding="utf-8")
     entry = {
         "id": PLAIN,
