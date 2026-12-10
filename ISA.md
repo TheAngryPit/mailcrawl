@@ -1,6 +1,6 @@
 ---
 phase: climbing
-progress: 33/35
+progress: 34/36
 name: "mailcrawl"
 task: "Own every inbox locally, readable by any agent"
 slug: 20261207-mailcrawl
