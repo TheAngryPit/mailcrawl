@@ -7,6 +7,12 @@ description: Read a local mailcrawl archive with the phase 1 CLI. Use when the u
 
 mailcrawl builds a **local, read-only** SQLite index over a gog export that is already on disk. Nothing in this skill configures credentials or reads a live mailbox.
 
+## When a search comes back empty
+
+Report the account and period searched. Check the last known import or fetch for that account. If coverage is unclear, say so. A recent message alone cannot prove the whole period was imported.
+
+For example, “No match in the personal archive. Its last import was Friday, so Monday’s reply could be missing.” Keep the search within the requested account.
+
 ## When to use
 
 - The user wants to search a local mailcrawl archive.
