@@ -3,7 +3,12 @@
   "messages": [
     {
       "id": "d0000000000000d2",
-      "threadId": "c0000000000000c2"
+      "threadId": "c0000000000000c2",
+      "labelIds": [
+        "INBOX",
+        "Label_7"
+      ],
+      "internalDate": "1796637600000"
     }
   ],
   "messageCount": 1

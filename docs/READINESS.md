@@ -1,4 +1,6 @@
-# Public readiness
+# Public readiness audit, October 2026
+
+This historical report preserves findings and transcripts from the revisions below. Use the [current install guide](INSTALL.md) and [verification procedure](LOCAL_VERIFICATION.md) for a new build.
 
 Audited `main` at `217995a71f23cee7b8356b5a2927a298bf417169` on 18 Oct 2026. The question is what stops a stranger from installing the general program and using it from the README. This pass did not change code. It did not use the owner's mailbox or the owner's config.
 

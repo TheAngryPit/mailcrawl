@@ -1,11 +1,12 @@
 ---
-phase: climbing
-progress: 36/38
+phase: complete
+progress: 43/43
 name: "mailcrawl"
 task: "Own every inbox locally, readable by any agent"
 slug: 20261207-mailcrawl
 started: 2026-12-07T23:30:00Z
-updated: 2026-12-10T12:00:00Z
+updated: 2026-12-23T23:38:32Z
+next_action: "Review the local changes and merge through CI. After approval, verify tagged downloads and provenance before updating Homebrew and ClawHub."
 ---
 
 # mailcrawl
@@ -102,7 +103,7 @@ Why: the recent tail arrives without manual exports and without credentials (ADR
 
 Reach: a `mailcrawl fetch` command that calls one Executor app.
 
-- [ ] ISC-25: From 1 February 2027, Workspace agent fetch reads through Google's MCP server or `gwscli`, never REST (ADR 0003: no `tools.google.api.gmail.*` path is reachable from `mailcrawl fetch`; the code side is held by R18 and `tests/test_gmail_mcp.py` against the stand-in `testdata/executor/fake-gmail-mcp`, open until one live call through the real server)
+- [x] ISC-25: From 1 February 2027, Workspace agent fetch reads through Google's MCP server or `gwscli`, never REST (ADR 0003). R18 and `tests/test_gmail_mcp.py` cover the REST cutoff. A live MailCrawl fetch through Executor and Google's Gmail MCP server passed on 2026-12-23.
 - [x] ISC-26: A Gmail MCP message without raw MIME is stored as a structured record that nothing reads as original bytes (ADR 0003)
 - [x] ISC-27: A later owner export of the same message replaces its structured record with the original bytes
 - [x] ISC-28: One command deletes every agent-fetch message of an account that has no owner-export copy, with its raw files, search rows and derived data (Addendum term 2(d)); an image file that an exported message or another archive in the home names, in any spelling of its path, stays (`tests/test_gmail_mcp.py`: the same image named through a symlinked home failed on f0ae1c3 and stays now; #93)
@@ -139,7 +140,7 @@ Reach: `mailcrawl threads --changed-since` and `mailcrawl thread --id`, then a r
 Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of Composio.
 
 - [x] ISC-23: A mailcrawl reader script feeds `source-manifest.mjs snapshot` without errors (`scripts/knowledge/mailcrawl-read.mjs` over `thread --format gmail`; `tests/test_knowledge_reader.py` runs it with Knowledge's own `gmail-normalize.mjs` and `source-manifest.mjs` at `4db56b1` and holds their rows to `mailcrawl thread`, and fails when labels are dropped; live 2026-12-09 on 48 real threads of the owner's personal account: check, list and threads exit 0, triage read all 48, normalized rows byte-identical to `mailcrawl thread` for 48 of 48, 48 snapshots with exit 0)
-- [ ] ISC-24: A scribe run on ten real threads publishes pages and checkpoint
+- [x] ISC-24: A scribe run on ten real threads publishes pages and checkpoint
 
 ### F7 · Distribution
 
@@ -150,12 +151,22 @@ Why: a friend installs mailcrawl from the README, and any agent finds it on Claw
 - [x] ISC-31: `clawhub publish --dry-run` accepts the skill folder, and the README follows the OpenClaw README standard: its relative links resolve and its badges render (`clawhub publish .agents/skills/mailcrawl --dry-run` as TheAngryPit printed `Would publish mailcrawl@0.1.0`, and the slug is free; README to the OpenClaw README standard with long reference sections moved verbatim to `docs/IMPORTING.md` and `docs/TRIAGE.md`; every relative link resolves and the three badges render (shields 200, no invalid card), 2026-12-09; published as `mailcrawl` 0.1.0 on 2026-12-10, moderation CLEAN. ClawHub licenses every skill MIT-0, so the skill folder carries an MIT-0 `LICENSE` and both READMEs say the command stays MIT; `make check` passes and the dry run would publish 4 files, 2026-12-10. The README installs with `brew install theangrypit/tap/mailcrawl` first, as the standard puts the smallest path first, with a fourth badge for the tap (shields 200), and the skill names the same command, 2026-12-10)
 - [x] ISC-33: A version tag, and only one matching `mailcrawl/version.py`, publishes an immutable GitHub release whose files carry a build attestation `gh attestation verify` accepts, and `brew install theangrypit/tap/mailcrawl` installs that exact file (`release.yml`; `scripts/release-tag.sh` refuses `v0.2.0` against 0.1.0; the wheel gate runs in a separate job without the attestation token; the build tools install only by the sha256 in `scripts/release-requirements.txt`, and a no-isolation build from them produced the sdist and wheel locally on 2026-12-09; the formula from that sdist installed, passed `brew test` and `brew audit --strict`, and a changed sha256 was refused. On 2026-12-10 the tag `v0.1.0` at f535723 ran release run 48432542216 with both jobs green; GitHub reports the release `immutable: true`; `gh attestation verify` with the signer workflow, source ref and no self-hosted runners accepts the sdist and the wheel, and both match SHA256SUMS; tap PR TheAngryPit/homebrew-tap#1 passed `tap tests` on GitHub and merged, and `brew install theangrypit/tap/mailcrawl` from the public tap installed 0.1.0, ran `init` for a new alias, and passed `brew test`)
 
+### F8 · Incremental archive and beta candidate
+
+- [x] ISC-39: A Gmail MCP sync adds missing messages to the main archive, excludes drafts, trash, spam and chats, keeps owner exports intact, and resumes without advancing past an incomplete interval.
+- [x] ISC-40: A clean local 0.2.0 build installs, reads a 0.1.0 archive, runs the incremental command with synthetic Gmail MCP and preserves the documented search flow.
+
+### F9 · Release preparation
+
+- [x] ISC-41: The two exact distributions pass the README example outside the checkout, reject a wrong result and clean up missing input. The workflow is configured to pass the same files to the release job.
+- [x] ISC-42: A candidate Homebrew formula pins the local source digest and tests an import, a search hit and a duplicate. The tap keeps its public provenance check.
+- [x] ISC-43: A versioned ClawHub dry run accepts the reviewed skill. The skill scopes searches to the requested local account. A local search prompt selects the skill and a send-and-archive prompt does not.
+
 ## Not yet specified
 
 - fog: does the AI Tools Addendum treat a personal local archive as a GWS access tool — needs the owner's call or legal advice
 - fog: what Microsoft and other providers require of agents reading mail — needs a provider survey before the second provider
 - fog: whether the reader for the scribe is also offered upstream to OpenClaw — the owner's call after ISC-24 (it ships in this repository for now, see Decisions)
-- fog: whether Executor can proxy Google's Gmail MCP server with an OAuth client marked for AI agents, or `gwscli` is the path — needs the owner's Google Cloud setup, then one live call (ADR 0003). Until that call, how Executor names the app's tools, wraps their answers and reports Google's `INVALID_ARGUMENT` is a guess held in three functions of `mailcrawl/agentfetch.py` (`_invoke`, `_mcp_value`, `_raw_unavailable`), and whether a RAW answer carries `internalDate` and `labelIds` is unread; ISC-25 stays open on it
 
 ## Test Strategy
 
@@ -175,7 +186,7 @@ Why: a friend installs mailcrawl from the README, and any agent finds it on Claw
 | ISC-13, ISC-14, ISC-16 | bash | `fetch` through a fake Executor stores raw bytes 0600 under the agent-fetch door and stamps expiry; a refetch adds nothing; an unknown payload is `unsupported_schema` and writes nothing; only the three read tools are called; an uninitialized account calls nothing | pass | `python3 -m unittest tests.test_agent_fetch` |
 | ISC-15 | bash | `agentfetch.py` may start a process but holds no network module | pass | `python3 -m unittest tests.test_inference_boundary tests.test_agent_fetch` |
 | ISC-25 | bash | the REST route is refused on and after 2027-02-01; a namespace inside `tools.google.api.gmail` is refused before any call; the MCP route calls only `<ns>.list_labels`, `search_threads`, `get_thread` and `get_message` | pass | `python3 -m unittest tests.test_gmail_mcp` |
-| ISC-25 | manual | one fetch through the real Gmail MCP server as an Executor app | 0 errors | owner's Google Cloud project, not run yet |
+| ISC-25 | manual | one fetch through the real Gmail MCP server as an Executor app | 0 errors | 2026-12-23, one original MIME message imported, SQLite integrity check passed |
 | ISC-26 | bash | a body-only message keeps its bytes; one Google will not give as RAW becomes a `record` with no file, its JSON hashed, attachments without bytes; `thread` reads it by thread id with no reply id; the schema refuses a record with a file and a `mime` row turned record | pass | `python3 -m unittest tests.test_gmail_mcp tests.test_raw_form` |
 | ISC-27 | bash | a Takeout of a recorded message replaces it: `mime`, `owner-export`, the export's headers, attachments and search text, the record's text gone from search | pass | `python3 -m unittest tests.test_gmail_mcp.GmailMcpFetchTest.test_a_later_owner_export_replaces_the_record_with_the_original_bytes` |
 | ISC-28 | bash | `forget` without `--yes` counts and changes nothing; with `--yes` it removes only agent-fetch rows, their files, image files, senders, search rows and emptied threads; a fetched message a Takeout also holds survives; an image another account or an exported message names by another spelling of its path survives | pass | `python3 -m unittest tests.test_gmail_mcp` (the `forget` tests, `test_an_export_of_a_fetched_message_keeps_it_through_forget` and the two `..._by_another_spelling` tests) |
@@ -187,6 +198,60 @@ Why: a friend installs mailcrawl from the README, and any agent finds it on Claw
 | ISC-29 | bash | a wheel in a fresh venv gives `mailcrawl` and runs the README quick start | exit 0 | `scripts/wheel-install.sh` |
 | ISC-30 | bash | every `mailcrawl` line in the README and skill parses | pass | `python3 -m unittest tests.test_doc_commands` |
 | ISC-31 | bash | the skill folder would publish | `Would publish mailcrawl@<version>` | `clawhub publish .agents/skills/mailcrawl --slug mailcrawl --dry-run` |
+| ISC-39 | bash | incremental MCP input, retry, boundaries and independent SQLite cursor | pass | `python3 -m unittest tests.test_incremental` and private archive readback |
+| ISC-40 | bash | package version, installation and previous archive | pass | `scripts/release-tag.sh v0.2.0`, wheel tests and isolated upgrade |
+| ISC-41 | bash | Test both release files outside the checkout | one known hit, zero duplicate additions | `scripts/wheel-install.sh` |
+| ISC-42 | bash | Render and exercise the tap with the local source archive | install and test pass | Homebrew |
+| ISC-43 | bash | Check the packaged skill and its examples | dry run and command checks pass | ClawHub and installed CLI |
+
+## Verification
+
+- ISC-41 — 2026-12-23. Both local 0.2.0 packages installed outside the checkout. The sample found proposal-v7.pdf once, reimported zero and cleaned up on missing input. Both rejected a wrong filename. The release step rejected changed bytes, an extra file and an incomplete manifest. Local macOS and Linux proofs passed. The Linux suite skipped the macOS ACL fixture. GitHub Actions and the public download remain untested for this tag.
+- ISC-42 — 2026-12-23. A temporary tap installed the local sdist using the proposed template. Style, strict audit and the formula test passed on macOS. Separately, the tap verified the public v0.1.0 attestation and checksum. Its v0.2.0 update requires the future public artifact.
+- ISC-43 — 2026-12-23. ClawHub returned would-publish for four files under mailcrawl 0.2.0. Workbench accepted the tree. The review signal matched the local MCP description. The two isolated prompts selected mailcrawl for archive search and no skill for a Gmail write. No registry update or mailbox interaction was part of these tests.
+
+- ISC-39 — 2026-12-23. Bounded reads through Gmail MCP reconciled the archive without changing owner records. The incremental tests exercise pagination, interval boundaries, connection changes, incomplete reads, retry and checkpoint reset.
+- ISC-40 — 2026-12-23. The 0.2.0 wheel upgraded a synthetic 0.1.0 archive, preserved search and added no duplicates on replay. The wheel and source archive both included the two Knowledge helpers.
+- ISC-24 — 2026-12-22. OpenClaw processed ten selected conversations and wrote ten checkpoints. A repeated run preserved the existing pages.
+- ISC-25 — 2026-12-23. A bounded read through Executor and Google's Gmail MCP server succeeded with gmail.readonly.
+- ISC-26 — 2026-12-23. An attachment-related RAW refusal without an error code retried once with FULL_CONTENT. The stored record contained no attachment bytes.
+
+- ISC-1 — `test_inference_boundary.py`, provider access.
+- ISC-2 — `test_inference_boundary.py` and `test_zz_no_model_import.py`.
+- ISC-3 — `test_private_files.py`, archive permissions.
+- ISC-4 — `test_cli.py` and `test_gog_native.py`, unsupported layouts.
+- ISC-5 — `test_no_credentials.py` and the F0 scan of 2026-12-09.
+- ISC-6 — Test Strategy, Takeout run of 2026-10-11.
+- ISC-7 — Test Strategy, Takeout reimport of 2026-10-11.
+- ISC-8 — F1, full account import and reimport of 2026-12-10.
+- ISC-9 — README Status compared with F1 import counts.
+- ISC-10 — `test_intake_door.py`, door constraints.
+- ISC-11 — `test_intake_door.py`, v11 migration.
+- ISC-12 — `test_archive_key.py`.
+- ISC-13 — `test_agent_fetch.py`, synthetic Executor response.
+- ISC-14 — `test_agent_fetch.py`, unknown payload.
+- ISC-15 — `test_inference_boundary.py`, network imports.
+- ISC-16 — `test_agent_fetch.py`, Executor call boundary.
+- ISC-17 — `test_retention.py`, fetch expiry.
+- ISC-18 — `test_retention.py` and `test_owner_export_claim.py`.
+- ISC-19 — `test_retention.py`, expired reads and purge.
+- ISC-20 — `test_thread_read.py`, normalized rows.
+- ISC-21 — `test_changed_since.py`, ordering and pagination.
+- ISC-22 — `test_read_mcp.py` and the F5 pipe test of 2026-12-08.
+- ISC-23 — `test_knowledge_reader.py` and the F6 snapshot run of 2026-12-09.
+- ISC-26 — `test_gmail_mcp.py` and `test_raw_form.py`.
+- ISC-27 — `test_gmail_mcp.py`, export reconciliation.
+- ISC-28 — `test_gmail_mcp.py`, removal and retained owner copies.
+- ISC-29 — `scripts/wheel-install.sh`, fresh install and quick start.
+- ISC-30 — `test_doc_commands.py`.
+- ISC-31 — F7, recorded ClawHub dry run and README checks.
+- ISC-32 — `test_account_alias.py`.
+- ISC-33 — F7, release attestation and Homebrew installation.
+- ISC-34 — `test_export_bytes_win.py`.
+- ISC-35 — `test_import_limits.py` and the F1 automatic budget run.
+- ISC-36 — `test_owner_export_claim.py`.
+- ISC-37 — `test_gmail_mcp.py`, changed and emptied threads.
+- ISC-38 — `test_gmail_mcp.py`, forgotten IDs in the ledger.
 
 ## Harness
 
@@ -203,6 +268,9 @@ teardown: rm -rf "$ARCHIVE"
 ```
 
 ## Decisions
+
+- 2026-12-23. Build once in the read-only job. Verify the installed files and compare the entire two-file checksum manifest before attestation. Keep the tap preview and the skill dry run separate from publication.
+
 
 - 2026-12-07: mailcrawl is the archive and read surface. The OpenClaw Knowledge scribe stays the consumer that turns mail into knowledge.
 - 2026-12-07: two intake doors with their own rules (ADR 0001, proposed).

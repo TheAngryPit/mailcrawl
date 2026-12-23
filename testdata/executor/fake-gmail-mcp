@@ -6,6 +6,7 @@ It answers `<namespace>.<tool>` from the canned tool outputs in `gmail-mcp/`, ea
 `structuredContent` inside Executor's envelope. A RAW `get_message` with no canned answer gets Google's
 INVALID_ARGUMENT as an MCP tool error. `FAKE_EXECUTOR_LOG` names a file each call's arguments are appended to.
 `FAKE_GMAIL_MCP_DIR` answers from another directory of canned outputs.
+`FAKE_GMAIL_MCP_RAW_ERROR` replaces the default MCP error for a missing RAW answer.
 `FAKE_EXECUTOR_ENVELOPE_EXTRA` is a JSON object merged into the envelope and its execution, as an
 Executor build could add fields beside the tool's value. `FAKE_EXECUTOR_FAIL` marks every answer failed, and `exit` also exits 1.
 """
@@ -44,7 +45,10 @@ def main() -> int:
         name = f"get_message-{arguments['messageId']}-{arguments['messageFormat']}.json"
         if not (ROOT / name).is_file() and arguments["messageFormat"] == "RAW":
             text = "INVALID_ARGUMENT: RAW format is only supported for body-only messages."
-            print(envelope(path, {"isError": True, "content": [{"type": "text", "text": text}]}))
+            error = {"isError": True, "content": [{"type": "text", "text": text}]}
+            if "FAKE_GMAIL_MCP_RAW_ERROR" in os.environ:
+                error = json.loads(os.environ["FAKE_GMAIL_MCP_RAW_ERROR"])
+            print(envelope(path, error))
             return 0
     else:
         print(f"unknown tool {path}", file=sys.stderr)

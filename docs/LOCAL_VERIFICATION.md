@@ -5,8 +5,7 @@ The required `verification` commit status accepts two routes. Hosted `check` and
 the gate only after finding exactly one successful job of each name and checking
 that `check.yml` matches its approved default-branch definition. Workflow changes
 require the reviewed owner-operated local route. The reporter never checks
-out PR code or supplies it with a write token. It starts operating after this
-workflow is merged into the default branch.
+out PR code or supplies it with a write token. The workflow definition comes from the default branch.
 
 For an owner-operated local run, build the dependency image once:
 
@@ -17,12 +16,12 @@ docker build -f scripts/local-ci.Dockerfile -t mailcrawl-local-ci:1 .
 Review and commit the candidate, push the branch, then run from that checkout:
 
 ```sh
-python3 scripts/local-verify.py --pr 63 --publish \
+python3 scripts/local-verify.py --pr "$PR_NUMBER" \
   --evidence /tmp/mailcrawl-verification-unique-run
 ```
 
-Use the actual PR number and a new evidence directory. Without `--publish`, the
-same run produces only local evidence. `[skip ci]` can suppress hosted execution
+Set `PR_NUMBER` to the actual PR number and use a new evidence directory.
+This command keeps evidence local. Add `--publish` only when authorized to post the status. `[skip ci]` can suppress hosted execution
 for an explicitly local run; it does not itself satisfy any check.
 
 The runner accepts only an open PR authored by `TheAngryPit` in

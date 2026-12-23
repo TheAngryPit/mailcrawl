@@ -66,6 +66,112 @@ class KnowledgeReaderTest(unittest.TestCase):
                 "--output", str(self.dir / f"{thread_id}.manifest.jsonl"),
             )
 
+    def test_strict_batch_is_complete_or_absent_and_never_overwrites(self) -> None:
+        listed = self.dir / "list.json"
+        self._reader("list", "--after", "0", "--output", str(listed))
+        thread_id = json.loads(listed.read_text())["threads"][0]["id"]
+        out = self.dir / "strict"
+        self._reader("threads", "--strict", "--id", thread_id, "--output-dir", str(out))
+        thread = json.loads((out / f"{thread_id}.json").read_text())
+        self.assertEqual(json.loads((out / "batch.json").read_text()), {
+            "account": ADDRESS, "completeness": "partial",
+            "threads": [{"id": thread_id, "historyId": thread["historyId"]}],
+        })
+        before = (out / "batch.json").read_bytes()
+        for ids, target in [([thread_id], out), ([thread_id, "abcdef123456"], self.dir / "failed"),
+                            ([thread_id, thread_id], self.dir / "duplicate"),
+                            (["x"], self.dir / "invalid"), ([f"{n:012x}" for n in range(11)], self.dir / "too-many")]:
+            args = [arg for item in ids for arg in ("--id", item)]
+            result = subprocess.run(["node", str(READER), "threads", "--strict", *args,
+                                     "--output-dir", str(target)], env=self.env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn(ADDRESS, result.stdout)
+            if target != out:
+                self.assertFalse(target.exists())
+        self.assertEqual((out / "batch.json").read_bytes(), before)
+
+    def test_prepare_mail_uses_pinned_knowledge_scripts_and_cleans_failure(self) -> None:
+        listed = self.dir / "list.json"
+        self._reader("list", "--after", "0", "--output", str(listed))
+        thread_id = json.loads(listed.read_text())["threads"][0]["id"]
+        script = ROOT / "scripts" / "knowledge" / "prepare-mail.mjs"
+        out = self.dir / "prepared"
+
+        def run(scripts: Path, destination: Path):
+            return subprocess.run(["node", str(script), "--scripts", str(scripts), "--account", "personal",
+                                   "--id", thread_id, "--output-dir", str(destination)],
+                                  env=self.env, capture_output=True, text=True)
+
+        result = run(UPSTREAM, out)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        batch = json.loads((out / "batch.json").read_text())
+        self.assertEqual(batch["threads"][0]["id"], thread_id)
+        self.assertEqual(batch["completeness"], "partial")
+        self.assertTrue(all(path.stat().st_mode & 0o077 == 0 for path in [out, *out.rglob("*")]))
+        for name in ("triage.json", "messages.jsonl", "manifest.jsonl.gz", "snapshot.json"):
+            self.assertTrue((out / "1" / name).is_file())
+        self.assertEqual(json.loads((out / "1" / "triage.json").read_text())["thread_id"], thread_id)
+        self.assertEqual(json.loads((out / "1" / "snapshot.json").read_text())["coverage"]["completeness"], "partial")
+        failed = self.dir / "failed-prepare"
+        self.assertEqual(run(self.dir / "missing", failed).returncode, 2)
+        self.assertFalse(failed.exists())
+        stub = self.dir / "stub-scripts"
+        stub.mkdir()
+        shutil.copy(UPSTREAM / "gmail-normalize.mjs", stub)
+        (stub / "source-manifest.mjs").write_text("process.exit(0);\n")
+        missing_manifest = self.dir / "missing-manifest"
+        result = run(stub, missing_manifest)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)["stage"], "snapshot")
+        self.assertFalse(missing_manifest.exists())
+        shutil.copy(UPSTREAM / "source-manifest.mjs", stub)
+        (stub / "gmail-normalize.mjs").write_text(
+            'if (process.argv[2] === "messages") process.argv[process.argv.indexOf("--account") + 1] = "other@example.com";\n'
+            f'await import({json.dumps((UPSTREAM / "gmail-normalize.mjs").as_uri())});\n'
+        )
+        wrong_account = self.dir / "wrong-account"
+        result = run(stub, wrong_account)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)["stage"], "messages")
+        self.assertNotIn("example.com", result.stdout + result.stderr)
+        self.assertFalse(wrong_account.exists())
+        self.assertFalse(list(self.dir.glob(".mailcrawl-prepare-*")))
+        self.assertEqual(run(UPSTREAM, out).returncode, 2)
+        self.assertTrue((out / "batch.json").exists())
+
+    def test_strict_cannot_list(self) -> None:
+        output = self.dir / "list.json"
+        result = subprocess.run(["node", str(READER), "list", "--strict", "--after", "0", "--output", str(output)],
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(output.exists())
+
+    def test_strict_rejects_bad_thread_responses(self) -> None:
+        fake = self.dir / "fake.py"
+        fake.write_text("""import json, os, sys
+if 'threads' in sys.argv:
+ print(json.dumps({'ok': True, 'account': 'ada@example.com'}))
+else:
+ case = os.environ['FAKE_CASE']
+ if case == 'older': sys.exit(4)
+ data = {'id': 'abcdef123456', 'historyId': '1', 'messages': [{'id': '123456', 'threadId': 'abcdef123456'}]}
+ if case == 'id': data['id'] = 'wrong'
+ if case == 'history': data.pop('historyId')
+ if case == 'blank_history': data['historyId'] = ' '
+ if case == 'message_id': data['messages'][0].pop('id')
+ if case == 'duplicate_message': data['messages'].append(data['messages'][0])
+ if case == 'empty': data['messages'] = []
+ if case == 'mixed': data['messages'][0]['threadId'] = 'bad'
+ print(json.dumps(data))
+""")
+        for case in ("older", "id", "history", "blank_history", "message_id", "duplicate_message", "empty", "mixed"):
+            out = self.dir / case
+            env = {**self.env, "MAILCRAWL": f"{sys.executable} {fake}", "FAKE_CASE": case}
+            result = subprocess.run(["node", str(READER), "threads", "--strict", "--id", "abcdef123456",
+                                     "--output-dir", str(out)], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, case)
+            self.assertFalse(out.exists())
+
     def test_list_keeps_only_threads_with_mail_at_or_after_the_cutoff(self) -> None:
         listed = self.dir / "list.json"
         self._reader("list", "--after", "4102444800", "--output", str(listed))

@@ -38,7 +38,7 @@ from mailcrawl.configfile import (
 )
 from mailcrawl.contract import ExportRejected, ManifestMismatch
 from mailcrawl.gognative import ExportInvalid
-from mailcrawl import agentfetch
+from mailcrawl import agentfetch, incremental
 from mailcrawl.forget import forget_agent_fetch
 from mailcrawl.ingest import ImportResult, import_agent_fetch, import_gog_export, import_mbox
 from mailcrawl.output import spreadsheet_cell, terminal_text
@@ -90,6 +90,8 @@ def main(argv: list[str] | None = None) -> int:
             return _import(args)
         if args.command == "fetch":
             return _fetch(args)
+        if args.command == "sync":
+            return _sync(args)
         if args.command == "forget":
             return _forget(args)
         if args.command == "takeout":
@@ -184,6 +186,15 @@ def _parser() -> argparse.ArgumentParser:
     fetch.add_argument("--executor", default="executor")
     fetch.add_argument("--executor-namespace")
     fetch.add_argument("--taxonomy")
+
+    sync = sub.add_parser("sync", help="add new Gmail messages to an initialized archive via Executor MCP")
+    sync.add_argument("--account", required=True)
+    sync.add_argument("--executor-account", required=True)
+    sync.add_argument("--executor-namespace", required=True)
+    sync.add_argument("--executor", default="executor")
+    sync.add_argument("--since", type=int, help="first sync only, inclusive Unix seconds")
+    sync.add_argument("--until", type=int, help="exclusive Unix seconds, defaults to 20 seconds ago")
+    sync.add_argument("--taxonomy")
 
     forgetting = sub.add_parser("forget")
     forgetting.add_argument("--account", required=True)
@@ -356,6 +367,28 @@ def _forget(args: argparse.Namespace) -> int:
             "threads_kept": result.threads_kept,
         },
     )
+    return 0
+
+
+def _sync(args: argparse.Namespace) -> int:
+    alias = canonical_alias(args.account)
+    cfg = config_path(args.config)
+    email = account_email(cfg, alias)
+    home = data_dir(args.home)
+    db_path = home / f"{alias}.db"
+    if not db_path.is_file():
+        raise UsageError("sync requires an initialized archive")
+    source, call = agentfetch.sync_reader(args.executor, args.executor_account, args.executor_namespace)
+    conn = connect(db_path)
+    try:
+        result = incremental.sync(
+            conn, alias=alias, email=email, aliases=owner_addresses(cfg, alias),
+            taxonomy_path=resolve_taxonomy(args.taxonomy, cfg), raw_dir=home / f"{alias}.raw",
+            call=call, source=source, since=args.since, until=args.until if args.until is not None else as_of(None) - 20,
+        )
+    finally:
+        conn.close()
+    _emit(args, result)
     return 0
 
 

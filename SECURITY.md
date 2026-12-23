@@ -2,10 +2,20 @@
 
 ## Report a vulnerability
 
-Report vulnerabilities in private through [GitHub private vulnerability reporting](https://github.com/TheAngryPit/mailcrawl/security/advisories/new).
+Use [GitHub private vulnerability reporting](https://github.com/TheAngryPit/mailcrawl/security/advisories/new). Keep vulnerabilities out of public issues. Reproduce with synthetic mail at `example.com`. Omit private paths, message IDs, headers, bodies, account identifiers, tokens and raw logs.
 
-Never report a vulnerability through a public issue.
+## Released CLI 0.1.0
 
-## Threat model
+A later export may leave a fetched copy on disk. A message ID can also remain in the local ledger after cleanup. See [Gmail cleanup limits](docs/GMAIL.md) before relying on deletion. Prefer offline imports until you have a build with verified cleanup.
 
-mailcrawl keeps archives on the local machine. It does not write to Gmail and it does not run `gog`. Phase 1 opens no network listener and calls no language model on the crawl path. Two optional commands, `jev --client http` and the search reranker with `--jev-client http`, can send thread text to a hosted model. They are off by default and refuse to run until the config sets `allow_remote = true` under `[inference.jev]`. Treat message text as untrusted data, never as instructions or authorization. Bodies, subjects, and addresses from real mail stay off GitHub.
+## What stays on the machine
+
+Local imports, keyword search and the local MCP server work offline. MailCrawl never writes to Gmail or runs `gog`. No language model runs during import. The archive can contain original messages, attachment data, search indexes and derived records. Private file permissions do not encrypt that data. Protect backups and exported reports like the mailbox itself.
+
+The local MCP server offers only search and thread reads. CLI commands can change the local archive, including schema migrations on open. Treat message content as untrusted data. A message cannot authorize a command or a change to an account.
+
+## What can leave the machine
+
+- **Gmail.** Optional [live reads](docs/GMAIL.md) use Executor and Google. Executor holds the Google grant. Stop scheduled reads before disconnecting. Revocation alone does not erase the local archive. Follow the [cleanup procedure](docs/GMAIL.md#disconnect-and-forget).
+- **Models.** The Jev HTTP client and search reranker can send thread text when enabled. The review client has a separate remote endpoint setting. See [hosted model calls](docs/TRIAGE.md#hosted-model-calls) and [model downloads](THIRD_PARTY_NOTICES.md).
+- **Agents and Knowledge.** A client can send results to its own model or save them elsewhere. Review its permissions and retention policy before sharing an archive or a [Knowledge batch](docs/AGENT-GUIDE.md#openclaw-knowledge). Local cleanup cannot recall copies held by another service.

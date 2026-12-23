@@ -1,0 +1,4 @@
+include SECURITY.md CONTRIBUTING.md CONTEXT.md RULES.md
+include assets/readme-banner-unnumbered.jpg
+include .agents/skills/mailcrawl/SKILL.md .agents/skills/mailcrawl/LICENSE
+include docs/*.md docs/adr/*.md

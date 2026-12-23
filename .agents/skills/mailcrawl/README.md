@@ -1,19 +1,23 @@
-# mailcrawl
+# mailcrawl 📬 — Which “final” did we send?
 
-![mailcrawl](assets/readme-banner-unnumbered.jpg)
+![MailCrawl skill for searching archived mail](assets/readme-banner-unnumbered.jpg)
 
-Search your local mail archive, read-only.
+Ask an agent to find a conversation in your local MailCrawl archive. The skill teaches the agent how to search and cite results. It has no Gmail credentials.
 
 ## Install
 
-Install [mailcrawl from ClawHub](https://clawhub.ai/theangrypit/mailcrawl). The skill uses the `mailcrawl` command: `brew install theangrypit/tap/mailcrawl`, or see [TheAngryPit/mailcrawl](https://github.com/TheAngryPit/mailcrawl#install).
+1. [Install the MailCrawl CLI](https://github.com/TheAngryPit/mailcrawl#install) on the machine your agent uses. Try its temporary sample first.
+2. [Import your own export](https://github.com/TheAngryPit/mailcrawl/blob/main/docs/IMPORTING.md) when you are ready. The temporary example cleans up after itself.
+3. Review the [skill instructions](SKILL.md) and install [@theangrypit/mailcrawl](https://clawhub.ai/theangrypit/skills/mailcrawl) in your host. Check where the host sends tool results.
+
+The skill and CLI have separate versions. Incremental sync needs a CLI with `sync` in its help. A local search needs no Gmail connection.
 
 ## Quick start
 
-Ask the agent what your mail says, for example "what did the accountant ask me for last week?", and it searches your archive and reads the matching threads.
+> Search only my local personal archive. Which version did we approve for printing? Cite the date and thread ID. Don’t contact Gmail.
 
-See [SKILL.md](SKILL.md) for the full agent workflow.
+Expect a reference to a matching conversation or an explanation of what the archive covers. A missing result cannot prove that a message never arrived.
 
 ## License
 
-[MIT-0](LICENSE), as ClawHub requires. The `mailcrawl` command itself is [MIT](https://github.com/TheAngryPit/mailcrawl/blob/main/LICENSE).
+[MIT-0](LICENSE) for the skill and [MIT](https://github.com/TheAngryPit/mailcrawl/blob/main/LICENSE) for the CLI.

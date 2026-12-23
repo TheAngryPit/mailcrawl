@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
 import { execFile } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, writeFile, rm, rename } from "node:fs/promises";
 import path from "node:path";
 
 const USAGE =
   "Usage: node mailcrawl-read.mjs check [--account ALIAS]\n" +
   "       node mailcrawl-read.mjs list --after EPOCH_SECONDS [--sent] [--account ALIAS] --output PATH\n" +
-  "       node mailcrawl-read.mjs threads --id THREAD_ID [--id THREAD_ID ...] [--account ALIAS] --output-dir DIR\n\n" +
+  "       node mailcrawl-read.mjs threads --id THREAD_ID [--id THREAD_ID ...] [--account ALIAS] [--strict] --output-dir DIR\n\n" +
   "Reads a local mailcrawl archive for the Learn from Mail scribe, in place of gmail-read.mjs. It runs only\n" +
   "`mailcrawl threads` and `mailcrawl thread --format gmail`, which open the archive and never reach a mailbox.\n\n" +
   "check     Confirms mailcrawl runs and the account has an archive and an address; prints {ok, account}.\n" +
@@ -125,6 +125,38 @@ async function threads(account, ids, dir) {
   return { ok: true, threads: written };
 }
 
+async function strictThreads(account, ids, dir) {
+  if (ids.length < 1 || ids.length > 10 || ids.some(id => !GMAIL_ID.test(id)) ||
+      new Set(ids.map(id => id.toLowerCase())).size !== ids.length) {
+    throw new ReadError("mailcrawl-error", "invalid batch selection");
+  }
+  let created = false;
+  try {
+    const { account: address } = await check(account);
+    await mkdir(dir, { mode: 0o700 });
+    created = true;
+    const records = [];
+    for (const id of ids) {
+      const result = await run(["thread", "--account", account, "--id", id, "--format", "gmail"]);
+      if (result.code !== 0) throw new Error();
+      const body = JSON.parse(result.stdout);
+      if (body.id !== id || typeof body.historyId !== "string" || !/^[1-9][0-9]*$/.test(body.historyId) ||
+          !Array.isArray(body.messages) || !body.messages.length ||
+          body.messages.some(message => !message || message.threadId !== id || typeof message.id !== "string" || !message.id.trim()) ||
+          new Set(body.messages.map(message => message.id)).size !== body.messages.length) throw new Error();
+      await writeFile(path.join(dir, id + ".json"), result.stdout, { mode: 0o600, flag: "wx" });
+      records.push({ id, historyId: body.historyId });
+    }
+    const batch = { account: address, completeness: "partial", threads: records.map(({ id, historyId }) => ({ id, historyId })) };
+    await writeFile(path.join(dir, ".batch.tmp"), JSON.stringify(batch), { mode: 0o600, flag: "wx" });
+    await rename(path.join(dir, ".batch.tmp"), path.join(dir, "batch.json"));
+    return { ok: true, threads: records.length };
+  } catch {
+    if (created) await rm(dir, { recursive: true, force: true });
+    throw new ReadError("mailcrawl-error", "strict batch failed");
+  }
+}
+
 function parse(argv) {
   const [verb, ...rest] = argv;
   const options = { account: "personal", ids: [], sent: false };
@@ -143,6 +175,7 @@ function parse(argv) {
     else if (flag === "--output-dir") options.outputDir = value();
     else if (flag === "--id") options.ids.push(value());
     else if (flag === "--sent") options.sent = true;
+    else if (flag === "--strict") options.strict = true;
     else throw new ReadError("usage", "unknown flag " + flag);
   }
   return { verb, options };
@@ -151,12 +184,13 @@ function parse(argv) {
 try {
   const { verb, options } = parse(process.argv.slice(2));
   let result;
+  if (options.strict && verb !== "threads") throw new ReadError("usage", "--strict requires threads");
   if (verb === "check") {
     result = await check(options.account);
   } else if (verb === "list" && Number.isFinite(options.after) && options.output) {
     result = await list(options.account, options.after, options.output);
   } else if (verb === "threads" && options.ids.length && options.outputDir) {
-    result = await threads(options.account, options.ids, options.outputDir);
+    result = options.strict ? await strictThreads(options.account, options.ids, options.outputDir) : await threads(options.account, options.ids, options.outputDir);
   } else {
     process.stderr.write(USAGE);
     process.exit(2);
