@@ -3,7 +3,7 @@
 For offline use, [import an export](IMPORTING.md). Choose a live read only when you want to add recent messages. MailCrawl asks [Executor](https://executor.sh) to read Gmail and stores the result locally. It cannot change your mailbox.
 
 > [!WARNING]
-> **Public CLI 0.1.0** can retain fetched files after importing an owner copy. A conflict can also leave a message ID in the local ledger after `forget --yes`. Use offline imports for this version if you need reliable separation and cleanup. The candidate corrects these cases in synthetic tests. Upgrading alone does not repair earlier imports or guarantee erasure of old records.
+> **CLI 0.1.0** can retain fetched files after importing an owner copy. A conflict can also leave a message ID in the local ledger after `forget --yes`. Use offline imports for this version if you need reliable separation and cleanup. Version 0.2.0 fixes these cases for new operations. Upgrading alone does not repair earlier imports or guarantee erasure of old records.
 
 ## Before the first read
 
@@ -23,7 +23,7 @@ The namespace selects Gmail MCP. The older REST route without a namespace is ref
 
 ## Incremental sync
 
-The 0.2.0 candidate adds `sync`. Check `mailcrawl --help` first. The public 0.1.0 release lacks this command.
+MailCrawl 0.2.0 adds `sync`. Check `mailcrawl --help` first if you have an older version.
 
 Choose a start at or before the last archived message. This first example covers 1 January 2026 UTC, from midnight inclusive to the next midnight exclusive. Replace both Unix timestamps with your own interval.
 
@@ -43,7 +43,7 @@ If more than 500 messages are missing, shorten the interval. After a rate limit,
 
 ## Attachments and retention
 
-MailCrawl asks for original MIME bytes first. In the candidate, when Gmail explicitly rejects RAW for a message with attachments or other non-body parts, MailCrawl retries with FULL_CONTENT. That record can contain body text and attachment metadata without attachment bytes or all original headers. A later owner export can supply the missing original. Keep your exports.
+MailCrawl asks for original MIME bytes first. In 0.2.0, when Gmail explicitly rejects RAW for a message with attachments or other non-body parts, MailCrawl retries with FULL_CONTENT. That record can contain body text and attachment metadata without attachment bytes or all original headers. A later owner export can supply the missing original. Keep your exports.
 
 Derived model data from conversations containing fetched mail expires after 30 days. This does not automatically delete the fetched messages. See the [retention rules](SPEC.md#derived-data-retention).
 
@@ -51,4 +51,4 @@ Derived model data from conversations containing fetched mail expires after 30 d
 
 Stop schedules first. Disconnect or revoke the app in Executor. MailCrawl cannot detect revocation. Check the local counts with `mailcrawl --json forget --account personal`. Opening the database can run migrations and purge expired data even during this preview. Verify the account and counts before adding `--yes` to apply it.
 
-In the candidate, confirmation removes messages still marked as fetched, cleans their local references and clears the sync checkpoint. It preserves owner exports. If an earlier import kept a fetched file in place of the original, reimport the matching owner export with the corrected build. See the [replacement rules](SPEC.md#agent-fetch). A later sync needs an explicit start. Handle any separate Knowledge pages, agent records and backups according to their own retention policies.
+In 0.2.0, confirmation removes messages still marked as fetched, cleans their local references and clears the sync checkpoint. It preserves owner exports. If an earlier import kept a fetched file in place of the original, reimport the matching owner export with the corrected build. See the [replacement rules](SPEC.md#agent-fetch). A later sync needs an explicit start. Handle any separate Knowledge pages, agent records and backups according to their own retention policies.

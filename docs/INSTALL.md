@@ -10,10 +10,10 @@ Run `brew list --versions mailcrawl` to see the installed version. Run `command 
 
 ## From source
 
-Use Python 3.11.10 or later with SQLite FTS5, pip and venv. The example pins the public 0.1.0 release. For a development checkout you already have, start at the virtual environment step in its root.
+Use Python 3.11.10 or later with SQLite FTS5, pip and venv. The example requires the v0.2.0 tag on [GitHub Releases](https://github.com/TheAngryPit/mailcrawl/releases). For a development checkout you already have, start at the virtual environment step in its root.
 
 ```bash
-git clone --branch v0.1.0 https://github.com/TheAngryPit/mailcrawl.git
+git clone --branch v0.2.0 https://github.com/TheAngryPit/mailcrawl.git
 cd mailcrawl
 python3 -m venv .venv
 . .venv/bin/activate

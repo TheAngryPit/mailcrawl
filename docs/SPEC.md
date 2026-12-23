@@ -1,6 +1,6 @@
 # MailCrawl command specification
 
-The current SQLite schema is **18**. The [install guide](INSTALL.md) distinguishes released commands from the 0.2.0 candidate. For the live paths see [incremental Gmail sync](#incremental-gmail-archive), [fetch and forget](#agent-fetch), [local MCP](#changed-threads) and [OpenClaw Knowledge](#selected-threads-for-openclaw-knowledge).
+The current SQLite schema is **18**. The [install guide](INSTALL.md) covers installation and upgrades to 0.2.0. For the live paths see [incremental Gmail sync](#incremental-gmail-archive), [fetch and forget](#agent-fetch), [local MCP](#changed-threads) and [OpenClaw Knowledge](#selected-threads-for-openclaw-knowledge).
 
 ## 1. What it is
 
@@ -555,7 +555,7 @@ node scripts/knowledge/prepare-mail.mjs --scripts "$KNOWLEDGE_SCRIPTS" --account
   --id 18c0ffee0001 --id 18c0ffee0002 --output-dir "$scratch/input"
 ```
 
-The destination must be new. The preparer runs `mailcrawl-read.mjs threads --strict` in a temporary directory. A failed read, an older text rule warning, a missing change number or inconsistent thread membership cancels the batch. The preparer runs the OpenClaw normalizer and snapshot tool and writes one numbered directory per thread with `triage.json`, `messages.jsonl`, `manifest.jsonl.gz` and `snapshot.json`.
+The destination must be new. The preparer runs `mailcrawl-read.mjs threads --strict` in a temporary directory. Strict reads use `thread --format gmail-owner-export`, which refuses the whole conversation if any message came through agent fetch. Normalized message IDs must match the selected non-draft IDs exactly. A failed read, an older text rule warning, a missing change number or inconsistent thread membership cancels the batch. The preparer runs the OpenClaw normalizer and snapshot tool and writes one numbered directory per thread with `triage.json`, `messages.jsonl`, `manifest.jsonl.gz` and `snapshot.json`.
 
 Only consume the output after a successful exit and the appearance of `batch.json`. This file contains `account`, `completeness: "partial"` and the selected `threads` in request order, each with its `id` and local `historyId`. After an interruption discard incomplete output and use a new directory.
 

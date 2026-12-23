@@ -35,7 +35,7 @@ _STORED_HEADERS = {
 }
 
 
-def gmail_thread(conn: sqlite3.Connection, thread_id: str) -> tuple[dict[str, object], int]:
+def gmail_thread(conn: sqlite3.Connection, thread_id: str, *, owner_only: bool = False) -> tuple[dict[str, object], int]:
     found = conn.execute(
         "SELECT thread_pk, change_seq FROM threads WHERE gmail_thread_id = ?", (thread_id,)
     ).fetchone()
@@ -44,10 +44,12 @@ def gmail_thread(conn: sqlite3.Connection, thread_id: str) -> tuple[dict[str, ob
     thread_pk, change = int(found[0]), found[1]
     columns = ", ".join(column for _, column in _HEADERS)
     rows = conn.execute(
-        f"SELECT msg_pk, gmail_message_id, internal_date, gmail_history_id, COALESCE(body_text_raw, body_text), text_rule, {columns}"
+        f"SELECT msg_pk, gmail_message_id, internal_date, gmail_history_id, COALESCE(body_text_raw, body_text), text_rule, {columns}, door"
         " FROM messages WHERE thread_pk = ? ORDER BY internal_date, gmail_message_id",
         (thread_pk,),
     ).fetchall()
+    if owner_only and any(row[-1] != "owner-export" for row in rows):
+        raise UsageError("selected thread contains mail outside the owner export")
     messages = []
     older = 0
     for row in rows:

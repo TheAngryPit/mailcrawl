@@ -26,6 +26,8 @@ class IncrementalTest(unittest.TestCase):
     def test_pagination_query_and_deduplication(self):
         calls = []
         pages = iter([{"threads": [{"id": "aa"}, {"id": "bb"}], "nextPageToken": "a"},
+                      {"threads": [], "nextPageToken": "b"},
+                      {"nextPageToken": "c"},
                       {"threads": [{"id": "bb"}, {"id": "cc"}]}])
 
         def call(tool, params):
@@ -35,13 +37,16 @@ class IncrementalTest(unittest.TestCase):
         self.assertEqual(s.discover(call, 100, 200), ["aa", "bb", "cc"])
         self.assertEqual(calls[0], ("search_threads", {"query": "after:99 before:200 -in:drafts -in:chats -in:spam -in:trash",
                                                      "pageSize": 50, "view": "THREAD_VIEW_IDS_ONLY"}))
-        self.assertEqual(calls[1][1]["pageToken"], "a")
+        self.assertEqual([args["pageToken"] for _, args in calls[1:]], ["a", "b", "c"])
 
     def test_empty_and_malformed_search(self):
         self.assertEqual(s.discover(lambda *_: {}, 100, 200), [])
         self.assertEqual(s.discover(lambda *_: {"threads": []}, 100, 200), [])
+        for final in ({}, {"threads": []}):
+            pages = iter([{"threads": [{"id": "aa"}], "nextPageToken": "x"}, final])
+            self.assertEqual(s.discover(lambda *_: next(pages), 100, 200), ["aa"])
         for value in (None, {"omittedContent": True}, {"unexpected": 1},
-                      {"threads": None}, {"threads": [], "nextPageToken": "x"},
+                      {"threads": None}, {"threads": [], "nextPageToken": "x", "omittedContent": True},
                       {"threads": [], "resultCountEstimate": 1},
                       {"threads": [{"id": "zz"}]}, {"threads": [{"id": "aa"}], "nextPageToken": ""}):
             with self.subTest(value=value), self.assertRaises(UnsupportedSchema):
@@ -52,7 +57,7 @@ class IncrementalTest(unittest.TestCase):
                        {"threads": [{"id": "bb"}], "nextPageToken": "x"}],
                       [{"threads": [{"id": "aa"}], "nextPageToken": "x"},
                        {"threads": [{"id": "aa"}], "nextPageToken": "y"}],
-                      [{"threads": [{"id": "aa"}], "nextPageToken": "x"}, {}]):
+                      [{"threads": [], "nextPageToken": "x"}, {"nextPageToken": "x"}]):
             with self.subTest(pages=pages), self.assertRaises(UnsupportedSchema):
                 it = iter(pages)
                 s.discover(lambda *_: next(it), 100, 200)

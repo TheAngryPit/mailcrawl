@@ -35,14 +35,14 @@ def discover(call, start: int, end: int) -> list[str]:
         value = call(f.MCP_SEARCH, params.copy())
         if not isinstance(value, dict) or value.get("omittedContent"):
             raise UnsupportedSchema("incomplete thread search")
-        if not value and page == 0:
-            return []
-        if "threads" not in value or ("nextPageToken" in value and not f._text(value["nextPageToken"])):
+        if not value:
+            return list(found)
+        if "nextPageToken" in value and not f._text(value["nextPageToken"]):
             raise UnsupportedSchema("incomplete thread search")
         ids, token = f._mcp_search(value)
         if not all(_id(item) for item in ids):
             raise UnsupportedSchema("invalid thread id")
-        if not ids and (token or page or value.get("resultCountEstimate")):
+        if not ids and not token and ("threads" not in value or value.get("resultCountEstimate")):
             raise UnsupportedSchema("ambiguous empty search")
         signature = tuple(ids)
         if signature and signature in pages:

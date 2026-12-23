@@ -10,6 +10,7 @@ const USAGE =
   "       node mailcrawl-read.mjs threads --id THREAD_ID [--id THREAD_ID ...] [--account ALIAS] [--strict] --output-dir DIR\n\n" +
   "Reads a local mailcrawl archive for the Learn from Mail scribe, in place of gmail-read.mjs. It runs only\n" +
   "`mailcrawl threads` and `mailcrawl thread --format gmail`, which open the archive and never reach a mailbox.\n\n" +
+  "--strict accepts only owner-export messages and cancels the entire batch on a failed read.\n" +
   "check     Confirms mailcrawl runs and the account has an archive and an address; prints {ok, account}.\n" +
   "list      Lists threads with mail at or after EPOCH_SECONDS, oldest change first, as\n" +
   "          {account, after, threads} with threads as {id, historyId, snippet}. historyId is the thread's\n" +
@@ -137,7 +138,7 @@ async function strictThreads(account, ids, dir) {
     created = true;
     const records = [];
     for (const id of ids) {
-      const result = await run(["thread", "--account", account, "--id", id, "--format", "gmail"]);
+      const result = await run(["thread", "--account", account, "--id", id, "--format", "gmail-owner-export"]);
       if (result.code !== 0) throw new Error();
       const body = JSON.parse(result.stdout);
       if (body.id !== id || typeof body.historyId !== "string" || !/^[1-9][0-9]*$/.test(body.historyId) ||

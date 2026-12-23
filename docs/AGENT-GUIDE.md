@@ -26,6 +26,6 @@ A useful answer cites a thread the agent actually read. For an empty result, rep
 
 ## OpenClaw Knowledge
 
-A sync updates the archive only. For a separate, approved Knowledge run, choose one to ten conversations from an owner export. Confirm the destination, model, privacy and retention settings first. The preparation directory contains private message text.
+A sync updates the archive only. For a separate, approved Knowledge run, choose one to ten conversations from an owner export. A fetched reply in any selected thread stops the whole batch. Import the matching owner export before trying again. Confirm the destination, model, privacy and retention settings first. The preparation directory contains private message text.
 
-The 0.2.0 candidate installs the Node.js helpers in `share/mailcrawl/knowledge` under the Python installation prefix. In a checkout they live in [scripts/knowledge](../scripts/knowledge). From that directory run `node prepare-mail.mjs --help` for the required OpenClaw scripts and inputs. See [the batch procedure](SPEC.md#selected-threads-for-openclaw-knowledge) for verification and cleanup. Automatic reader selection is tracked in [OpenClaw #217103](https://github.com/openclaw/openclaw/issues/217103).
+MailCrawl 0.2.0 installs the Node.js helpers in `share/mailcrawl/knowledge` under the Python installation prefix. In a checkout they live in [scripts/knowledge](../scripts/knowledge). From that directory run `node prepare-mail.mjs --help` for the required OpenClaw scripts and inputs. See [the batch procedure](SPEC.md#selected-threads-for-openclaw-knowledge) for verification and cleanup. Automatic reader selection is tracked in [OpenClaw #217103](https://github.com/openclaw/openclaw/issues/217103).

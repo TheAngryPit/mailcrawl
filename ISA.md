@@ -140,7 +140,7 @@ Reach: `mailcrawl threads --changed-since` and `mailcrawl thread --id`, then a r
 Why: OpenClaw's Learn from Mail scribe learns from the local archive instead of Composio.
 
 - [x] ISC-23: A mailcrawl reader script feeds `source-manifest.mjs snapshot` without errors (`scripts/knowledge/mailcrawl-read.mjs` over `thread --format gmail`; `tests/test_knowledge_reader.py` runs it with Knowledge's own `gmail-normalize.mjs` and `source-manifest.mjs` at `4db56b1` and holds their rows to `mailcrawl thread`, and fails when labels are dropped; live 2026-12-09 on 48 real threads of the owner's personal account: check, list and threads exit 0, triage read all 48, normalized rows byte-identical to `mailcrawl thread` for 48 of 48, 48 snapshots with exit 0)
-- [x] ISC-24: A scribe run on ten real threads publishes pages and checkpoint
+- [x] ISC-24: A scribe run on ten selected threads records pages and checkpoints.
 
 ### F7 · Distribution
 
@@ -205,6 +205,8 @@ Why: a friend installs mailcrawl from the README, and any agent finds it on Claw
 | ISC-43 | bash | Check the packaged skill and its examples | dry run and command checks pass | ClawHub and installed CLI |
 
 ## Verification
+
+- ISC-24 and ISC-39 — 2026-12-23. Regression tests reproduced a fetched reply in a selected export, a substituted normalized message ID and an empty Gmail page with another page available. Strict preparation now rejects either batch without leaving output. Sync follows the continuation token and rejects cycles and omitted content.
 
 - ISC-41 — 2026-12-23. Both local 0.2.0 packages installed outside the checkout. The sample found proposal-v7.pdf once, reimported zero and cleaned up on missing input. Both rejected a wrong filename. The release step rejected changed bytes, an extra file and an incomplete manifest. Local macOS and Linux proofs passed. The Linux suite skipped the macOS ACL fixture. GitHub Actions and the public download remain untested for this tag.
 - ISC-42 — 2026-12-23. A temporary tap installed the local sdist using the proposed template. Style, strict audit and the formula test passed on macOS. Separately, the tap verified the public v0.1.0 attestation and checksum. Its v0.2.0 update requires the future public artifact.

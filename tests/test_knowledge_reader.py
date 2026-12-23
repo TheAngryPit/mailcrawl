@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from mailcrawl.cli import main
@@ -90,6 +90,21 @@ class KnowledgeReaderTest(unittest.TestCase):
                 self.assertFalse(target.exists())
         self.assertEqual((out / "batch.json").read_bytes(), before)
 
+    def test_strict_rejects_mixed_intake_even_when_the_selected_thread_started_as_an_export(self) -> None:
+        with closing(sqlite3.connect(self.home / "personal.db")) as db, db:
+            tid, pk = db.execute(
+                "SELECT gmail_thread_id, max(msg_pk) FROM messages JOIN threads USING(thread_pk) "
+                "GROUP BY thread_pk HAVING count(*) > 1"
+            ).fetchone()
+            db.execute("UPDATE messages SET door='agent-fetch' WHERE msg_pk=?", (pk,))
+        out = self.dir / "mixed-intake"
+        args = ["threads", "--id", tid, "--output-dir", str(out)]
+        result = subprocess.run(["node", str(READER), *args, "--strict"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(out.exists())
+        self._reader(*args)
+        self.assertEqual(len(json.loads((out / f"{tid}.json").read_text())["messages"]), 2)
+
     def test_prepare_mail_uses_pinned_knowledge_scripts_and_cleans_failure(self) -> None:
         listed = self.dir / "list.json"
         self._reader("list", "--after", "0", "--output", str(listed))
@@ -135,6 +150,19 @@ class KnowledgeReaderTest(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["stage"], "messages")
         self.assertNotIn("example.com", result.stdout + result.stderr)
         self.assertFalse(wrong_account.exists())
+        (stub / "gmail-normalize.mjs").write_text(
+            'import fs from "node:fs";\n'
+            'const file = process.argv[process.argv.indexOf("--input") + 1];\n'
+            'const thread = JSON.parse(fs.readFileSync(file));\n'
+            'thread.messages[0].id = "f00dead";\n'
+            'fs.writeFileSync(file, JSON.stringify(thread));\n'
+            f'await import({json.dumps((UPSTREAM / "gmail-normalize.mjs").as_uri())});\n'
+        )
+        replaced = self.dir / "substituted-id"
+        result = run(stub, replaced)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)["stage"], "messages")
+        self.assertFalse(replaced.exists())
         self.assertFalse(list(self.dir.glob(".mailcrawl-prepare-*")))
         self.assertEqual(run(UPSTREAM, out).returncode, 2)
         self.assertTrue((out / "batch.json").exists())

@@ -4,9 +4,9 @@
 
 Use [GitHub private vulnerability reporting](https://github.com/TheAngryPit/mailcrawl/security/advisories/new). Keep vulnerabilities out of public issues. Reproduce with synthetic mail at `example.com`. Omit private paths, message IDs, headers, bodies, account identifiers, tokens and raw logs.
 
-## Released CLI 0.1.0
+## Upgrading from CLI 0.1.0
 
-A later export may leave a fetched copy on disk. A message ID can also remain in the local ledger after cleanup. See [Gmail cleanup limits](docs/GMAIL.md) before relying on deletion. Prefer offline imports until you have a build with verified cleanup.
+In 0.1.0, a later export may leave a fetched copy on disk. A message ID can also remain in the local ledger after cleanup. See [Gmail cleanup limits](docs/GMAIL.md) before relying on deletion. Version 0.2.0 corrects these cases for new operations. Upgrading alone does not erase older records.
 
 ## What stays on the machine
 

@@ -54,6 +54,8 @@ try {
     const destination = path.join(output, String(index + 1));
     await mkdir(destination, { mode: 0o700 });
     const input = path.join(selected, item.id + ".json");
+    const original = JSON.parse(await readFile(input, "utf8"));
+    const expected = new Set(original.messages.filter(message => !message.labelIds?.includes("DRAFT")).map(message => message.id));
     const common = ["--account", batch.account, "--input", input];
     const triage = await exec(process.execPath, [normalizer, "triage", ...common, "--output", "-"]);
     const row = JSON.parse(triage.stdout);
@@ -63,9 +65,9 @@ try {
     const messages = path.join(destination, "messages.jsonl");
     await exec(process.execPath, [normalizer, "messages", ...common, "--output", messages]);
     const rows = (await readFile(messages, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-    if (!rows.length || rows.length !== row.message_count || rows.some(row =>
+    if (!rows.length || rows.length !== expected.size || rows.length !== row.message_count || rows.some(row =>
       row.payload?.account !== batch.account.toLowerCase() || row.payload?.gmail_thread_id !== item.id ||
-      typeof row.payload?.message_id !== "string" || !row.payload.message_id ||
+      !expected.has(row.payload?.message_id) ||
       row.id !== item.id + "/" + row.payload.message_id || !Number.isFinite(Date.parse(row.occurred_at))) ||
       new Set(rows.map(row => row.id)).size !== rows.length) throw new Error();
     const times = rows.map(row => Date.parse(row.occurred_at));

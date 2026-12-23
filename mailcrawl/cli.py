@@ -239,7 +239,7 @@ def _parser() -> argparse.ArgumentParser:
     reading = sub.add_parser("thread")
     reading.add_argument("--account", required=True)
     reading.add_argument("--id", dest="thread_id", required=True)
-    reading.add_argument("--format", choices=("rows", "gmail"), default="rows")
+    reading.add_argument("--format", choices=("rows", "gmail", "gmail-owner-export"), default="rows")
 
     counts = sub.add_parser("stats")
     counts.add_argument("--account", required=True)
@@ -587,10 +587,10 @@ def _thread(args: argparse.Namespace) -> int:
     db_path = data_dir(args.home) / f"{alias}.db"
     if not db_path.is_file():
         raise UsageError("account is not initialized")
-    if args.format == "gmail":
+    if args.format in ("gmail", "gmail-owner-export"):
         conn = connect(db_path)
         try:
-            thread, older = gmail_thread(conn, args.thread_id)
+            thread, older = gmail_thread(conn, args.thread_id, owner_only=args.format == "gmail-owner-export")
         finally:
             conn.close()
         sys.stdout.write(json.dumps(thread, ensure_ascii=False, separators=(",", ":")) + "\n")

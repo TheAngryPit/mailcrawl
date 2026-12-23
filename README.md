@@ -71,7 +71,7 @@ The agent should cite the matching conversation or explain what it could verify.
 
 ## Keep the archive current
 
-Import a newer export when you have one. Before connecting Gmail, check the [cleanup limits of the public 0.1.0 release](docs/GMAIL.md). It offers `fetch` through Executor. The **0.2.0 candidate** adds incremental `sync`.
+Import a newer export when you have one. To add recent messages, [read Gmail through Executor](docs/GMAIL.md). MailCrawl 0.2.0 offers a bounded `fetch` and incremental `sync`. If you used 0.1.0, review the [cleanup limits](docs/GMAIL.md#disconnect-and-forget) before upgrading.
 
 ## Privacy and limits
 
