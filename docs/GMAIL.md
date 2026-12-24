@@ -52,3 +52,5 @@ Derived model data from conversations containing fetched mail expires after 30 d
 Stop schedules first. Disconnect or revoke the app in Executor. MailCrawl cannot detect revocation. Check the local counts with `mailcrawl --json forget --account personal`. Opening the database can run migrations and purge expired data even during this preview. Verify the account and counts before adding `--yes` to apply it.
 
 In 0.2.0, confirmation removes messages still marked as fetched, cleans their local references and clears the sync checkpoint. It preserves owner exports. If an earlier import kept a fetched file in place of the original, reimport the matching owner export with the corrected build. See the [replacement rules](SPEC.md#agent-fetch). A later sync needs an explicit start. Handle any separate Knowledge pages, agent records and backups according to their own retention policies.
+
+Automatic [pre-migration snapshots](INSTALL.md#upgrade-or-roll-back) in `.mailcrawl-backups/` are separate copies. Review them when removing fetched mail. A restore can bring back a removed message or an earlier sync checkpoint.
