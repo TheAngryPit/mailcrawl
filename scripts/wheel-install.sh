@@ -80,3 +80,5 @@ init, error = run_example(missing, 1)
 if not init["ok"] or error.get("error") != "missing_file":
     sys.exit("Expected import to stop at the missing sample")
 PY
+
+PATH="$run/venv/bin:$PATH" "$run/venv/bin/python" -I "$root/scripts/check-upgrade.py"

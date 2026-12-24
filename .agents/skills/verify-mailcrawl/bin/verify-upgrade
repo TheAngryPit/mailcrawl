@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+umask 077
+
+export REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd -P)"
+cd "$REPO_ROOT"
+runner="$REPO_ROOT/.cursor/skills/verify-mailcrawl/bin/mailcrawl-verify"
+evidence="$(mktemp -d /tmp/mailcrawl-upgrade-proof.XXXXXXXX)"
+export EVIDENCE_DIR="$evidence" RUN_ID="${evidence##*/}"
+printf 'Evidence %s\n' "$evidence"
+scratch="$(mktemp -d /tmp/mailcrawl-upgrade-build.XXXXXXXX)"
+cleanup() {
+  local status=$?
+  trap - EXIT
+  rm -rf -- "$scratch"
+  "$runner" cleanup >"$evidence/cleanup.log" 2>&1 || status=1
+  printf '%s\n' "$status" >"$evidence/exit"
+  exit "$status"
+}
+trap cleanup EXIT
+export HOME="$scratch/home" PIP_CONFIG_FILE=/dev/null PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+unset PYTHONPATH PYTHONHOME MAILCRAWL_HOME
+mkdir "$HOME" "$scratch/src"
+"$runner" doctor
+{
+  git rev-parse HEAD
+  python3 -I -c 'import sqlite3, sys, setuptools, venv
+print(sys.version, sqlite3.sqlite_version, setuptools.__version__)
+if sys.version_info < (3, 11, 10) or int(setuptools.__version__.split(".")[0]) < 77:
+    sys.exit("Need Python >= 3.11.10 and setuptools >= 77")'
+  python3 -I -m pip --version
+  bash -n scripts/wheel-install.sh
+  git diff --exit-code HEAD --stat -- mailcrawl pyproject.toml scripts/knowledge
+} 2>&1 | tee "$evidence/build-doctor.log"
+git archive HEAD | tar -xf - -C "$scratch/src"
+python3 -I -m pip wheel --no-build-isolation --no-index --no-deps \
+  --wheel-dir "$scratch" "$scratch/src" >"$evidence/build.log" 2>&1
+wheels=("$scratch"/mailcrawl-*.whl)
+[[ ${#wheels[@]} == 1 && -f "${wheels[0]}" ]]
+sha256sum "${wheels[0]}" scripts/check-upgrade.py tests/legacy.py >"$evidence/inputs.sha256"
+scripts/wheel-install.sh "${wheels[0]}" >"$evidence/installed.log" 2>"$evidence/installed.err"
+python3 -I - "$evidence/installed.log" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+result = json.loads(Path(sys.argv[1]).read_text().splitlines()[-1])
+if result.get("verified") is not True:
+    sys.exit("Installed CLI upgrade proof missing")
+print(result)
+PY
+"$runner" drive --feature spec-integrity

@@ -20,6 +20,8 @@ On macOS or Linux with Homebrew, install the [released CLI](https://github.com/T
 brew install theangrypit/tap/mailcrawl
 ```
 
+Already using MailCrawl? See [what changed in 0.2.3](CHANGELOG.md) and [how to rehearse an upgrade or recover a database](docs/INSTALL.md#upgrade-or-roll-back).
+
 Prefer a checkout? Follow [Install from source](docs/INSTALL.md#from-source). The CLI works on its own. You can try it without a Google login, an agent or a separate download.
 
 ## Quick start
@@ -61,7 +63,7 @@ Once you have an archive named `personal`, search for a phrase and open a match 
 
 ## See the archive in your menu bar
 
-With MailCrawl 0.2.2 and CrawlBar on macOS, run `mailcrawl crawlbar install --account personal` to see message counts, conversations and the last confirmed Gmail sync. [Choose local search or manual sync](docs/CRAWLBAR.md) before registering if you want either option.
+With MailCrawl 0.2.2 or later and CrawlBar on macOS, run `mailcrawl crawlbar install --account personal` to see message counts, conversations and the last confirmed Gmail sync. [Choose local search or manual sync](docs/CRAWLBAR.md) before registering if you want either option.
 
 ## Ask your agent
 

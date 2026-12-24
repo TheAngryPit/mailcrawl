@@ -1,12 +1,12 @@
 ---
 phase: complete
-progress: 45/45
+progress: 46/46
 name: "mailcrawl"
 task: "Own every inbox locally, readable by any agent"
 slug: 20261207-mailcrawl
 started: 2026-12-07T23:30:00Z
-updated: 2026-12-24T01:05:00Z
-next_action: "The local 0.2.1 candidate is ready for review. Public distribution is a separate decision."
+updated: 2026-12-24T09:05:50Z
+next_action: "Review the local archive upgrade changes before distributing a new version."
 ---
 
 # mailcrawl
@@ -166,6 +166,7 @@ Why: a friend installs mailcrawl from the README, and any agent finds it on Claw
 
 - [x] ISC-44: An installed MailCrawl registers one selected archive in CrawlBar. Status and doctor expose aggregate counts and the last confirmed sync without opening Gmail. Search is opt-in and read-only.
 - [x] ISC-45: Opt-in manual refresh resumes a previously bound Gmail MCP sync. It cannot change connections or write to Gmail. Existing registrations remain intact.
+- [x] ISC-46: The installed CLI upgrades an older archive once on first writable open, validates it before commit and can recover a verified copy without replacing live data. Homebrew follows the same path.
 
 ## Not yet specified
 
@@ -210,8 +211,11 @@ Why: a friend installs mailcrawl from the README, and any agent finds it on Claw
 | ISC-43 | bash | Check the packaged skill and its examples | dry run and command checks pass | ClawHub and installed CLI |
 | ISC-44 | assert | Install a wheel and query a synthetic archive through CrawlBar | Correct counts, timestamps, bounded hits and no archive changes | CrawlBar CLI |
 | ISC-45 | assert | Exercise registration and refresh with a fake Executor | No overwrite, no writes upstream, no connection change | CrawlBar CLI |
+| ISC-46 | assert | Interrupt a migration, race two opens and drive installed packages | One backup, complete rollback or upgrade, separate recovery | `tests/test_upgrade.py` and `scripts/check-upgrade.py` |
 
 ## Verification
+
+- ISC-46 — 2026-12-24. An isolated Homebrew upgrade from 0.2.2 to a local test revision preserved the synthetic database checksum until first writable open. The upgraded schema 18 and recovered schema 11 each retained two messages and the sync checkpoint. The wheel and source archive passed the installed CLI drive.
 
 - ISC-44 — 2026-12-24. Tested the installer against a packaged CrawlBar candidate with a bundled MailCrawl manifest. A fresh profile and an untouched default both accepted registration. A selected account, an external file under another name and a previous registration remained intact. The published 0.2.1 CLI also reported five messages and three conversations through the built-in status command without an external manifest. All mail was synthetic.
 - ISC-44 — 2026-12-24. The 0.2.1 wheel registered a synthetic account with CrawlBar 0.8.0. `scripts/check-crawlbar.py` found five messages, three conversations and one keyword hit. Status, doctor and search preserved the database bytes. An isolated default install refused search and refresh, reported unknown freshness before any sync and preserved other app settings.

@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+from contextlib import nullcontext
 from pathlib import Path
 
 from mailcrawl.clock import as_of, now_ms
@@ -14,6 +15,7 @@ from mailcrawl.schema import ALIAS_CHECK, CHANGE_SQL, DERIVED_TABLES, DOOR_SQL, 
 from mailcrawl.takeout_repair import repair_takeout
 from mailcrawl.textnorm import clean_body
 from mailcrawl.threads import mark_image_only
+from mailcrawl.upgrade import protect
 
 DUMP_TABLES = (
     "accounts",
@@ -32,72 +34,50 @@ class UnsupportedSchema(Exception):
     pass
 
 
-def migrate(conn: sqlite3.Connection) -> None:
-    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+def _version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def migrate(conn: sqlite3.Connection, *, archive: Path | None = None) -> None:
+    version = _version(conn)
     if version == USER_VERSION:
         return
-    if version == 0:
-        conn.executescript(SCHEMA_SQL)
-        conn.execute(f"PRAGMA user_version = {USER_VERSION}")
+    if version != 0 and version not in _MIGRATIONS:
+        raise UnsupportedSchema(f"user_version {version}")
+    if conn.in_transaction:
         conn.commit()
-        return
-    if version == 1:
-        _migrate_v1(conn)
-        version = 4
-    if version == 2:
-        _migrate_v2(conn)
-        version = 3
-    if version == 3:
-        _migrate_v3(conn)
-        version = 4
-    if version == 4:
-        _migrate_v4(conn)
-        version = 5
-    if version == 5:
-        _migrate_v5(conn)
-        version = 6
-    if version == 6:
-        _migrate_v6(conn)
-        version = 7
-    if version == 7:
-        _migrate_v7(conn)
-        version = 8
-    if version == 8:
-        _migrate_v8(conn)
-        version = 9
-    if version == 9:
-        _migrate_v9(conn)
-        version = 10
-    if version == 10:
-        _migrate_v10(conn)
-        version = 11
-    if version == 11:
-        _migrate_v11(conn)
-        version = 12
-    if version == 12:
-        _migrate_v12(conn)
-        version = 13
-    if version == 13:
-        _migrate_v13(conn)
-        version = 14
-    if version == 14:
-        _migrate_v14(conn)
-        version = 15
-    if version == 15:
-        _migrate_v15(conn)
-        version = 16
-    if version == 16:
-        _migrate_v16(conn)
-        version = 17
-    if version == 17:
-        _migrate_v17(conn)
-        return
-    raise UnsupportedSchema(f"user_version {version}")
+    foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+    legacy_alter = conn.execute("PRAGMA legacy_alter_table").fetchone()[0]
+    try:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute("BEGIN IMMEDIATE")
+        version = _version(conn)
+        if version == USER_VERSION:
+            return
+        if version == 0:
+            if conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
+                raise UnsupportedSchema("nonempty database without a schema version")
+            _execute_statements(conn, SCHEMA_SQL)
+            conn.execute(f"PRAGMA user_version = {USER_VERSION}")
+        elif version in _MIGRATIONS:
+            with protect(conn, archive, version) if archive else nullcontext():
+                while version != USER_VERSION:
+                    _MIGRATIONS[version](conn)
+                    following = _version(conn)
+                    if not version < following <= USER_VERSION:
+                        raise UnsupportedSchema(f"invalid migration from {version} to {following}")
+                    version = following
+        else:
+            raise UnsupportedSchema(f"user_version {version}")
+        conn.execute("COMMIT")
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        conn.execute(f"PRAGMA legacy_alter_table = {legacy_alter}")
+        conn.execute(f"PRAGMA foreign_keys = {foreign_keys}")
 
 
 def _migrate_v1(conn: sqlite3.Connection) -> None:
-    if not conn.in_transaction:
-        conn.execute("BEGIN")
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     if "body_text_raw" not in columns:
         conn.execute("ALTER TABLE messages ADD COLUMN body_text_raw TEXT")
@@ -111,14 +91,9 @@ def _migrate_v1(conn: sqlite3.Connection) -> None:
     _rebuild_fts(conn)
     _execute_statements(conn, V2_TABLES_SQL)
     conn.execute("PRAGMA user_version = 4")
-    conn.commit()
 
 
 def _migrate_v2(conn: sqlite3.Connection) -> None:
-    if conn.in_transaction:
-        conn.commit()
-    conn.execute("PRAGMA foreign_keys = OFF")
-    conn.execute("BEGIN")
     conn.execute(
         """
         CREATE TABLE decisions_v3 (
@@ -168,20 +143,13 @@ def _migrate_v2(conn: sqlite3.Connection) -> None:
         """
     )
     conn.execute("PRAGMA user_version = 3")
-    conn.commit()
-    conn.execute("PRAGMA foreign_keys = ON")
 
 
 def _migrate_v3(conn: sqlite3.Connection) -> None:
     columns = {row[1] for row in conn.execute("PRAGMA table_info(decisions)")}
     if "origin" in columns and "source_detail" in columns:
         conn.execute("PRAGMA user_version = 4")
-        conn.commit()
         return
-    if conn.in_transaction:
-        conn.commit()
-    conn.execute("PRAGMA foreign_keys = OFF")
-    conn.execute("BEGIN")
     conn.execute(
         """
         CREATE TABLE decisions_v4 (
@@ -241,8 +209,6 @@ def _migrate_v3(conn: sqlite3.Connection) -> None:
         """
     )
     conn.execute("PRAGMA user_version = 4")
-    conn.commit()
-    conn.execute("PRAGMA foreign_keys = ON")
 
 
 def _execute_statements(conn: sqlite3.Connection, script: str) -> None:
@@ -276,18 +242,15 @@ def _migrate_v4(conn: sqlite3.Connection) -> None:
         if "msg_trigram" not in names:
             _execute_statements(conn, TRIGRAM_SQL)
     conn.execute("PRAGMA user_version = 5")
-    conn.commit()
 
 
 def _migrate_v5(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA user_version = 6")
-    conn.commit()
 
 
 def _migrate_v6(conn: sqlite3.Connection) -> None:
     _execute_statements(conn, JEV_SQL)
     conn.execute("PRAGMA user_version = 7")
-    conn.commit()
 
 
 def _migrate_v7(conn: sqlite3.Connection) -> None:
@@ -297,13 +260,11 @@ def _migrate_v7(conn: sqlite3.Connection) -> None:
         if "date_trusted" not in columns:
             conn.execute("ALTER TABLE messages ADD COLUMN date_trusted INTEGER NOT NULL DEFAULT 1")
     conn.execute("PRAGMA user_version = 8")
-    conn.commit()
 
 
 def _migrate_v8(conn: sqlite3.Connection) -> None:
     repair_takeout(conn, rewrite_unprovable=True)
     conn.execute("PRAGMA user_version = 9")
-    conn.commit()
 
 
 def _migrate_v9(conn: sqlite3.Connection) -> None:
@@ -319,7 +280,6 @@ def _migrate_v9(conn: sqlite3.Connection) -> None:
             "DELETE FROM cursors WHERE stream IN ('takeout_sent', 'owner_flag')"
         )
     conn.execute("PRAGMA user_version = 10")
-    conn.commit()
 
 
 def _migrate_v10(conn: sqlite3.Connection) -> None:
@@ -329,15 +289,9 @@ def _migrate_v10(conn: sqlite3.Connection) -> None:
         if "from_me_origin" not in columns:
             conn.execute("ALTER TABLE messages ADD COLUMN from_me_origin TEXT")
     conn.execute("PRAGMA user_version = 11")
-    conn.commit()
 
 
 def _migrate_v11(conn: sqlite3.Connection) -> None:
-    conn.commit()
-    conn.execute("BEGIN IMMEDIATE")
-    if int(conn.execute("PRAGMA user_version").fetchone()[0]) != 11:
-        conn.rollback()
-        return
     names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if "messages" in names:
         columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(messages)")}
@@ -346,15 +300,9 @@ def _migrate_v11(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE messages SET door = 'owner-export' WHERE door IS NULL")
         _execute_statements(conn, DOOR_SQL)
     conn.execute("PRAGMA user_version = 12")
-    conn.commit()
 
 
 def _migrate_v12(conn: sqlite3.Connection) -> None:
-    conn.commit()
-    conn.execute("BEGIN IMMEDIATE")
-    if int(conn.execute("PRAGMA user_version").fetchone()[0]) != 12:
-        conn.rollback()
-        return
     names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if {"messages", "accounts"} <= names:
         columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(messages)")}
@@ -370,15 +318,9 @@ def _migrate_v12(conn: sqlite3.Connection) -> None:
         )
         _execute_statements(conn, KEY_SQL)
     conn.execute("PRAGMA user_version = 13")
-    conn.commit()
 
 
 def _migrate_v13(conn: sqlite3.Connection) -> None:
-    conn.commit()
-    conn.execute("BEGIN IMMEDIATE")
-    if int(conn.execute("PRAGMA user_version").fetchone()[0]) != 13:
-        conn.rollback()
-        return
     names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if {"threads", "messages"} <= names:
         columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(threads)")}
@@ -396,15 +338,9 @@ def _migrate_v13(conn: sqlite3.Connection) -> None:
         )
         _execute_statements(conn, CHANGE_SQL)
     conn.execute("PRAGMA user_version = 14")
-    conn.commit()
 
 
 def _migrate_v14(conn: sqlite3.Connection) -> None:
-    conn.commit()
-    conn.execute("BEGIN IMMEDIATE")
-    if int(conn.execute("PRAGMA user_version").fetchone()[0]) != 14:
-        conn.rollback()
-        return
     names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if {"threads", "messages"} <= names:
         columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(threads)")}
@@ -422,28 +358,16 @@ def _migrate_v14(conn: sqlite3.Connection) -> None:
             )
         _execute_statements(conn, RETENTION_SQL)
     conn.execute("PRAGMA user_version = 15")
-    conn.commit()
 
 
 def _migrate_v15(conn: sqlite3.Connection) -> None:
-    conn.commit()
-    conn.execute("BEGIN IMMEDIATE")
-    if int(conn.execute("PRAGMA user_version").fetchone()[0]) != 15:
-        conn.rollback()
-        return
     names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if "messages" in names and "text_rule" not in {str(row[1]) for row in conn.execute("PRAGMA table_info(messages)")}:
         conn.execute("ALTER TABLE messages ADD COLUMN text_rule INTEGER")
     conn.execute("PRAGMA user_version = 16")
-    conn.commit()
 
 
 def _migrate_v16(conn: sqlite3.Connection) -> None:
-    conn.commit()
-    conn.execute("BEGIN IMMEDIATE")
-    if int(conn.execute("PRAGMA user_version").fetchone()[0]) != 16:
-        conn.rollback()
-        return
     names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if "messages" in names:
         if "raw_form" not in {str(row[1]) for row in conn.execute("PRAGMA table_info(messages)")}:
@@ -452,47 +376,53 @@ def _migrate_v16(conn: sqlite3.Connection) -> None:
             )
         _execute_statements(conn, FORM_SQL)
     conn.execute("PRAGMA user_version = 17")
-    conn.commit()
 
 
 def _migrate_v17(conn: sqlite3.Connection) -> None:
-    conn.commit()
-    conn.execute("PRAGMA foreign_keys = OFF")
     conn.execute("PRAGMA legacy_alter_table = ON")
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        if int(conn.execute("PRAGMA user_version").fetchone()[0]) != 17:
-            conn.rollback()
-            return
-        names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        if "accounts" not in names:
-            conn.execute(f"PRAGMA user_version = {USER_VERSION}")
-            conn.commit()
-            return
-        conn.execute(
-            f"""
-            CREATE TABLE accounts_v18 (
-              account_id INTEGER PRIMARY KEY,
-              alias TEXT NOT NULL UNIQUE CHECK ({ALIAS_CHECK}),
-              email_hash TEXT NOT NULL,
-              gog_account_hash TEXT,
-              created_at INTEGER NOT NULL
-            )
-            """
+    names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "accounts" not in names:
+        conn.execute("PRAGMA user_version = 18")
+        return
+    conn.execute(
+        f"""
+        CREATE TABLE accounts_v18 (
+          account_id INTEGER PRIMARY KEY,
+          alias TEXT NOT NULL UNIQUE CHECK ({ALIAS_CHECK}),
+          email_hash TEXT NOT NULL,
+          gog_account_hash TEXT,
+          created_at INTEGER NOT NULL
         )
-        conn.execute(
-            "INSERT INTO accounts_v18(account_id, alias, email_hash, gog_account_hash, created_at) "
-            "SELECT account_id, alias, email_hash, gog_account_hash, created_at FROM accounts"
-        )
-        conn.execute("DROP TABLE accounts")
-        conn.execute("ALTER TABLE accounts_v18 RENAME TO accounts")
-        conn.execute(f"PRAGMA user_version = {USER_VERSION}")
-        conn.commit()
-    finally:
-        if conn.in_transaction:
-            conn.rollback()
-        conn.execute("PRAGMA legacy_alter_table = OFF")
-        conn.execute("PRAGMA foreign_keys = ON")
+        """
+    )
+    conn.execute(
+        "INSERT INTO accounts_v18(account_id, alias, email_hash, gog_account_hash, created_at) "
+        "SELECT account_id, alias, email_hash, gog_account_hash, created_at FROM accounts"
+    )
+    conn.execute("DROP TABLE accounts")
+    conn.execute("ALTER TABLE accounts_v18 RENAME TO accounts")
+    conn.execute("PRAGMA user_version = 18")
+
+
+_MIGRATIONS = {
+    1: _migrate_v1,
+    2: _migrate_v2,
+    3: _migrate_v3,
+    4: _migrate_v4,
+    5: _migrate_v5,
+    6: _migrate_v6,
+    7: _migrate_v7,
+    8: _migrate_v8,
+    9: _migrate_v9,
+    10: _migrate_v10,
+    11: _migrate_v11,
+    12: _migrate_v12,
+    13: _migrate_v13,
+    14: _migrate_v14,
+    15: _migrate_v15,
+    16: _migrate_v16,
+    17: _migrate_v17,
+}
 
 
 def purge_expired(conn: sqlite3.Connection, now_ms: int) -> int:
@@ -599,22 +529,35 @@ def connect(path: Path | str) -> sqlite3.Connection:
         ensure_private_directory(dest.parent)
         _create_private_file(dest)
     conn = sqlite3.connect(target)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    # Some SQLite builds map the file by default, and mapped pages count as process RSS.
-    conn.execute("PRAGMA mmap_size = 0")
-    if memory:
-        conn.execute("PRAGMA journal_mode = MEMORY")
-    else:
-        conn.execute("PRAGMA journal_mode = WAL")
-    migrate(conn)
-    purge_expired(conn, now_ms())
-    if not memory:
-        for suffix in ("", "-wal", "-shm"):
-            sidecar = Path(f"{target}{suffix}")
-            if sidecar.exists():
-                os.chmod(sidecar, 0o600)
-    return conn
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        # Some SQLite builds map the file by default, and mapped pages count as process RSS.
+        conn.execute("PRAGMA mmap_size = 0")
+        migrate(conn, archive=None if memory else Path(path))
+        if memory:
+            conn.execute("PRAGMA journal_mode = MEMORY")
+        else:
+            conn.execute("PRAGMA journal_mode = WAL")
+        purge_expired(conn, now_ms())
+        if not memory:
+            secure_archive_files(dest)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def secure_archive_files(path: Path) -> None:
+    path.chmod(0o600)
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{path}{suffix}")
+        if sidecar.is_symlink():
+            raise UsageError("refusing a linked SQLite sidecar")
+        try:
+            sidecar.chmod(0o600)
+        except FileNotFoundError:
+            pass
 
 
 def _create_private_file(path: Path) -> None:
