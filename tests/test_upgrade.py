@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Open, rehearse and recover one synthetic account across SQLite versions."""
 import contextlib
+import hashlib
 import io
 import json
 import sqlite3
@@ -248,3 +249,17 @@ migrate(db, archive=path)
                     for args in [("--check",), ()]:
                         self.assertEqual(self.cli("upgrade", *args, code=1)["error"], "upgrade_failed")
                         self.assertEqual(self.version(self.path), version)
+
+    def test_recovery_rejects_an_incomplete_legacy_snapshot_even_with_a_valid_checksum(self):
+        make_legacy(self.path, 17)
+        with contextlib.closing(sqlite3.connect(self.path)) as db:
+            db.execute("ALTER TABLE messages RENAME COLUMN raw_path TO obsolete")
+        data = self.path.read_bytes()
+        backup = f"personal.v17.{hashlib.sha256(data).hexdigest()}.sqlite"
+        self.backups.mkdir(mode=0o700)
+        (self.backups / backup).write_bytes(data)
+        dest = self.root / "restored"
+        result = self.cli("recover", "--backup", backup, "--output-dir", dest, code=1)
+        self.assertIn("columns", result["detail"])
+        self.assertFalse(dest.exists())
+        self.assertEqual(self.version(self.path), 17)

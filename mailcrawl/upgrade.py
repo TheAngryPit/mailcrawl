@@ -24,15 +24,23 @@ def _columns(db: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
 
 
+_ADDED_COLUMNS = {
+    "messages": {"door": 12, "archive_key": 13, "text_rule": 16, "raw_form": 17},
+    "threads": {"change_seq": 14, "derived_expires_at_ms": 15},
+}
+
+
 def _check(db: sqlite3.Connection) -> None:
-    if db.execute("PRAGMA user_version").fetchone()[0] == USER_VERSION:
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version >= 11:
         names = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         if not names.issuperset(TABLES):
             raise UpgradeError("archive is missing required tables")
         with closing(sqlite3.connect(":memory:")) as reference:
             reference.executescript(SCHEMA_SQL)
             for table in TABLES:
-                if not _columns(reference, table) <= _columns(db, table):
+                later = {field for field, first in _ADDED_COLUMNS.get(table, {}).items() if first > version}
+                if not (_columns(reference, table) - later) <= _columns(db, table):
                     raise UpgradeError(f"archive is missing required columns in {table}")
     if [row[0] for row in db.execute("PRAGMA quick_check")] != ["ok"]:
         raise UpgradeError("archive integrity check failed")
