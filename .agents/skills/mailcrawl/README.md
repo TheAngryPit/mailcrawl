@@ -16,6 +16,12 @@ The skill and CLI have separate versions. Incremental sync needs a CLI with `syn
 
 MailCrawl CLI 0.2.1 or later can report message counts and the last confirmed sync without a Gmail request. Ask the agent to check the selected local archive first. On macOS, use CLI 0.2.2 or later to [register an archive](https://github.com/TheAngryPit/mailcrawl/blob/v0.2.2/docs/CRAWLBAR.md) when CrawlBar already lists MailCrawl. Custom registrations are preserved. Installing the skill leaves Gmail and CrawlBar settings alone.
 
+## Before opening an older archive
+
+Starting with MailCrawl 0.2.3, the first writable open of an older archive saves a private SQLite snapshot and validates the migration. Even `stats` can start it. Use the read-only MCP tools for an archive search that must leave local data untouched.
+
+The archive owner can [rehearse the upgrade and recover a separate copy](https://github.com/TheAngryPit/mailcrawl/blob/v0.2.3/docs/INSTALL.md#upgrade-or-roll-back). Snapshots can retain mail after `forget`. Review them separately when removing data.
+
 ## Quick start
 
 > Search only my local personal archive. Which version did we approve for printing? Cite the date and thread ID. Don’t contact Gmail.

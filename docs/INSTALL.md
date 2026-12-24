@@ -10,10 +10,10 @@ Run `brew list --versions mailcrawl` to see the installed version. Run `command 
 
 ## From source
 
-Use Python 3.11.10 or later with SQLite FTS5, pip and venv. The example requires the v0.2.2 tag on [GitHub Releases](https://github.com/TheAngryPit/mailcrawl/releases). For a development checkout you already have, start at the virtual environment step in its root.
+Use Python 3.11.10 or later with SQLite FTS5, pip and venv. The example requires the v0.2.3 tag on [GitHub Releases](https://github.com/TheAngryPit/mailcrawl/releases). For a development checkout you already have, start at the virtual environment step in its root.
 
 ```bash
-git clone --branch v0.2.2 https://github.com/TheAngryPit/mailcrawl.git
+git clone --branch v0.2.3 https://github.com/TheAngryPit/mailcrawl.git
 cd mailcrawl
 python3 -m venv .venv
 . .venv/bin/activate
@@ -29,7 +29,7 @@ For PDF text extraction, install Poppler's `pdftotext`. For semantic search and 
 
 Homebrew replaces the executable with `brew upgrade theangrypit/tap/mailcrawl`. For a source install, install the chosen tag in a fresh environment. Check which executable your scheduled jobs use. Jobs pinned to a different virtual environment keep using that version.
 
-The safeguards below require a build with `mailcrawl upgrade --help` (after 0.2.2). They run in MailCrawl for each archive you open, including a custom `--home`. Homebrew never scans your accounts. An archive that already uses the current schema needs no migration or automatic backup.
+MailCrawl 0.2.3 introduces these safeguards. They run in MailCrawl for each archive you open, including a custom `--home`. Homebrew never scans your accounts. An archive that already uses the current schema needs no migration or automatic backup.
 
 1. Pause scheduled imports and other writers. Keep an independent private backup of the entire archive and config, including raw files. Allow space for a database copy and SQLite's transaction files. A rehearsal can need two copies.
 2. Install the update. To rehearse on a disposable copy before the next write, run `mailcrawl --json upgrade --account personal --check`. The report shows the current and proposed schema numbers. Check each account separately.
