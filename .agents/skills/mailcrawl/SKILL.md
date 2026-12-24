@@ -34,6 +34,16 @@ For example, “No match in the personal archive. Its last import was Friday, so
 
 ## Check the archive first
 
+With CLI 0.2.1 or later, read the selected archive’s counts and last confirmed Gmail sync locally. Substitute the requested alias.
+
+```bash
+mailcrawl crawlbar status --account personal --json
+```
+
+This works without installing CrawlBar. An unknown sync time can mean the archive contains only imports. A current checkpoint says when the last sync ended, not how far back the archive goes. Never use Sync Now or register an integration to answer an archive question.
+
+For older versions or a list of changes, use the commands below within the authorized scope.
+
 ```bash
 mailcrawl --json stats --account personal
 mailcrawl --json threads --account personal --changed-since 0 --limit 5
