@@ -7,7 +7,7 @@ import argparse
 
 from mailcrawl import agentfetch, crawlbar_read
 from mailcrawl.clock import as_of
-from mailcrawl.configfile import load_config
+from mailcrawl.configfile import account_email, load_config
 from mailcrawl.paths import UsageError, config_path, data_dir
 
 
@@ -36,7 +36,8 @@ def binding(home: str | None, config: str | None, alias: str) -> tuple[str, str]
     if not isinstance(account, str) or not isinstance(namespace, str):
         raise UsageError("CrawlBar sync needs executor_account and executor_namespace")
     source, _ = agentfetch.sync_reader("executor", account, namespace)
-    crawlbar_read.status(home, alias, now=as_of(None), required_source=source)
+    email = account_email(config_path(config), alias)
+    crawlbar_read.status(home, alias, now=as_of(None), required_binding=(email, source))
     return account, namespace
 
 

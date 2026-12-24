@@ -7,6 +7,7 @@ import json
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
+from mailcrawl.incremental import sync_account_id
 from mailcrawl.paths import UsageError, canonical_alias, data_dir, refuse_protected_path
 from mailcrawl.review import open_readonly
 from mailcrawl.schema import USER_VERSION
@@ -36,8 +37,13 @@ def _utc(seconds: int) -> str:
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def status(home: str | None, account: str, *, now: int, required_source: str | None = None) -> dict:
+def status(
+    home: str | None, account: str, *, now: int, required_binding: tuple[str, str] | None = None
+) -> dict:
     with _archive(home, account) as (db, account_id):
+        if required_binding is not None:
+            email, required_source = required_binding
+            sync_account_id(db, canonical_alias(account), email)
         messages = db.execute("SELECT count(*) FROM messages WHERE account_id=?", (account_id,)).fetchone()[0]
         threads = db.execute("SELECT count(*) FROM threads WHERE account_id=?", (account_id,)).fetchone()[0]
         cursor = db.execute(
@@ -53,7 +59,7 @@ def status(home: str | None, account: str, *, now: int, required_source: str | N
         ],
     }
     if cursor is None:
-        if required_source is not None:
+        if required_binding is not None:
             raise UsageError("complete the first sync with mailcrawl sync --since before enabling refresh")
         return doc
     try:
@@ -64,7 +70,7 @@ def status(home: str | None, account: str, *, now: int, required_source: str | N
     if (type(through) is not int or type(since) is not int or not 0 < since < through <= now
             or through != cursor["updated_at"] or not isinstance(source, str) or not source):
         raise UnsupportedSchema("invalid sync interval")
-    if required_source is not None and source != required_source:
+    if required_binding is not None and source != required_source:
         raise UsageError("sync connection differs from the original connection")
     doc["last_sync_at"] = _utc(through)
     doc["state"] = "stale" if now - through > STALE_AFTER else "current"

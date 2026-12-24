@@ -60,6 +60,12 @@ executor_namespace = "tools.fixture"
             self.run_cli("sync", "--account", "test", "--executor-account", "fixture-link",
                          "--executor-namespace", "tools.fixture", "--since", "100", "--until", "300")
             invoke.reset_mock()
+            original = self.config.read_text()
+            for wrong in ('email = "other@example.com"', ''):
+                with self.subTest(wrong=wrong):
+                    self.config.write_text(original.replace('email = "a@example.com"', wrong))
+                    self.run_cli(*args, code=2)
+            self.config.write_text(original)
             doc = self.run_cli(*args)
             self.assertNotIn("fixture-link", json.dumps(doc))
             argv = doc["commands"]["sync"]["argv"]
