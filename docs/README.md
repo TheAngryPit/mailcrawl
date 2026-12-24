@@ -8,6 +8,7 @@ Start with [one fictional email](../README.md#quick-start). Once you can find th
 | Search an export I already have | [Takeout, gog and thread search](IMPORTING.md) |
 | Ask an agent or prepare conversations for Knowledge | [Agent guide](AGENT-GUIDE.md) |
 | Read recent Gmail through Executor or disconnect | [Gmail connection](GMAIL.md) |
+| Monitor an archive in the Mac menu bar | [Connect CrawlBar](CRAWLBAR.md) |
 | Count and classify messages or enable a model | [Triage and inference](TRIAGE.md) |
 | Understand missing content and size limits | [Import and processing limits](HARDENING.md) |
 | Report a problem without exposing mail | [Feedback](../CONTRIBUTING.md#report-a-test) · [Private security reports](../SECURITY.md) |

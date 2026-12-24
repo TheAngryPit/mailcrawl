@@ -12,6 +12,10 @@ Ask an agent to find a conversation in your local MailCrawl archive. The skill t
 
 The skill and CLI have separate versions. Incremental sync needs a CLI with `sync` in its help. A local search needs no Gmail connection.
 
+## Check local coverage
+
+MailCrawl CLI 0.2.1 can report message counts and the last confirmed sync without a Gmail request. Ask the agent to check the selected local archive first. On macOS, the owner can [connect CrawlBar](https://github.com/TheAngryPit/mailcrawl/blob/v0.2.1/docs/CRAWLBAR.md) separately. Installing the skill leaves Gmail and CrawlBar settings alone.
+
 ## Quick start
 
 > Search only my local personal archive. Which version did we approve for printing? Cite the date and thread ID. Don’t contact Gmail.

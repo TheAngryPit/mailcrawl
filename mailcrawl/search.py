@@ -31,6 +31,7 @@ def search_messages(
     keyword_weight: float = 1.0,
     vec_weight: float = 1.0,
     k: int = 10,
+    limit: int | None = None,
 ) -> list[dict[str, str | None]]:
     text = query.strip()
     if not text:
@@ -59,7 +60,7 @@ def search_messages(
         )
     ranked = rerank(conn, ranked, jev, config, text)
     hits: list[dict[str, str | None]] = []
-    for msg_pk, source in ranked:
+    for msg_pk, source in ranked[:limit]:
         message = conn.execute(
             """
             SELECT messages.archive_key, messages.gmail_message_id, threads.gmail_thread_id,

@@ -22,6 +22,10 @@ Provider (Gmail)
 
 Writes to a provider (labels, archive, send) are not mailcrawl's job. They belong to the agent stack, through Executor and the provider's own approval flow.
 
+## CrawlBar
+
+The installed CLI registers the selected local archive using CrawlBar’s external app protocol. Only `crawlbar_install.py` invokes the CrawlBar CLI. Status and optional keyword search read SQLite without migrations. Manual refresh uses the existing incremental Gmail reader and its connection check. [Setup](docs/CRAWLBAR.md) and [contract](docs/SPEC.md#crawlbar-control-protocol-021).
+
 ## Intake doors
 
 There are two doors, and the rules differ by door. See `docs/adr/0001-two-intake-doors.md`.

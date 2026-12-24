@@ -104,12 +104,16 @@ def _advance(conn, account, previous, cursor, ids):
         )
 
 
-def sync(conn, *, alias, email, aliases, taxonomy_path, raw_dir, call, source, since, until):
-    """Confirm a closed set of Gmail IDs in SQLite before advancing the exclusive upper bound."""
+def sync_account_id(conn, alias: str, email: str) -> int:
     row = conn.execute("SELECT account_id,email_hash FROM accounts WHERE alias=?", (alias,)).fetchone()
     if not row or row[1] != hashlib.sha256(email.strip().lower().encode()).hexdigest():
         raise UsageError("sync requires the matching initialized archive")
-    account = row[0]
+    return row[0]
+
+
+def sync(conn, *, alias, email, aliases, taxonomy_path, raw_dir, call, source, since, until):
+    """Confirm a closed set of Gmail IDs in SQLite before advancing the exclusive upper bound."""
+    account = sync_account_id(conn, alias, email)
     previous = _cursor(conn, account)
     if previous is None:
         if since is None:
