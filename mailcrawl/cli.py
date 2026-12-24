@@ -10,7 +10,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from mailcrawl import inputio
+from mailcrawl import inputio, upgrade
 from mailcrawl.advise import StubAdvisor
 from mailcrawl.bench import run_bench
 from mailcrawl.changes import changed_threads
@@ -86,6 +86,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command in ("metadata", "crawlbar"):
             return _crawlbar(args)
+        if args.command in ("upgrade", "recover"):
+            alias = canonical_alias(args.account)
+            home = data_dir(args.home)
+            try:
+                if args.command == "recover":
+                    result = upgrade.recover(home, alias, args.backup, Path(args.output_dir))
+                elif args.list_backups:
+                    result = dict(ok=True, account=alias, backups=upgrade.list_backups(home, alias))
+                else:
+                    result = upgrade.upgrade(home, alias, check=args.check)
+            except OSError as exc:
+                raise upgrade.UpgradeError("archive files unavailable") from exc
+            _emit(args, result, json.dumps(result, sort_keys=True))
+            return 0
         if args.command == "init":
             return _init(args)
         if args.command == "import":
@@ -129,6 +143,9 @@ def main(argv: list[str] | None = None) -> int:
             return _decide(args)
         if args.command == "from-me":
             return _from_me(args)
+    except upgrade.UpgradeError as exc:
+        _emit(args, {"error": "upgrade_failed", "detail": str(exc), "ok": False})
+        return 1
     except ExportRejected:
         _emit(args, {"error": "unsupported_schema", "ok": False})
         return 3
@@ -163,6 +180,15 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     crawlbar.add_commands(sub)
+    update = sub.add_parser("upgrade", help="validate and migrate one existing archive")
+    update.add_argument("--account", required=True)
+    action = update.add_mutually_exclusive_group()
+    action.add_argument("--list-backups", action="store_true", help="list snapshots even if the archive is unavailable")
+    action.add_argument("--check", action="store_true", help="rehearse on a disposable copy")
+    restore = sub.add_parser("recover", help="verify a backup and restore it into a new directory")
+    restore.add_argument("--account", required=True)
+    restore.add_argument("--backup", required=True, help="backup filename listed by upgrade")
+    restore.add_argument("--output-dir", required=True)
 
     init = sub.add_parser("init")
     init.add_argument("--account", action="append", dest="account_list")

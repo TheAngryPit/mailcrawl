@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from mailcrawl.configfile import write_account
-from mailcrawl.store import connect, init_account
+from mailcrawl.store import connect, init_account, migrate
 
 
 def _mode(path: Path) -> int:
@@ -45,8 +45,7 @@ class PrivateFilesTest(unittest.TestCase):
         db.parent.mkdir(mode=0o700)
         legacy = sqlite3.connect(db)
         legacy.execute("PRAGMA journal_mode = WAL")
-        legacy.execute("CREATE TABLE probe(x)")
-        legacy.commit()
+        migrate(legacy)
         os.chmod(db, 0o644)
         self.assertEqual(_mode(Path(f"{db}-wal")), 0o644)
         conn = connect(db)
@@ -62,8 +61,7 @@ class PrivateFilesTest(unittest.TestCase):
         real.parent.mkdir(mode=0o700)
         legacy = sqlite3.connect(real)
         legacy.execute("PRAGMA journal_mode = WAL")
-        legacy.execute("CREATE TABLE probe(x)")
-        legacy.commit()
+        migrate(legacy)
         os.chmod(real, 0o644)
         (self.root / "link").mkdir()
         alias = self.root / "link" / "personal.db"
