@@ -1,6 +1,6 @@
 # MailCrawl command specification
 
-The current SQLite schema is **18**. The [install guide](INSTALL.md) covers installation and upgrades to 0.2.1. For the live paths see [incremental Gmail sync](#incremental-gmail-archive), [fetch and forget](#agent-fetch), [local MCP](#changed-threads) and [OpenClaw Knowledge](#selected-threads-for-openclaw-knowledge).
+The current SQLite schema is **18**. The [install guide](INSTALL.md) covers installation and upgrades to 0.2.2. For the live paths see [incremental Gmail sync](#incremental-gmail-archive), [fetch and forget](#agent-fetch), [local MCP](#changed-threads) and [OpenClaw Knowledge](#selected-threads-for-openclaw-knowledge).
 
 ## 1. What it is
 

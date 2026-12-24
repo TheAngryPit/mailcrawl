@@ -14,7 +14,7 @@ The skill and CLI have separate versions. Incremental sync needs a CLI with `syn
 
 ## Check local coverage
 
-MailCrawl CLI 0.2.1 can report message counts and the last confirmed sync without a Gmail request. Ask the agent to check the selected local archive first. On macOS, the owner can [connect CrawlBar](https://github.com/TheAngryPit/mailcrawl/blob/v0.2.1/docs/CRAWLBAR.md) separately. Installing the skill leaves Gmail and CrawlBar settings alone.
+MailCrawl CLI 0.2.1 or later can report message counts and the last confirmed sync without a Gmail request. Ask the agent to check the selected local archive first. On macOS, use CLI 0.2.2 or later to [register an archive](https://github.com/TheAngryPit/mailcrawl/blob/v0.2.2/docs/CRAWLBAR.md) when CrawlBar already lists MailCrawl. Custom registrations are preserved. Installing the skill leaves Gmail and CrawlBar settings alone.
 
 ## Quick start
 

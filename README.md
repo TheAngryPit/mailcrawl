@@ -61,7 +61,7 @@ Once you have an archive named `personal`, search for a phrase and open a match 
 
 ## See the archive in your menu bar
 
-With MailCrawl 0.2.1 and CrawlBar on macOS, run `mailcrawl crawlbar install --account personal` to see message counts, conversations and the last confirmed Gmail sync. [Choose local search or manual sync](docs/CRAWLBAR.md) before registering if you want either option.
+With MailCrawl 0.2.2 and CrawlBar on macOS, run `mailcrawl crawlbar install --account personal` to see message counts, conversations and the last confirmed Gmail sync. [Choose local search or manual sync](docs/CRAWLBAR.md) before registering if you want either option.
 
 ## Ask your agent
 
