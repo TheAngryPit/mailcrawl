@@ -13,6 +13,14 @@ from pathlib import Path
 from mailcrawl.paths import UsageError, ensure_private_directory
 
 
+_DEFAULT_APP = {
+    "id": "mailcrawl", "enabled": True, "show_in_menu_bar": True,
+    "auto_refresh_enabled": False, "share_enabled": False, "share_after_refresh": False,
+    "preferred_refresh_action": "refresh", "preferred_share_action": "publish",
+    "preferred_update_action": "update",
+}
+
+
 def _crawlbar(*args: str) -> str:
     try:
         return subprocess.run(["crawlbar", *args], check=True, stdout=subprocess.PIPE,
@@ -33,14 +41,21 @@ def install(doc: dict) -> dict:
         config = Path(_crawlbar("config", "path"))
         if config.resolve() != (root / "config.json").resolve() or config.is_symlink():
             raise UsageError("CrawlBar and MailCrawl must use the same local home")
+        configured = []
         if config.exists():
             existing = json.loads(config.read_text(encoding="utf-8"))
             directories = existing.get("manifest_directories") or ["~/.crawlbar/apps"]
             if not any(Path(d).expanduser().resolve() == target.parent.resolve() for d in directories):
                 raise UsageError("CrawlBar does not scan the default manifest directory")
-            if any(app["id"] == "mailcrawl" for app in existing["apps"]):
-                raise UsageError("MailCrawl already has a CrawlBar configuration")
-        if any(app["id"] == "mailcrawl" for app in json.loads(_crawlbar("apps", "--json"))):
+            configured = [app for app in existing["apps"] if app["id"] == "mailcrawl"]
+        known = [app for app in json.loads(_crawlbar("apps", "--json")) if app["id"] == "mailcrawl"]
+        built_in = len(known) == 1 and known[0].get("built_in") is True
+        default = (len(configured) == 1 and configured[0].keys() == _DEFAULT_APP.keys()
+                   and all(type(configured[0][key]) is type(value) and configured[0][key] == value
+                           for key, value in _DEFAULT_APP.items()))
+        if configured and not (built_in and default):
+            raise UsageError("MailCrawl already has a CrawlBar configuration")
+        if known and not built_in:
             raise UsageError("CrawlBar already knows a MailCrawl installation")
         ensure_private_directory(root)
         ensure_private_directory(target.parent)

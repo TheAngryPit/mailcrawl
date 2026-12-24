@@ -13,6 +13,12 @@ from unittest.mock import patch
 from mailcrawl.cli import main
 
 
+DEFAULT_APP = {"id": "mailcrawl", "enabled": True, "show_in_menu_bar": True,
+               "auto_refresh_enabled": False, "share_enabled": False,
+               "share_after_refresh": False, "preferred_refresh_action": "refresh",
+               "preferred_share_action": "publish", "preferred_update_action": "update"}
+
+
 class CrawlBarTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -32,6 +38,25 @@ executor_namespace = "tools.fixture"
         with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
             self.assertEqual(main([*self.base, *args]), code, err.getvalue() + out.getvalue())
         return json.loads(out.getvalue())
+
+    def fake_crawlbar(self, root, entries, known, dev_status=0):
+        config = root / ".crawlbar/config.json"
+        config.parent.mkdir()
+        config.write_text(json.dumps({"apps": [{"id": "other"}, *entries]}))
+        binary = root / "mailcrawl"
+        binary.touch(mode=0o700)
+        fake = root / "crawlbar"
+        fake.write_text(f'''#!/bin/sh
+case "$1" in
+  config) echo "$HOME/.crawlbar/config.json";;
+  apps) cat "$HOME/apps.json";;
+  dev) echo attempted > "$HOME/attempted"; exit {dev_status};;
+  *) exit 2;;
+esac
+''')
+        fake.chmod(0o700)
+        (root / "apps.json").write_text(json.dumps(known))
+        return config, binary
 
     def test_metadata_is_local_by_default(self):
         doc = self.run_cli("metadata", "--account", "test", "--json")
@@ -89,6 +114,42 @@ executor_namespace = "tools.fixture"
             self.run_cli("crawlbar", "install", "--account", "test", code=2)
         self.assertEqual(target.read_text(), "custom")
 
+    def test_install_with_unconfigured_built_in(self):
+        for entries in ([], [DEFAULT_APP]):
+            with self.subTest(entries=entries), tempfile.TemporaryDirectory() as home:
+                root = Path(home)
+                config, binary = self.fake_crawlbar(root, entries, [{"id": "mailcrawl", "built_in": True}])
+                before = config.read_bytes()
+                with patch.dict(os.environ, HOME=home, PATH=home + os.pathsep + "/bin"), \
+                        patch.object(sys, "argv", [str(binary)]):
+                    result = self.run_cli("crawlbar", "install", "--account", "test")
+                self.assertEqual(result["manifest"], str(root / ".crawlbar/apps/mailcrawl.json"))
+                self.assertTrue((root / "attempted").exists())
+                self.assertEqual(config.read_bytes(), before)
+                manifest = json.loads((root / ".crawlbar/apps/mailcrawl.json").read_text())
+                self.assertEqual(manifest["capabilities"], ["status", "doctor"])
+
+    def test_install_refuses_existing_or_customized_registration(self):
+        cases = [([DEFAULT_APP], {}), ([DEFAULT_APP], {"built_in": False}),
+                 ([], {}), ([], {"built_in": False}),
+                 ([], {"built_in": 1}), ([DEFAULT_APP, DEFAULT_APP], {"built_in": True}),
+                 *[([{**DEFAULT_APP, **change}], {"built_in": True}) for change in (
+                     {"enabled": False}, {"show_in_menu_bar": False},
+                     {"config_values": {"account": "other"}}, {"binary_path": "/tmp/custom"},
+                     {"auto_refresh_enabled": True}, {"preferred_refresh_action": "sync"},
+                     {"enabled": 1}, {"unknown_field": "preserve"})]]
+        for entries, provenance in cases:
+            with self.subTest(entries=entries, provenance=provenance), tempfile.TemporaryDirectory() as home:
+                root = Path(home)
+                config, binary = self.fake_crawlbar(root, entries, [{"id": "mailcrawl", **provenance}])
+                before = config.read_bytes()
+                with patch.dict(os.environ, HOME=home, PATH=home + os.pathsep + "/bin"), \
+                        patch.object(sys, "argv", [str(binary)]):
+                    self.run_cli("crawlbar", "install", "--account", "test", code=2)
+                self.assertEqual(config.read_bytes(), before)
+                self.assertFalse((root / "attempted").exists())
+                self.assertFalse((root / ".crawlbar/apps/mailcrawl.json").exists())
+
     def test_bad_checkpoint_is_not_current(self):
         with closing(sqlite3.connect(self.home / "test.db")) as db, db:
             db.execute("INSERT INTO cursors SELECT account_id,'gmail-mcp-sync','{}',123 FROM accounts")
@@ -96,24 +157,14 @@ executor_namespace = "tools.fixture"
                          "unsupported_schema")
 
     def test_registration_failure_removes_only_the_new_manifest(self):
-        root = self.root / ".crawlbar"
-        root.mkdir()
-        config = root / "config.json"
-        config.write_text('{"apps":[{"id":"other"}]}')
-        binary = self.root / "mailcrawl"
-        binary.touch(mode=0o700)
-        fake = self.root / "crawlbar"
-        fake.write_text("""#!/bin/sh
-case "$1" in
-  config) echo "$HOME/.crawlbar/config.json";;
-  apps) echo '[]';;
-  dev) echo attempted > "$HOME/attempted"; exit 1;;
-  *) exit 2;;
-esac
-""")
-        fake.chmod(0o700)
-        with patch.dict(os.environ, HOME=str(self.root), PATH=str(self.root)), patch.object(sys, "argv", [str(binary)]):
-            self.run_cli("crawlbar", "install", "--account", "test", code=2)
-        self.assertTrue((self.root / "attempted").exists())
-        self.assertFalse((root / "apps/mailcrawl.json").exists())
-        self.assertEqual(config.read_text(), '{"apps":[{"id":"other"}]}')
+        for entries, known in (([], []), ([DEFAULT_APP], [{"id": "mailcrawl", "built_in": True}])):
+            with self.subTest(entries=entries), tempfile.TemporaryDirectory() as home:
+                root = Path(home)
+                config, binary = self.fake_crawlbar(root, entries, known, dev_status=1)
+                before = config.read_bytes()
+                with patch.dict(os.environ, HOME=home, PATH=home + os.pathsep + "/bin"), \
+                        patch.object(sys, "argv", [str(binary)]):
+                    self.run_cli("crawlbar", "install", "--account", "test", code=2)
+                self.assertTrue((root / "attempted").exists())
+                self.assertFalse((root / ".crawlbar/apps/mailcrawl.json").exists())
+                self.assertEqual(config.read_bytes(), before)

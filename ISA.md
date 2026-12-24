@@ -213,6 +213,7 @@ Why: a friend installs mailcrawl from the README, and any agent finds it on Claw
 
 ## Verification
 
+- ISC-44 — 2026-12-24. Tested the installer against a packaged CrawlBar candidate with a bundled MailCrawl manifest. A fresh profile and an untouched default both accepted registration. A selected account, an external file under another name and a previous registration remained intact. The published 0.2.1 CLI also reported five messages and three conversations through the built-in status command without an external manifest. All mail was synthetic.
 - ISC-44 — 2026-12-24. The 0.2.1 wheel registered a synthetic account with CrawlBar 0.8.0. `scripts/check-crawlbar.py` found five messages, three conversations and one keyword hit. Status, doctor and search preserved the database bytes. An isolated default install refused search and refresh, reported unknown freshness before any sync and preserved other app settings.
 - ISC-45 — 2026-12-24. The installed CrawlBar CLI refreshed through a synthetic Executor, issued one search and advanced from stale to current. Registration refused a duplicate without overwriting either file. `tests/test_crawlbar.py` rejected a mismatched connection before any call. No live mailbox or public release was used.
 
