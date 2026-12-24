@@ -38,7 +38,7 @@ from mailcrawl.configfile import (
 )
 from mailcrawl.contract import ExportRejected, ManifestMismatch
 from mailcrawl.gognative import ExportInvalid
-from mailcrawl import agentfetch, incremental
+from mailcrawl import agentfetch, crawlbar, crawlbar_install, crawlbar_read, incremental
 from mailcrawl.forget import forget_agent_fetch
 from mailcrawl.ingest import ImportResult, import_agent_fetch, import_gog_export, import_mbox
 from mailcrawl.output import spreadsheet_cell, terminal_text
@@ -84,6 +84,8 @@ def main(argv: list[str] | None = None) -> int:
         code = exc.code
         return 2 if code is None else int(code)
     try:
+        if args.command in ("metadata", "crawlbar"):
+            return _crawlbar(args)
         if args.command == "init":
             return _init(args)
         if args.command == "import":
@@ -159,6 +161,8 @@ def _parser() -> argparse.ArgumentParser:
     common.add_argument("--config")
     parser = argparse.ArgumentParser(prog="mailcrawl", parents=[common])
     sub = parser.add_subparsers(dest="command", required=True)
+
+    crawlbar.add_commands(sub)
 
     init = sub.add_parser("init")
     init.add_argument("--account", action="append", dest="account_list")
@@ -367,6 +371,28 @@ def _forget(args: argparse.Namespace) -> int:
             "threads_kept": result.threads_kept,
         },
     )
+    return 0
+
+
+def _crawlbar(args: argparse.Namespace) -> int:
+    alias = canonical_alias(args.account)
+    args.json = True
+    if args.command == "metadata" or args.action == "install":
+        result = crawlbar.manifest(args.home, args.config, alias, search=args.enable_search, sync=args.enable_sync)
+        if args.command != "metadata":
+            if not args.enable_sync:
+                crawlbar_read.status(args.home, alias, now=as_of(None))
+            result = crawlbar_install.install(result)
+    elif args.action == "refresh":
+        args.executor_account, args.executor_namespace = crawlbar.binding(args.home, args.config, alias)
+        args.executor = "executor"
+        args.since = args.until = args.taxonomy = None
+        return _sync(args)
+    elif args.action == "search":
+        result = crawlbar_read.query(args.home, alias, args.text)
+    else:
+        result = crawlbar_read.status(args.home, alias, now=as_of(None))
+    _emit(args, result)
     return 0
 
 

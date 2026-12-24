@@ -101,7 +101,7 @@ def _search(home: str | None, args: dict) -> tuple[dict, list[str]]:
         raise UsageError("k must be 1 to 100")
     conn = _open(home, args)
     try:
-        return {"hits": search_messages(conn, query, config={}, k=k)[:k]}, []
+        return {"hits": search_messages(conn, query, config={}, limit=k)}, []
     finally:
         conn.close()
 

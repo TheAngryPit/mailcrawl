@@ -1,12 +1,12 @@
 ---
 phase: complete
-progress: 43/43
+progress: 45/45
 name: "mailcrawl"
 task: "Own every inbox locally, readable by any agent"
 slug: 20261207-mailcrawl
 started: 2026-12-07T23:30:00Z
-updated: 2026-12-23T23:38:32Z
-next_action: "Review the local changes and merge through CI. After approval, verify tagged downloads and provenance before updating Homebrew and ClawHub."
+updated: 2026-12-24T01:05:00Z
+next_action: "The local 0.2.1 candidate is ready for review. Public distribution is a separate decision."
 ---
 
 # mailcrawl
@@ -162,6 +162,11 @@ Why: a friend installs mailcrawl from the README, and any agent finds it on Claw
 - [x] ISC-42: A candidate Homebrew formula pins the local source digest and tests an import, a search hit and a duplicate. The tap keeps its public provenance check.
 - [x] ISC-43: A versioned ClawHub dry run accepts the reviewed skill. The skill scopes searches to the requested local account. A local search prompt selects the skill and a send-and-archive prompt does not.
 
+### F10 · CrawlBar
+
+- [x] ISC-44: An installed MailCrawl registers one selected archive in CrawlBar. Status and doctor expose aggregate counts and the last confirmed sync without opening Gmail. Search is opt-in and read-only.
+- [x] ISC-45: Opt-in manual refresh resumes a previously bound Gmail MCP sync. It cannot change connections or write to Gmail. Existing registrations remain intact.
+
 ## Not yet specified
 
 - fog: does the AI Tools Addendum treat a personal local archive as a GWS access tool — needs the owner's call or legal advice
@@ -203,8 +208,13 @@ Why: a friend installs mailcrawl from the README, and any agent finds it on Claw
 | ISC-41 | bash | Test both release files outside the checkout | one known hit, zero duplicate additions | `scripts/wheel-install.sh` |
 | ISC-42 | bash | Render and exercise the tap with the local source archive | install and test pass | Homebrew |
 | ISC-43 | bash | Check the packaged skill and its examples | dry run and command checks pass | ClawHub and installed CLI |
+| ISC-44 | assert | Install a wheel and query a synthetic archive through CrawlBar | Correct counts, timestamps, bounded hits and no archive changes | CrawlBar CLI |
+| ISC-45 | assert | Exercise registration and refresh with a fake Executor | No overwrite, no writes upstream, no connection change | CrawlBar CLI |
 
 ## Verification
+
+- ISC-44 — 2026-12-24. The 0.2.1 wheel registered a synthetic account with CrawlBar 0.8.0. `scripts/check-crawlbar.py` found five messages, three conversations and one keyword hit. Status, doctor and search preserved the database bytes. An isolated default install refused search and refresh, reported unknown freshness before any sync and preserved other app settings.
+- ISC-45 — 2026-12-24. The installed CrawlBar CLI refreshed through a synthetic Executor, issued one search and advanced from stale to current. Registration refused a duplicate without overwriting either file. `tests/test_crawlbar.py` rejected a mismatched connection before any call. No live mailbox or public release was used.
 
 - ISC-24 and ISC-39 — 2026-12-23. Regression tests reproduced a fetched reply in a selected export, a substituted normalized message ID and an empty Gmail page with another page available. Strict preparation now rejects either batch without leaving output. Sync follows the continuation token and rejects cycles and omitted content.
 
@@ -270,6 +280,8 @@ teardown: rm -rf "$ARCHIVE"
 ```
 
 ## Decisions
+
+- 2026-12-24. Use one explicit account per CrawlBar registration. The packaged CLI supplies the manifest and local reader. Search exposes private snippets and refresh contacts Executor, so each needs a separate opt-in. The installer leaves existing custom integrations alone.
 
 - 2026-12-23. Build once in the read-only job. Verify the installed files and compare the entire two-file checksum manifest before attestation. Keep the tap preview and the skill dry run separate from publication.
 

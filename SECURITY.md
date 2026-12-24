@@ -8,6 +8,10 @@ Use [GitHub private vulnerability reporting](https://github.com/TheAngryPit/mail
 
 In 0.1.0, a later export may leave a fetched copy on disk. A message ID can also remain in the local ledger after cleanup. See [Gmail cleanup limits](docs/GMAIL.md) before relying on deletion. Version 0.2.0 corrects these cases for new operations. Upgrading alone does not erase older records.
 
+## CrawlBar
+
+Registration gives the local CrawlBar app access to counts and sync time. The private manifest includes the account alias and archive path. Search is opt-in and returns message identifiers, subjects and snippets to the caller. Manual refresh requires a previously synchronized account. It reuses the same Gmail MCP read tools. Executor keeps the credentials. See [CrawlBar setup and removal](docs/CRAWLBAR.md).
+
 ## What stays on the machine
 
 Local imports, keyword search and the local MCP server work offline. MailCrawl never writes to Gmail or runs `gog`. No language model runs during import. The archive can contain original messages, attachment data, search indexes and derived records. Private file permissions do not encrypt that data. Protect backups and exported reports like the mailbox itself.

@@ -8,8 +8,16 @@ MailCrawl builds one local SQLite archive per account. It keeps the original bod
 
 Source exports and Gmail remain unchanged. MailCrawl never runs `gog`. No language model runs on the crawl path.
 
+### CrawlBar control protocol (0.2.1)
+
+`metadata --account ALIAS --json` returns the [CrawlKit control v1 manifest](https://github.com/openclaw/crawlbar/blob/v0.8.0/docs/control-protocol.md). `crawlbar install` takes the same account and options, verifies the archive and registers the installed binary using the local CrawlBar CLI. It refuses an existing registration. See [setup](CRAWLBAR.md).
+
+- `crawlbar status` and `crawlbar doctor` require an explicit account and read the matching current schema in one read-only transaction. Both report counts and verified cursor freshness. Missing cursors give unknown freshness, malformed checkpoints fail and a confirmed interval older than 1,800 seconds is stale.
+- `--enable-search` advertises `crawlbar search --account ALIAS -- TEXT`. Keyword results are limited to ten and never invoke inference.
+- `--enable-sync` advertises `crawlbar refresh --account ALIAS` as a local mutation. It resumes the existing Gmail MCP sync using the connection identifiers in `[crawlbar.ALIAS]`. Only the archive changes. No first sync, send, upstream update, upload or scheduled task is part of registration.
+
 ## 2. Principles
-- **Read-only.** mailcrawl writes only its own config, cache, and archive. It never writes to Gmail.
+- **Read-only.** mailcrawl writes only its own config, cache, and archive. Explicit CrawlBar installation also registers a local manifest. It never writes to Gmail.
 - **Local-first.** Archives live under the user's home with private permissions (0700/0600). Phase 1 has no network listener. Keyword search, stats and thread reads work offline.
 - **No credentials in the tree.** OAuth tokens, age keys, and real exports never enter the repository or a log.
 - **Honest outcomes.** Unknown or unverified export schemas fail closed (`unsupported_schema`) instead of guessing.

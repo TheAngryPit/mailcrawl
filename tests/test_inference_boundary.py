@@ -75,7 +75,7 @@ class InferenceBoundaryTest(unittest.TestCase):
         self.assertEqual(scan_source("import urllib.request\n", "mailcrawl/jev.py"), [])
         self.assertEqual(scan_source("import urllib.request\n", "mailcrawl/review.py"), [])
         self.assertEqual(scan_source("import socket\n", "mailcrawl/runtime_limits.py"), [])
-        for name in ("extract.py", "bench.py", "version.py"):
+        for name in ("extract.py", "bench.py", "version.py", "crawlbar_install.py"):
             self.assertEqual(scan_source("import subprocess\n", f"mailcrawl/{name}"), [])
         self.assertEqual(
             scan_source("import socket\n", "mailcrawl/jev.py"),

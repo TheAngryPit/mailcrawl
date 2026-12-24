@@ -59,6 +59,10 @@ Look for **“Use proposal-v7.pdf for the print run.”** in the search result. 
 
 Once you have an archive named `personal`, search for a phrase and open a match using its `gmail_thread_id`. [The command guide](docs/IMPORTING.md#find-a-conversation) covers dates, thread IDs and how to follow changes.
 
+## See the archive in your menu bar
+
+With MailCrawl 0.2.1 and CrawlBar on macOS, run `mailcrawl crawlbar install --account personal` to see message counts, conversations and the last confirmed Gmail sync. [Choose local search or manual sync](docs/CRAWLBAR.md) before registering if you want either option.
+
 ## Ask your agent
 
 > Search only my local MailCrawl archive for the personal account. Which proposal did we approve for printing? Give me the date and thread ID. If the archive doesn’t cover that period, say so. Don’t open Gmail.
