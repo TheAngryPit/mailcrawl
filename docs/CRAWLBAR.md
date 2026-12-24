@@ -6,6 +6,8 @@ MailCrawl 0.2.1 can register one local archive in the macOS menu bar. The defaul
 
 Install [MailCrawl](INSTALL.md) and [CrawlBar](https://github.com/openclaw/crawlbar) with its CLI. This integration was tested with CrawlBar 0.8.0. [Import an archive](IMPORTING.md) first. Use the same account alias and any custom `--home` and `--config` paths you used for the import. Put those paths before the subcommand.
 
+If your CrawlBar includes MailCrawl, you can select the archive alias in CrawlBar settings for local status and diagnostics. Choose this route for the default archive location when you only need counts and sync time. For a custom location, search or manual sync, register the archive below before customizing the built-in entry.
+
 Quit CrawlBar before registering. Choose the options below **before** running the install command. To preview the manifest without changing anything, use `mailcrawl metadata --account personal --json` with the same options.
 
 ```bash
@@ -46,6 +48,6 @@ Use **Sync Now** or `crawlbar refresh --app mailcrawl --json` to resume. This re
 
 ## Existing configurations
 
-The installer writes a private manifest to `~/.crawlbar/apps/mailcrawl.json` and registers the installed executable with CrawlBar. It refuses to overwrite an existing manifest or registration. An existing custom bridge keeps working as configured. If you have one, compare its settings with the metadata preview before deciding whether to switch.
+The installer writes a private manifest to `~/.crawlbar/apps/mailcrawl.json` and registers the installed executable with CrawlBar. It accepts an untouched default entry only if `crawlbar apps --json` identifies the bundled manifest with `"built_in": true`. It refuses to overwrite an external manifest, a customized entry or a registration of uncertain origin. An existing custom bridge keeps working as configured. If you have one, compare its settings with the metadata preview before deciding whether to switch.
 
 To remove a native registration, quit CrawlBar, move the manifest outside its scanned folders and remove only the `mailcrawl` entry from the `apps` array in a backed-up copy of `~/.crawlbar/config.json`. Save the edited config in place, run `crawlbar config validate` and reopen CrawlBar. The archive and Executor account remain separate. Use the same steps before registering another alias or changing options.

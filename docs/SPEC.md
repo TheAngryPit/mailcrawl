@@ -10,7 +10,7 @@ Source exports and Gmail remain unchanged. MailCrawl never runs `gog`. No langua
 
 ### CrawlBar control protocol (0.2.1)
 
-`metadata --account ALIAS --json` returns the [CrawlKit control v1 manifest](https://github.com/openclaw/crawlbar/blob/v0.8.0/docs/control-protocol.md). `crawlbar install` takes the same account and options, verifies the archive and registers the installed binary using the local CrawlBar CLI. It refuses an existing registration. See [setup](CRAWLBAR.md).
+`metadata --account ALIAS --json` returns the [CrawlKit control v1 manifest](https://github.com/openclaw/crawlbar/blob/v0.8.0/docs/control-protocol.md). `crawlbar install` takes the same account and options, verifies the archive and registers the installed binary using the local CrawlBar CLI. A bundled manifest with no user settings can be registered when CrawlBar confirms its origin. External manifests and customized entries block registration. See [setup](CRAWLBAR.md).
 
 - `crawlbar status` and `crawlbar doctor` require an explicit account and read the matching current schema in one read-only transaction. Both report counts and verified cursor freshness. Missing cursors give unknown freshness, malformed checkpoints fail and a confirmed interval older than 1,800 seconds is stale.
 - `--enable-search` advertises `crawlbar search --account ALIAS -- TEXT`. Keyword results are limited to ten and never invoke inference.
