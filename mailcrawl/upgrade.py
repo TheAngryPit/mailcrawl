@@ -13,11 +13,15 @@ from itertools import zip_longest
 from pathlib import Path
 
 from mailcrawl.paths import UsageError, refuse_protected_path
-from mailcrawl.schema import TABLES, USER_VERSION
+from mailcrawl.schema import SCHEMA_SQL, TABLES, USER_VERSION
 
 
 class UpgradeError(Exception):
     pass
+
+
+def _columns(db: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -25,17 +29,11 @@ def _check(db: sqlite3.Connection) -> None:
         names = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         if not names.issuperset(TABLES):
             raise UpgradeError("archive is missing required tables")
-        required = {
-            "accounts": {"account_id", "alias", "email_hash", "gog_account_hash", "created_at"},
-            "messages": {"account_id", "msg_pk", "gmail_message_id", "thread_pk", "raw_sha256",
-                         "archive_key", "door", "raw_form", "text_rule"},
-            "threads": {"account_id", "thread_pk", "gmail_thread_id", "change_seq", "derived_expires_at_ms"},
-            "cursors": {"account_id", "stream", "value", "updated_at"},
-        }
-        for table, columns in required.items():
-            present = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
-            if not columns <= present:
-                raise UpgradeError(f"archive is missing required columns in {table}")
+        with closing(sqlite3.connect(":memory:")) as reference:
+            reference.executescript(SCHEMA_SQL)
+            for table in TABLES:
+                if not _columns(reference, table) <= _columns(db, table):
+                    raise UpgradeError(f"archive is missing required columns in {table}")
     if [row[0] for row in db.execute("PRAGMA quick_check")] != ["ok"]:
         raise UpgradeError("archive integrity check failed")
     if db.execute("PRAGMA foreign_key_check").fetchone():

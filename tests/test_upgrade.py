@@ -232,9 +232,12 @@ migrate(db, archive=path)
             for path in files:
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
-    def test_missing_sync_or_change_columns_prevent_success(self):
+    def test_missing_required_columns_prevent_success(self):
         for version in (USER_VERSION, 17):
-            for table, field in (("cursors", "value"), ("threads", "change_seq")):
+            for table, field in (
+                ("cursors", "value"), ("threads", "change_seq"),
+                ("messages", "raw_path"), ("messages", "raw_json"),
+            ):
                 with self.subTest(version=version, table=table):
                     self.path.unlink()
                     init_account(self.home, "personal", "a@example.com")
