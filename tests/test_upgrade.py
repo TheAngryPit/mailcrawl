@@ -12,7 +12,7 @@ from pathlib import Path
 
 from mailcrawl.cli import main
 from mailcrawl.schema import USER_VERSION
-from mailcrawl.store import connect, init_account
+from mailcrawl.store import connect, init_account, migrate
 from tests.legacy import make_legacy, open_in_pairs
 
 
@@ -77,14 +77,22 @@ class ArchiveUpgradeTest(unittest.TestCase):
 
     def test_late_failure_rolls_back_the_whole_chain(self):
         make_legacy(self.path, 11)
+
+        def refuse_final_version(action, name, value, database, source):
+            if action == sqlite3.SQLITE_PRAGMA and name == "user_version" and value == str(USER_VERSION):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
         with contextlib.closing(sqlite3.connect(self.path)) as db:
-            db.execute("CREATE TABLE accounts_v18 (blocked INTEGER)")
-        with self.assertRaises(sqlite3.Error):
-            connect(self.path)
+            db.row_factory = sqlite3.Row
+            columns = list(db.execute("PRAGMA table_info(messages)"))
+            db.set_authorizer(refuse_final_version)
+            with self.assertRaises(sqlite3.DatabaseError) as failure:
+                migrate(db, archive=self.path)
+            self.assertEqual(failure.exception.sqlite_errorcode, sqlite3.SQLITE_AUTH)
+            self.assertFalse(db.in_transaction)
+            self.assertEqual(list(db.execute("PRAGMA table_info(messages)")), columns)
         self.assertEqual(self.version(self.path), 11)
-        with contextlib.closing(sqlite3.connect(self.path)) as db:
-            self.assertNotIn("door", [row[1] for row in db.execute("PRAGMA table_info(messages)")])
-            db.execute("DROP TABLE accounts_v18")
         with contextlib.closing(connect(self.path)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], USER_VERSION)
 
@@ -133,14 +141,20 @@ class ArchiveUpgradeTest(unittest.TestCase):
         run = subprocess.run([sys.executable, "-c", """
 import os, sqlite3, sys
 from pathlib import Path
+from mailcrawl.schema import USER_VERSION
 from mailcrawl.store import migrate
 path = Path(sys.argv[1])
-db = sqlite3.connect(path)
+db = sqlite3.connect(path, cached_statements=0)
 db.row_factory = sqlite3.Row
-def interrupt(statement):
-    if "DROP TABLE accounts" in statement:
+final_version = False
+def interrupt(action, name, value, database, source):
+    global final_version
+    if action == sqlite3.SQLITE_PRAGMA and name == "user_version" and value == str(USER_VERSION):
+        final_version = True
+    if final_version and action == sqlite3.SQLITE_TRANSACTION and name == "COMMIT":
         os._exit(42)
-db.set_trace_callback(interrupt)
+    return sqlite3.SQLITE_OK
+db.set_authorizer(interrupt)
 migrate(db, archive=path)
 """, str(self.path)], cwd=Path(__file__).resolve().parents[1], timeout=30)
         self.assertEqual(run.returncode, 42)
