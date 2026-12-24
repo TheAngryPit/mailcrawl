@@ -1,12 +1,12 @@
 # MailCrawl in CrawlBar
 
-MailCrawl 0.2.1 can register one local archive in the macOS menu bar. The default installation shows message and conversation counts, checks the local archive and reports the last confirmed Gmail sync. It works offline. Search and manual Gmail reads are separate choices.
+Use MailCrawl 0.2.2 or later to register one local archive when CrawlBar already lists MailCrawl. Version 0.2.1 can report status and run diagnostics, but its installer treats a bundled entry as an existing registration. The default installation shows message and conversation counts, checks the local archive and reports the last confirmed Gmail sync. It works offline. Search and manual Gmail reads are separate choices.
 
 ## Connect an archive
 
 Install [MailCrawl](INSTALL.md) and [CrawlBar](https://github.com/openclaw/crawlbar) with its CLI. This integration was tested with CrawlBar 0.8.0. [Import an archive](IMPORTING.md) first. Use the same account alias and any custom `--home` and `--config` paths you used for the import. Put those paths before the subcommand.
 
-If your CrawlBar includes MailCrawl, you can select the archive alias in CrawlBar settings for local status and diagnostics. Choose this route for the default archive location when you only need counts and sync time. For a custom location, search or manual sync, register the archive below before customizing the built-in entry.
+If your CrawlBar includes MailCrawl, enter the archive alias in **MailCrawl account** in Settings for local status and diagnostics. Choose this route for the default archive location when you only need counts and sync time. For a custom location, search or manual sync, register the archive below before customizing the built-in entry.
 
 Quit CrawlBar before registering. Choose the options below **before** running the install command. To preview the manifest without changing anything, use `mailcrawl metadata --account personal --json` with the same options.
 
