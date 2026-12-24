@@ -45,6 +45,10 @@ mailcrawl recover --account personal --backup "$filename" --output-dir ./recover
 
 Recovery verifies the checksum, account, schema and SQLite integrity. It restores only the database at the old schema into a **new** directory. Existing directories are refused. Keep the current archive to reconcile later messages. Use the matching older executable with the restored copy if you need to roll back. Opening it for writing with the new executable migrates it again. Restore raw files and config from your independent backup as needed.
 
+For a linked database, the snapshots live beside the real database and use the selected account alias. Keep the link in place for backup discovery. If you have moved the database, use the original storage location as `--home` to find snapshots.
+
+A forced shutdown can leave a private directory named `.mailcrawl-rehearsal-ALIAS-…` beside the database. Stop all archive jobs and check that no rehearsal is running. Inspect the directory and remove only the abandoned rehearsal for that account. Never delete the active database or its SQLite sidecars.
+
 Treat `.mailcrawl-backups/` beside the database as private mail. Snapshots can contain messages, derived data and sync checkpoints. They survive `forget` and uninstall. Remove obsolete copies under your retention policy. The checksum detects changes to a file, and does not authenticate its origin.
 
 ## Uninstall

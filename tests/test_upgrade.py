@@ -199,3 +199,49 @@ migrate(db, archive=path)
         self.assertEqual(self.cli("upgrade", code=1)["error"], "upgrade_failed")
         self.assertEqual(self.version(self.path), 17)
         self.assertFalse(list(self.backups.iterdir()))
+
+    def test_linked_archive_uses_selected_alias_and_real_backup_directory(self):
+        make_legacy(self.path, 17)
+        real = self.root / "volume" / "inbox.sqlite"
+        real.parent.mkdir()
+        self.path.rename(real)
+        self.path.symlink_to(real)
+        self.assertEqual(self.cli("upgrade", "--check")["before"], 17)
+        self.assertEqual(self.version(real), 17)
+        self.cli("stats")
+        backup, = self.cli("upgrade")["backups"]
+        self.assertEqual(self.cli("upgrade", "--list-backups")["backups"], [backup])
+        self.assertTrue((real.parent / ".mailcrawl-backups" / backup).is_file())
+        self.assertFalse(self.backups.exists())
+        self.assertTrue(self.path.is_symlink())
+        dest = self.root / "restored"
+        self.cli("recover", "--backup", backup, "--output-dir", dest)
+        self.assertEqual(self.version(dest / self.path.name), 17)
+
+    def test_explicit_upgrade_secures_existing_files_but_rehearsal_leaves_modes_alone(self):
+        make_legacy(self.path, 17)
+        with contextlib.closing(sqlite3.connect(self.path)) as writer:
+            writer.execute("SELECT count(*) FROM messages").fetchone()
+            files = [Path(str(self.path) + suffix) for suffix in ("", "-wal", "-shm")]
+            for path in files:
+                path.chmod(0o644)
+            self.cli("upgrade", "--check")
+            for path in files:
+                self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+            self.cli("upgrade")
+            for path in files:
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_missing_sync_or_change_columns_prevent_success(self):
+        for version in (USER_VERSION, 17):
+            for table, field in (("cursors", "value"), ("threads", "change_seq")):
+                with self.subTest(version=version, table=table):
+                    self.path.unlink()
+                    init_account(self.home, "personal", "a@example.com")
+                    if version == 17:
+                        make_legacy(self.path, version)
+                    with contextlib.closing(sqlite3.connect(self.path)) as db:
+                        db.execute(f"ALTER TABLE {table} RENAME COLUMN {field} TO obsolete")
+                    for args in [("--check",), ()]:
+                        self.assertEqual(self.cli("upgrade", *args, code=1)["error"], "upgrade_failed")
+                        self.assertEqual(self.version(self.path), version)

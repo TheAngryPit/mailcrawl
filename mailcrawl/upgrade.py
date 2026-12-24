@@ -25,7 +25,17 @@ def _check(db: sqlite3.Connection) -> None:
         names = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         if not names.issuperset(TABLES):
             raise UpgradeError("archive is missing required tables")
-        db.execute("SELECT archive_key, door, raw_form, text_rule FROM messages LIMIT 0")
+        required = {
+            "accounts": {"account_id", "alias", "email_hash", "gog_account_hash", "created_at"},
+            "messages": {"account_id", "msg_pk", "gmail_message_id", "thread_pk", "raw_sha256",
+                         "archive_key", "door", "raw_form", "text_rule"},
+            "threads": {"account_id", "thread_pk", "gmail_thread_id", "change_seq", "derived_expires_at_ms"},
+            "cursors": {"account_id", "stream", "value", "updated_at"},
+        }
+        for table, columns in required.items():
+            present = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+            if not columns <= present:
+                raise UpgradeError(f"archive is missing required columns in {table}")
     if [row[0] for row in db.execute("PRAGMA quick_check")] != ["ok"]:
         raise UpgradeError("archive integrity check failed")
     if db.execute("PRAGMA foreign_key_check").fetchone():
@@ -64,14 +74,14 @@ def _snapshot(source: sqlite3.Connection, dest: Path) -> None:
         _check(copy)
 
 
-def _backup(path: Path, version: int) -> Path:
+def _backup(path: Path, alias: str, version: int) -> Path:
     folder = _private_folder(path)
     with tempfile.TemporaryDirectory(dir=folder) as temp:
         copy = Path(temp) / "snapshot"
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
             _snapshot(reader, copy)
         digest = _digest(copy)
-        target = folder / f"{path.stem}.v{version}.{digest}.sqlite"
+        target = folder / f"{alias}.v{version}.{digest}.sqlite"
         try:
             os.link(copy, target)
         except FileExistsError:
@@ -107,7 +117,8 @@ def protect(db: sqlite3.Connection, path: Path, version: int):
     try:
         if db.execute("SELECT 1 FROM accounts LIMIT 1").fetchone():
             _account(db, path.stem)
-        snapshot = _backup(path, version)
+        opened = next(row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main")
+        snapshot = _backup(Path(opened), path.stem, version)
         yield
         _check(db)
         with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro&immutable=1", uri=True)) as old:
@@ -116,8 +127,14 @@ def protect(db: sqlite3.Connection, path: Path, version: int):
         raise UpgradeError("could not secure the archive backup") from exc
 
 
+def _archive_path(home: Path, alias: str) -> Path:
+    path = home / f"{alias}.db"
+    refuse_protected_path(path)
+    return path.resolve()
+
+
 def list_backups(home: Path, alias: str) -> list[str]:
-    folder = home / ".mailcrawl-backups"
+    folder = _archive_path(home, alias).parent / ".mailcrawl-backups"
     refuse_protected_path(folder)
     if folder.is_symlink():
         raise UpgradeError("a private backup directory is required")
@@ -130,27 +147,26 @@ def list_backups(home: Path, alias: str) -> list[str]:
 
 
 def upgrade(home: Path, alias: str, *, check: bool) -> dict:
-    from mailcrawl.store import migrate
+    from mailcrawl.store import migrate, secure_archive_files
 
-    path = home / f"{alias}.db"
-    refuse_protected_path(path)
-    if not path.is_file() or path.is_symlink():
+    path = _archive_path(home, alias)
+    if not path.is_file():
         raise UsageError("select an existing archive file")
-    path = path.resolve()
     uri = path.as_uri() + ("?mode=ro" if check else "?mode=rw")
     with closing(sqlite3.connect(uri, uri=True)) as source:
         before = _account(source, alias)
         if check:
-            with tempfile.TemporaryDirectory(dir=path.parent) as temp:
-                trial = Path(temp) / path.name
+            with tempfile.TemporaryDirectory(prefix=f".mailcrawl-rehearsal-{alias}-", dir=path.parent) as temp:
+                trial = Path(temp) / f"{alias}.db"
                 _snapshot(source, trial)
                 with closing(sqlite3.connect(trial)) as db:
                     db.row_factory = sqlite3.Row
                     migrate(db, archive=trial)
                     after = _account(db, alias)
         else:
+            secure_archive_files(path)
             source.row_factory = sqlite3.Row
-            migrate(source, archive=path)
+            migrate(source, archive=home / f"{alias}.db")
             if before == USER_VERSION:
                 _check(source)
             after = _account(source, alias)
@@ -165,7 +181,7 @@ def recover(home: Path, alias: str, backup: str, output: Path) -> dict:
     match = _backup_name(alias, backup)
     if not match:
         raise UsageError("select a backup filename for this account")
-    source = home / ".mailcrawl-backups" / backup
+    source = _archive_path(home, alias).parent / ".mailcrawl-backups" / backup
     refuse_protected_path(source)
     refuse_protected_path(output)
     if source.is_symlink() or source.parent.is_symlink() or not source.is_file():

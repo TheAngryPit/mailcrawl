@@ -534,21 +534,30 @@ def connect(path: Path | str) -> sqlite3.Connection:
         conn.execute("PRAGMA foreign_keys = ON")
         # Some SQLite builds map the file by default, and mapped pages count as process RSS.
         conn.execute("PRAGMA mmap_size = 0")
-        migrate(conn, archive=None if memory else dest)
+        migrate(conn, archive=None if memory else Path(path))
         if memory:
             conn.execute("PRAGMA journal_mode = MEMORY")
         else:
             conn.execute("PRAGMA journal_mode = WAL")
         purge_expired(conn, now_ms())
         if not memory:
-            for suffix in ("", "-wal", "-shm"):
-                sidecar = Path(f"{target}{suffix}")
-                if sidecar.exists():
-                    os.chmod(sidecar, 0o600)
+            secure_archive_files(dest)
         return conn
     except BaseException:
         conn.close()
         raise
+
+
+def secure_archive_files(path: Path) -> None:
+    path.chmod(0o600)
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{path}{suffix}")
+        if sidecar.is_symlink():
+            raise UsageError("refusing a linked SQLite sidecar")
+        try:
+            sidecar.chmod(0o600)
+        except FileNotFoundError:
+            pass
 
 
 def _create_private_file(path: Path) -> None:
