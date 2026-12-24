@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import io
+import json
 import sqlite3
 import warnings
 from contextlib import contextmanager
@@ -180,10 +181,13 @@ def pillow_limits():
         yield Image
 
 
-def mark_image_only(conn: sqlite3.Connection, account_id: int | None = None) -> None:
+def mark_image_only(conn: sqlite3.Connection, account_id: int | None = None, thread_ids: list[int] | None = None) -> None:
     sql = _MARK_SQL
-    params: list[int] = [TEXT_LIMIT, INLINE_IMAGE_FLOOR]
+    params: list[int | str] = [TEXT_LIMIT, INLINE_IMAGE_FLOOR]
     if account_id is not None:
         sql += " WHERE account_id = ?"
         params.append(account_id)
+    if thread_ids is not None:
+        sql += (" AND " if account_id is not None else " WHERE ") + "thread_pk IN (SELECT value FROM json_each(?))"
+        params.append(json.dumps(thread_ids))
     conn.execute(sql, params)

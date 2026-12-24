@@ -199,6 +199,8 @@ def _ingest(
     conflicts: list[str] = []
     reconciled: list[dict[str, str]] = []
     refused: list[dict[str, object]] = []
+    inserted_ids: list[str] = []
+    latest_labels: dict[str, int] = {}
     known_labels = {row[0] for row in conn.execute("SELECT gmail_label_id FROM labels WHERE account_id = ?", (account_id,))}
     budget = inputio.ImportBudget()
     budget_token = inputio.import_budget.set(budget)
@@ -233,7 +235,12 @@ def _ingest(
                 fetch_dir=fetch_dir,
             )
             counts[outcome] += 1
-            if source == "agent-fetch" and item.raw_path and not item.raw_path.startswith(RAW_PATH):
+            if source == "agent-fetch" and outcome == "new":
+                inserted_ids.append(item.gmail_message_id)
+                for label in item.label_ids:
+                    if not is_pseudo_label(label):
+                        latest_labels[label] = max(item.internal_date, latest_labels.get(label, 0))
+            if source == "agent-fetch" and outcome != "new" and item.raw_path and not item.raw_path.startswith(RAW_PATH):
                 budget.replaced_files.append(Path(item.raw_path))
             if outcome == "conflict":
                 conflicts.append(item.gmail_message_id)
@@ -247,11 +254,27 @@ def _ingest(
                 )
         manifest_sha = ref()
         n_seen = sum(counts.values()) + len(refused)
-        _drop_empty_provisional_threads(conn, account_id)
-        _recompute_threads(conn, account_id)
-        _recompute_expiry(conn, account_id)
-        _recompute_senders(conn, account_id)
-        _touch_label_seen(conn, account_id)
+        thread_ids = sender_ids = None
+        if inserted_ids and len(inserted_ids) == n_seen:
+            rows = conn.execute(
+                "SELECT thread_pk,sender_id FROM messages WHERE account_id=? "
+                "AND gmail_message_id IN (SELECT value FROM json_each(?))",
+                (account_id, json.dumps(inserted_ids)),
+            ).fetchall()
+            thread_ids = sorted({row[0] for row in rows})
+            sender_ids = sorted({row[1] for row in rows if row[1] is not None})
+        else:
+            _drop_empty_provisional_threads(conn, account_id)
+        _recompute_threads(conn, account_id, thread_ids)
+        _recompute_expiry(conn, account_id, thread_ids)
+        _recompute_senders(conn, account_id, sender_ids)
+        if thread_ids is None or any(key.startswith(PROVISIONAL) for key in known_labels):
+            _touch_label_seen(conn, account_id)
+        else:
+            conn.executemany(
+                "UPDATE labels SET seen_at=max(coalesce(seen_at,0),?) WHERE account_id=? AND gmail_label_id=?",
+                [(stamp, account_id, label) for label, stamp in latest_labels.items()],
+            )
         updated_at = conn.execute(
             "SELECT COALESCE(max(internal_date), 0) FROM messages WHERE account_id = ?",
             (account_id,),
@@ -345,15 +368,16 @@ def _in_fetch_dir(raw_path: str, fetch_dir: Path | None) -> bool:
     return True
 
 
-def _recompute_expiry(conn: sqlite3.Connection, account_id: int) -> None:
+def _recompute_expiry(conn: sqlite3.Connection, account_id: int, thread_ids: list[int] | None = None) -> None:
     oldest_fetch = f"""(
       SELECT min(imported_at) * 1000 + {RETENTION_MS} FROM messages
       WHERE messages.thread_pk = threads.thread_pk AND messages.door = 'agent-fetch'
     )"""
-    conn.execute(
-        f"UPDATE threads SET derived_expires_at_ms = {oldest_fetch} WHERE account_id = ? AND derived_expires_at_ms IS NOT {oldest_fetch}",
-        (account_id,),
-    )
+    sql = f"UPDATE threads SET derived_expires_at_ms = {oldest_fetch} WHERE account_id = ? AND derived_expires_at_ms IS NOT {oldest_fetch}"
+    if thread_ids is None:
+        conn.execute(sql, (account_id,))
+    else:
+        conn.execute(sql + " AND thread_pk IN (SELECT value FROM json_each(?))", (account_id, json.dumps(thread_ids)))
 
 
 def _named_by_a_row(conn: sqlite3.Connection, path: Path) -> bool:
@@ -858,13 +882,12 @@ def _drop_empty_provisional_threads(conn: sqlite3.Connection, account_id: int) -
     )
 
 
-def _recompute_threads(conn: sqlite3.Connection, account_id: int) -> None:
-    threads = conn.execute(
-        "SELECT thread_pk FROM threads WHERE account_id = ?",
-        (account_id,),
-    ).fetchall()
-    for thread in threads:
-        thread_pk = int(thread["thread_pk"])
+def _recompute_threads(conn: sqlite3.Connection, account_id: int, thread_ids: list[int] | None = None) -> None:
+    if thread_ids is None:
+        keys = [row[0] for row in conn.execute("SELECT thread_pk FROM threads WHERE account_id = ?", (account_id,))]
+    else:
+        keys = thread_ids
+    for thread_pk in keys:
         latest = conn.execute(
             """
             SELECT subject FROM messages
@@ -891,12 +914,11 @@ def _recompute_threads(conn: sqlite3.Connection, account_id: int) -> None:
                 thread_pk,
             ),
         )
-    mark_image_only(conn, account_id)
+    mark_image_only(conn, account_id, thread_ids)
 
 
-def _recompute_senders(conn: sqlite3.Connection, account_id: int) -> None:
-    conn.execute(
-        """
+def _recompute_senders(conn: sqlite3.Connection, account_id: int, sender_ids: list[int] | None = None) -> None:
+    sql = """
         UPDATE senders SET
           msg_count = (
             SELECT count(*) FROM messages WHERE messages.sender_id = senders.sender_id
@@ -916,9 +938,11 @@ def _recompute_senders(conn: sqlite3.Connection, account_id: int) -> None:
             ) THEN 1 ELSE 0 END
           )
         WHERE account_id = ?
-        """,
-        (account_id,),
-    )
+        """
+    if sender_ids is None:
+        conn.execute(sql, (account_id,))
+    else:
+        conn.execute(sql + " AND sender_id IN (SELECT value FROM json_each(?))", (account_id, json.dumps(sender_ids)))
 
 
 def _touch_label_seen(conn: sqlite3.Connection, account_id: int) -> None:

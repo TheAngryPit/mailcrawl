@@ -5,10 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mailcrawl"
 dynamic = ["version"]
-description = "Local archive for one inbox."
+description = "Search local Gmail archives from the CLI or a read-only MCP server."
 requires-python = ">=3.11.10"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 dependencies = []
 
 [project.scripts]
@@ -34,3 +34,6 @@ mailcrawl = ["rules-v0.json"]
 
 [tool.setuptools.dynamic]
 version = {attr = "mailcrawl.version.VERSION"}
+
+[tool.setuptools.data-files]
+"share/mailcrawl/knowledge" = ["scripts/knowledge/mailcrawl-read.mjs", "scripts/knowledge/prepare-mail.mjs"]

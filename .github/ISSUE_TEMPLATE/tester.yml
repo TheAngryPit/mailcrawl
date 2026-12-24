@@ -1,0 +1,31 @@
+name: Report a MailCrawl test
+description: Tell us how installation and the first search went with fictional mail.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use the [README sample](https://github.com/TheAngryPit/mailcrawl#quick-start) only. This report is public.
+        Leave out mail, account details, paths, IDs, logs, screenshots and secrets.
+        [Report vulnerabilities privately](https://github.com/TheAngryPit/mailcrawl/security/advisories/new).
+  - type: input
+    id: setup
+    attributes:
+      label: CLI version, operating system and installation method
+      placeholder: "e.g. 0.1.0, macOS on Apple Silicon, Homebrew"
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Agent host and skill version, if used
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened on the first search and the second import?
+      description: Include the time to the first result, the sample filename and the number of new messages on the repeat import. If you got stuck, tell us where.
+    validations:
+      required: true
+  - type: textarea
+    id: friction
+    attributes:
+      label: What was confusing, including upgrade or removal if you tried them?

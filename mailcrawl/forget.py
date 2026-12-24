@@ -47,6 +47,7 @@ def forget_agent_fetch(conn: sqlite3.Connection, account_id: int, raw_dir: Path,
         if apply and found.rows:
             _remove(conn, found, names, account_id)
         if apply:
+            conn.execute("DELETE FROM cursors WHERE account_id=? AND stream='gmail-mcp-sync'", (account_id,))
             conn.execute("COMMIT")
     except BaseException:
         if apply:

@@ -1,14 +1,14 @@
 # mailcrawl context
 
-mailcrawl keeps a person's mail on their own machine, in one SQLite archive that agents and people can search without touching the mail provider. Read this file before domain work. Decisions live in `docs/adr/`. The behavior contract is `docs/SPEC.md`. The ideal state and its criteria are `ISA.md`.
+mailcrawl keeps a person's mail on their own machine, in one SQLite archive per account that agents and people can search without touching the mail provider. Read this file before domain work. Decisions live in `docs/adr/`. The behavior contract is `docs/SPEC.md`. The ideal state and its criteria are `ISA.md`.
 
 ## Layers
 
 ```
-Providers (Gmail, Outlook, IMAP, ...)
+Provider (Gmail)
   -> Intake doors (owner export, agent fetch through Executor)
   -> Core archive (provider-neutral SQLite, provenance per message)
-  -> Read surface (JSON CLI today, read-only MCP later)
+  -> Read surface (JSON CLI, read-only MCP)
   -> Consumers (OpenClaw Knowledge scribe, LifeOS, Almanac)
 ```
 
@@ -17,7 +17,7 @@ Providers (Gmail, Outlook, IMAP, ...)
 | Providers | The mail itself | n/a: mailcrawl does not talk to them directly |
 | Intake doors | Getting messages in, and recording which door each one came through | Hold credentials, write to the provider |
 | Core archive | Messages, threads, labels, cleaned text, provenance, decisions | Network calls on the read path, a language model on the crawl path |
-| Read surface | Search and thread reads for agents and people | Writes to the archive or the provider |
+| Read surface | Search and thread reads for agents and people | Provider writes or MCP mutations |
 | Consumers | Turning mail into knowledge, tasks, pages | Live inside this repository |
 
 Writes to a provider (labels, archive, send) are not mailcrawl's job. They belong to the agent stack, through Executor and the provider's own approval flow.
@@ -27,7 +27,7 @@ Writes to a provider (labels, archive, send) are not mailcrawl's job. They belon
 There are two doors, and the rules differ by door. See `docs/adr/0001-two-intake-doors.md`.
 
 - **Owner export.** The owner exports their own mail (Google Takeout mbox, `gog backup export`, later Outlook PST or IMAP dumps) and points mailcrawl at the file. No API access happens inside mailcrawl. The Takeout importer computes a SHA-256 fingerprint of the [normalized message bytes](docs/SPEC.md#41-takeout-mbox-import), excluding the mbox framing.
-- **Agent fetch.** An agent pulls mail through Executor, which holds the account (`docs/adr/0002-executor-as-source-layer.md`). mailcrawl never calls a Google endpoint itself. Until 1 February 2027, Executor's Google app reads Gmail over REST on its behalf under a dated exception in ADR 0001. From that date `fetch` refuses that route and reads through Google's Gmail MCP server connected as an Executor app (ADR 0003, ISC-25). A message Google gives only as fields, not raw MIME, is kept as a structured record until an owner export brings its original bytes, and `forget` removes everything an agent fetched when the app is disconnected. Google's AI Tools Addendum applies: derived data such as embeddings and memory indexes may not be kept more than 30 days.
+- **Agent fetch.** Executor holds the Google account. The candidate's `sync` and namespaced `fetch` use Gmail MCP. The legacy REST option for `fetch` ends on 1 February 2027 UTC. A structured record can lack original headers and attachment bytes until an owner export supplies them. The owner must run `forget` after disconnecting. See the [connection and cleanup guide](docs/GMAIL.md) and [retention contract](docs/SPEC.md#derived-data-retention).
 
 ## Google Workspace terms (checked 2026-12-07)
 
@@ -47,14 +47,15 @@ Whether a personal, local archive with no model on the fetch path counts as an a
 ## What is proven
 
 - Agent fetch is held by `tests/test_agent_fetch.py` against a stand-in `executor`: every row `agent-fetch`, every thread stamped to expire, the original bytes kept, and a second fetch adds nothing.
-- Fetch through Google's Gmail MCP server is held by `tests/test_gmail_mcp.py` against a stand-in shaped like Google's published tool reference (read 2026-12-09): only the four read tools under the given namespace, raw bytes for a body-only message, a structured record otherwise, a later Takeout replacing the record, and `forget` removing only agent-fetch mail. No call has reached the real Gmail MCP server or a real Executor app yet.
-- 437 unit tests pass on Python 3.15 (run 2026-12-09: 24 skipped without sqlite-vec).
+- Fetch through Google's Gmail MCP server is held by `tests/test_gmail_mcp.py` against a stand-in shaped like Google's published tool reference (read 2026-12-09): only the four read tools under the given namespace, raw bytes for a body-only message, a structured record otherwise, a later Takeout replacing the record, and `forget` removing only agent-fetch mail. These tests make no live requests.
+- The 2026-12-09 Python 3.15 run reported 437 tests with 24 skipped without sqlite-vec. For the current checks see [Contributing](CONTRIBUTING.md).
 - A real Takeout of 2,055 messages (1,275 threads, 49 labels) imported with 0 errors on 2026-10-11. A second import added 0 messages. A `gog` export over it reconciled 1,634 messages and added 4. No Gmail writes. The run record stays on the owner's machine.
 - Every stored message records its intake door (schema v12). A v11 archive built by the previous code migrated in place on 2026-12-07: all rows became `owner-export`, and an empty or unknown door was refused even from the raw `sqlite3` shell. Synthetic fixtures only.
 - Every message has an archive key, `provider:account/message-id` (schema v13). On 2026-12-08 a v12 archive with 8 messages, built by the code at `main` (`30c5a1f`), migrated in place: 8 of 8 keys became `gmail:personal/<id>`, `search --json` returned the key, a reimport added 0, and an empty, malformed or duplicate key was refused from the raw `sqlite3` shell. Synthetic fixtures only.
 - `threads --changed-since` lists threads the archive changed, oldest change first (schema v14). On 2026-12-08 a v13 archive with 3 threads, built by the code at `32fbe3d`, migrated in place with change numbers 1 to 3. A reimport then listed nothing, and a gog import listed its 3 touched threads as changes 4 to 6. Synthetic fixtures only.
 - Derived model answers from agent-fetch mail expire 30 days after arrival (schema v15). On 2026-12-08 a v14 archive built by the code at `811a0c1`, with an agent-fetch thread planted 31 days old and one 29 days old, was opened by `stats`: the old thread lost its `jev_answers` and `jev_rerank` rows, the young one and the owner-export threads kept theirs, and the stamp matched arrival × 1000 + 30 days exactly. Synthetic fixtures only. Vectors are not covered yet.
-- No full multi-year mailbox, no second provider and no MCP read surface exist yet.
+- The [multi-year import](README.md#status) is separate from ongoing sync. Gmail remains the only supported provider. The [local MCP server](docs/AGENT-GUIDE.md) exposes two read tools.
+- `tests/test_incremental.py` covers the candidate’s sync windows, replay and failure handling. A passing fixture run cannot establish coverage for a particular mailbox.
 
 ## Words
 

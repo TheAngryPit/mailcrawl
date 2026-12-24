@@ -17,6 +17,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 from mailcrawl import inputio
@@ -57,9 +58,10 @@ _SEARCH_KEYS = frozenset({"threads", "nextPageToken", "resultCountEstimate", "om
 class _Failed(Exception):
     """Executor ran and the call failed. ``detail`` is the tool's own output, kept out of every message."""
 
-    def __init__(self, path: str, kind: str, detail: str, code: int = 0) -> None:
+    def __init__(self, path: str, kind: str, detail: str, code: int = 0, *, mcp_text: str = "") -> None:
         super().__init__(path)
         self.path, self.kind, self.detail, self.code = path, kind, detail, code
+        self.mcp_text = mcp_text
 
     def refused(self) -> Exception:
         if self.kind == "exit":
@@ -95,6 +97,29 @@ def _fetch_rest(executor: str, account_id: str, max_results: int, raw_dir: Path)
         got = _call(executor, GET, {"accountId": account_id, "input": {"path": {"userId": "me", "id": message_id}, "query": {"format": "raw"}}})
         fetched.append(_message(got, message_id, raw_dir))
     return _keep_all(labels, fetched, raw_dir)
+
+
+def sync_reader(executor: str, account_id: str, namespace: str):
+    namespace = _checked_namespace(namespace)
+    if not account_id.strip():
+        raise UsageError("sync requires an Executor account")
+    source = hashlib.sha256(json.dumps([namespace, account_id]).encode()).hexdigest()
+
+    def call(tool: str, arguments: dict) -> dict:
+        if tool not in {MCP_SEARCH, MCP_THREAD, MCP_GET, MCP_LABELS}:
+            raise UsageError("unsupported Gmail read")
+        try:
+            result = _invoke(executor, f"{namespace}.{tool}", {"accountId": account_id, "input": arguments})
+            value = _mcp_value(result)
+        except _Failed as failure:
+            if tool == MCP_GET:
+                raise
+            raise failure.refused() from failure
+        if not isinstance(result.get("structuredContent"), dict) or value.get("omittedContent"):
+            raise UnsupportedSchema("incomplete Gmail MCP response")
+        return value
+
+    return source, call
 
 
 def _fetch_mcp(executor: str, account_id: str, max_results: int, raw_dir: Path, namespace: str) -> tuple[tuple[LabelRec, ...], tuple[MessageRec, ...]]:
@@ -133,7 +158,7 @@ def _mcp_message(call, message_id: str, raw_dir: Path) -> tuple[MessageRec, byte
     try:
         return _message(call(MCP_GET, {"messageId": message_id, "messageFormat": "RAW"}), message_id, raw_dir)
     except _Failed as failed:
-        if not _raw_unavailable(failed.detail):
+        if not _raw_unavailable(failed):
             raise failed.refused() from failed
     try:
         return _record(call(MCP_GET, {"messageId": message_id, "messageFormat": "FULL_CONTENT"}), message_id), None
@@ -141,16 +166,20 @@ def _mcp_message(call, message_id: str, raw_dir: Path) -> tuple[MessageRec, byte
         raise failed.refused() from failed
 
 
-def _raw_unavailable(detail: str) -> bool:
-    """Google answers RAW for a message with attachments, inline images or an invite with INVALID_ARGUMENT.
-    How that code reaches us through Executor is not known yet; this is the one place that decides it."""
-    return "INVALID_ARGUMENT" in detail.upper().replace(" ", "_")
+def _raw_unavailable(failed: _Failed) -> bool:
+    if "INVALID_ARGUMENT" in failed.detail.upper().replace(" ", "_"):
+        return True
+    return failed.mcp_text.startswith("RAW format is not supported for messages with attachments or non-body parts.")
 
 
 def _mcp_value(value: dict) -> dict:
     """Google's tool output is either the value itself or MCP's `structuredContent` wrapper around it."""
     if value.get("isError") is True:
-        raise _Failed("mcp", "answer", json.dumps(value)[:4000])
+        text = ""
+        match value.get("content"):
+            case [{"type": "text", "text": str(message)}]:
+                text = message[:4000]
+        raise _Failed("mcp", "answer", json.dumps(value)[:4000], mcp_text=text)
     structured = value.get("structuredContent")
     return structured if isinstance(structured, dict) else value
 
@@ -414,12 +443,19 @@ def _addresses(items: list[str], names: dict[str, str]) -> str | None:
 
 
 def _keep(path: Path, data: bytes) -> None:
-    try:
-        handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    except FileExistsError:
-        return
-    with os.fdopen(handle, "wb") as out:
-        out.write(data)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        temp = Path(out.name)
+        try:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+            try:
+                os.link(temp, path)
+            except FileExistsError:
+                if path.is_symlink() or not path.is_file() or path.stat().st_size != len(data) or path.read_bytes() != data:
+                    raise UnsupportedSchema("stored message bytes do not match")
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 def _text(value: object) -> bool:

@@ -29,6 +29,10 @@ PLAIN_THREAD = "c0000000000000c1"
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 RECORD_THREAD = "c0000000000000c2"
 AFTER_REST = calendar.timegm((2027, 2, 1, 0, 0, 0))
+RAW_UNSUPPORTED = (
+    "RAW format is not supported for messages with attachments or non-body parts. "
+    "Use PLAIN_TEXT or FULL_CONTENT format instead."
+)
 
 
 def _plain_takeout(path: Path) -> None:
@@ -156,6 +160,34 @@ class GmailMcpFetchTest(unittest.TestCase):
         self.assertEqual(len(list((self.home / "personal.raw").iterdir())), 1)
         attachments = self._query("SELECT filename, size_bytes, stored_path, extracted_text FROM attachments")
         self.assertEqual(attachments, [("receipt.pdf", None, None, None)])
+
+    def test_raw_format_refusal_without_error_code_retries_only_the_same_message(self) -> None:
+        refusal = {"isError": True, "content": [{"type": "text", "text": RAW_UNSUPPORTED}]}
+        with mock.patch.dict(os.environ, {"FAKE_GMAIL_MCP_RAW_ERROR": json.dumps(refusal)}):
+            doc = self._fetch()
+        self.assertEqual((doc["n_new"], doc["n_error"]), (2, 0))
+        self.assertEqual(self._message_requests(), [(PLAIN, "RAW"), (RECORD, "RAW"), (RECORD, "FULL_CONTENT")])
+        rows = self._rows("SELECT gmail_message_id, raw_form, raw_path FROM messages")
+        self.assertEqual(rows[RECORD], ("record", None))
+        self.assertEqual(rows[PLAIN][0], "mime")
+
+    def test_permission_denied_does_not_retry_even_if_metadata_mentions_raw_format(self) -> None:
+        denial = {"isError": True, "content": [{"type": "text", "text": "PERMISSION_DENIED"}], "_meta": {"hint": RAW_UNSUPPORTED}}
+        with mock.patch.dict(os.environ, {"FAKE_GMAIL_MCP_RAW_ERROR": json.dumps(denial)}):
+            code, doc = self._fetch_with(["--executor-namespace", NAMESPACE])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(doc["error"], "unsupported_schema")
+        self.assertEqual(self._message_requests(), [(PLAIN, "RAW"), (RECORD, "RAW")])
+        self.assertEqual(self._query("SELECT count(*) FROM messages"), [(0,)])
+
+    def _message_requests(self) -> list[tuple[str, str]]:
+        requests = []
+        for line in self.log.read_text(encoding="utf-8").splitlines():
+            _, path, _, payload = json.loads(line)
+            if path == f"{NAMESPACE}.get_message":
+                args = json.loads(payload)["input"]
+                requests.append((args["messageId"], args["messageFormat"]))
+        return requests
 
     def test_the_thread_reader_threads_a_record_by_thread_id_with_no_reply_id(self) -> None:
         self._fetch()
