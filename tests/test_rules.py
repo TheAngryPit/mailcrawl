@@ -43,6 +43,49 @@ class RulesEngineTest(unittest.TestCase):
         self.conn.close()
         self.tmp.cleanup()
 
+    def test_header_variants_preserve_rule_decisions_and_use_one_read(self) -> None:
+        cases = [
+            ([], "5", "reply"),
+            ([("auto-submitted", "")], "else", "needs_review"),
+            ([("auto-submitted", "no")], "5", "reply"),
+            ([("auto-submitted", "auto-generated")], "auto-reply", "noise"),
+            ([("precedence", "list")], "else", "needs_review"),
+            ([("precedence", "bulk")], "else", "needs_review"),
+            ([("precedence", "bulk"), ("Precedence", "normal")], "else", "needs_review"),
+            ([("auto-submitted", "auto-generated"), ("Auto-Submitted", "no")], "auto-reply", "noise"),
+            ([("list-id", "<list.example.com>")], "5", "reply"),
+            ([("list-unsubscribe", "")], "else", "needs_review"),
+        ]
+        threads = [(self._thread("hello there", headers=headers), rule, state) for headers, rule, state in cases]
+        queries: list[str] = []
+        self.conn.set_trace_callback(queries.append)
+        try:
+            apply_rules(self.conn, now=NOW, config=self.config)
+        finally:
+            self.conn.set_trace_callback(None)
+        for thread, rule, state in threads:
+            with self.subTest(thread=thread):
+                row = self._current(thread)
+                self.assertEqual((row["rule_id"], row["next_state"]), (rule, state))
+        reads = [q for q in queries if q.startswith("SELECT name, value FROM headers")]
+        self.assertEqual(len(reads), len(cases))
+        self.assertFalse(any("SELECT value FROM headers" in q for q in queries))
+
+    def test_human_label_distinguishes_list_and_bulk_precedence(self) -> None:
+        cases = [
+            ([("precedence", "list")], "5", "reply"),
+            ([("precedence", "bulk")], "else", "needs_review"),
+            ([("Precedence", "bulk"), ("precedence", "normal")], "else", "needs_review"),
+            ([("auto-submitted", ""), ("Auto-Submitted", "no")], "5", "reply"),
+        ]
+        labels = [("Lh", "Example origin/Person", "human")]
+        threads = [(self._thread("hello there", headers=headers, labels=labels), rule, state) for headers, rule, state in cases]
+        apply_rules(self.conn, now=NOW, config=self.config)
+        for thread, rule, state in threads:
+            with self.subTest(thread=thread):
+                row = self._current(thread)
+                self.assertEqual((row["rule_id"], row["next_state"]), (rule, state))
+
     def test_bundled_rules_match_the_testdata_copy(self) -> None:
         self.assertEqual(bundled_rules_path().read_bytes(), RULES.read_bytes())
 

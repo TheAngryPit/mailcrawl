@@ -716,6 +716,10 @@ def _load(
     draft_flags: list[bool] = []
     external_senders: list[int] = []
     for message in messages:
+        headers = conn.execute(
+            "SELECT name, value FROM headers WHERE msg_pk = ?",
+            (int(message["msg_pk"]),),
+        ).fetchall()
         labels = _message_labels(conn, int(message["msg_pk"]), label_keys)
         has_draft = False
         for label in labels:
@@ -733,6 +737,7 @@ def _load(
                 if label["key"] == key:
                     key_hits[role].append(label)
         draft_flags.append(has_draft)
+        header_is_human, header_listish, header_blocks_human, header_auto_submitted = _header_signals(headers)
         if not message["is_from_me"] and message["sender_id"] is not None:
             sender_id = int(message["sender_id"])
             external_senders.append(sender_id)
@@ -744,14 +749,14 @@ def _load(
             if (
                 config.keys["human"] not in sender_keys
                 and config.keys["automated"] not in sender_keys
-                and _header_human(conn, int(message["msg_pk"]))
+                and header_is_human
             ):
                 header_human = True
-        if _listish(conn, int(message["msg_pk"])):
+        if header_listish:
             listish = True
-        if _blocks_human(conn, int(message["msg_pk"])):
+        if header_blocks_human:
             blocks_human = True
-        if _auto_submitted(conn, int(message["msg_pk"])):
+        if header_auto_submitted:
             auto_submitted = True
     last = messages[-1] if messages else None
     sender_id = external_senders[-1] if external_senders else None
@@ -880,63 +885,35 @@ def _message_labels(
     return labels
 
 
-def _header_human(conn: sqlite3.Connection, msg_pk: int) -> bool:
-    rows = conn.execute(
-        "SELECT name, value FROM headers WHERE msg_pk = ?",
-        (msg_pk,),
-    ).fetchall()
-    found = {str(row["name"]).lower(): str(row["value"]) for row in rows}
-    if "list-unsubscribe" in found:
-        return False
-    precedence = found.get("precedence", "").strip().lower()
-    if re.search(r"(?<!\w)(bulk|list)(?!\w)", precedence):
-        return False
-    auto = found.get("auto-submitted")
-    if auto is not None and auto.strip().lower() != "no":
-        return False
-    return True
-
-
-def _blocks_human(conn: sqlite3.Connection, msg_pk: int) -> bool:
-    rows = conn.execute(
-        "SELECT name, value FROM headers WHERE msg_pk = ?",
-        (msg_pk,),
-    ).fetchall()
+def _header_signals(rows: list[sqlite3.Row]) -> tuple[bool, bool, bool, bool]:
+    found: dict[str, str] = {}
+    listish = False
+    blocks_human = False
+    auto_submitted = False
     for row in rows:
         name = str(row["name"]).lower()
-        value = str(row["value"]).strip().lower()
-        if name == "list-unsubscribe":
-            return True
-        if name == "precedence" and re.search(r"(?<!\w)bulk(?!\w)", value):
-            return True
-    return False
-
-
-def _auto_submitted(conn: sqlite3.Connection, msg_pk: int) -> bool:
-    rows = conn.execute(
-        "SELECT value FROM headers WHERE msg_pk = ? AND lower(name) = 'auto-submitted'",
-        (msg_pk,),
-    ).fetchall()
-    for row in rows:
-        value = str(row["value"]).strip().lower()
-        if value and value != "no":
-            return True
-    return False
-
-
-def _listish(conn: sqlite3.Connection, msg_pk: int) -> bool:
-    rows = conn.execute(
-        "SELECT name, value FROM headers WHERE msg_pk = ?",
-        (msg_pk,),
-    ).fetchall()
-    for row in rows:
-        name = str(row["name"]).lower()
-        value = str(row["value"]).strip().lower()
+        original = str(row["value"])
+        found[name] = original
+        value = original.strip().lower()
         if name in ("list-unsubscribe", "list-id"):
-            return True
-        if name == "precedence" and re.search(r"(?<!\w)(bulk|list)(?!\w)", value):
-            return True
-    return False
+            listish = True
+        if name == "list-unsubscribe":
+            blocks_human = True
+        elif name == "precedence":
+            if re.search(r"(?<!\w)(bulk|list)(?!\w)", value):
+                listish = True
+            if re.search(r"(?<!\w)bulk(?!\w)", value):
+                blocks_human = True
+        elif name == "auto-submitted" and str(row["name"]).isascii() and value and value != "no":
+            auto_submitted = True
+    precedence = found.get("precedence", "").strip().lower()
+    auto = found.get("auto-submitted")
+    human = (
+        "list-unsubscribe" not in found
+        and not re.search(r"(?<!\w)(bulk|list)(?!\w)", precedence)
+        and (auto is None or auto.strip().lower() == "no")
+    )
+    return human, listish, blocks_human, auto_submitted
 
 
 def _sender_decision(conn: sqlite3.Connection, sender_id: int | None) -> sqlite3.Row | None:
