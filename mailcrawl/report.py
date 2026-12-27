@@ -132,6 +132,20 @@ def dry_run(
                     AdviceCase(preview.thread_pk, rule_id, preview.lane)
                 )
                 suggestion = (advice.rule_id, advice.lane, advice.confidence)
+        label_rows = conn.execute(
+            f"""
+            SELECT DISTINCT labels.name, labels.catalogue_key
+            FROM messages
+            JOIN message_labels ON message_labels.msg_pk = messages.msg_pk
+            JOIN labels
+              ON labels.account_id = message_labels.account_id
+             AND labels.gmail_label_id = message_labels.gmail_label_id
+             AND {GMAIL_LABEL_SQL}
+            WHERE messages.thread_pk = ?
+            ORDER BY labels.name
+            """,
+            (preview.thread_pk,),
+        ).fetchall()
         if export_path is not None:
             export_rows.append(
                 _export_row(
@@ -144,27 +158,15 @@ def dry_run(
                     stamp_now,
                     label_keys,
                     suggestion,
+                    label_rows,
                 )
             )
-        for key in _thread_categories(conn, preview.thread_pk, active, label_keys):
+        for key in _thread_categories(label_rows, active, label_keys):
             bucket = decisions_by_category.setdefault(key, {})
             bucket[rule_id] = bucket.get(rule_id, 0) + 1
         thread_pk = preview.thread_pk
-        for (name,) in conn.execute(
-            f"""
-            SELECT DISTINCT labels.name
-            FROM message_labels
-            JOIN messages ON messages.msg_pk = message_labels.msg_pk
-            JOIN labels
-              ON labels.account_id = message_labels.account_id
-             AND labels.gmail_label_id = message_labels.gmail_label_id
-            WHERE messages.thread_pk = ? AND {GMAIL_LABEL_SQL}
-            ORDER BY labels.name
-            """,
-            (thread_pk,),
-        ):
-            label = str(name)
-            by_label[label] = by_label.get(label, 0) + 1
+        for name in sorted({str(row[0]) for row in label_rows}):
+            by_label[name] = by_label.get(name, 0) + 1
         sender = conn.execute(
             """
             SELECT sender_id FROM messages
@@ -243,6 +245,7 @@ def _export_row(
     moment: int,
     label_keys: dict[str, tuple[str, ...]] | None,
     suggestion: tuple[str, str, str],
+    label_rows: list[sqlite3.Row],
 ) -> _ExportRow:
     thread_id = conn.execute(
         "SELECT gmail_thread_id FROM threads WHERE thread_pk = ?",
@@ -253,7 +256,7 @@ def _export_row(
         str(thread_id[0]),
         rule_id,
         lane,
-        _override_cell(conn, thread_pk, label_keys),
+        _override_cell(label_rows, label_keys),
         suggestion[0],
         suggestion[1],
         suggestion[2],
@@ -267,27 +270,13 @@ def _export_row(
 
 
 def _override_cell(
-    conn: sqlite3.Connection,
-    thread_pk: int,
+    rows: list[sqlite3.Row],
     label_keys: dict[str, tuple[str, ...]] | None,
 ) -> str:
     if not label_keys:
         return ""
-    rows = conn.execute(
-        f"""
-        SELECT DISTINCT labels.name
-        FROM messages
-        JOIN message_labels ON message_labels.msg_pk = messages.msg_pk
-        JOIN labels
-          ON labels.account_id = message_labels.account_id
-         AND labels.gmail_label_id = message_labels.gmail_label_id
-         AND {GMAIL_LABEL_SQL}
-        WHERE messages.thread_pk = ?
-        """,
-        (thread_pk,),
-    ).fetchall()
     found: set[str] = set()
-    for (name,) in rows:
+    for name, _ in rows:
         found.update(label_keys.get(str(name), ()))
     return "|".join(sorted(found))
 
@@ -381,25 +370,11 @@ def _review_split(
 
 
 def _thread_categories(
-    conn: sqlite3.Connection,
-    thread_pk: int,
+    rows: list[sqlite3.Row],
     categories: tuple[str, ...],
     label_keys: dict[str, tuple[str, ...]] | None = None,
 ) -> list[str]:
     wanted = set(categories)
-    rows = conn.execute(
-        f"""
-        SELECT DISTINCT labels.name, labels.catalogue_key
-        FROM messages
-        JOIN message_labels ON message_labels.msg_pk = messages.msg_pk
-        JOIN labels
-          ON labels.account_id = message_labels.account_id
-         AND labels.gmail_label_id = message_labels.gmail_label_id
-         AND {GMAIL_LABEL_SQL}
-        WHERE messages.thread_pk = ?
-        """,
-        (thread_pk,),
-    ).fetchall()
     found: set[str] = set()
     for name, stored in rows:
         for key in effective_keys(str(name), None if stored is None else str(stored), label_keys):
