@@ -134,7 +134,7 @@ def parsed_record(
 ) -> MessageRec:
     """Build a message record from a parsed message whose raw bytes were hashed while streaming."""
     validate_mime(parsed)
-    body, headers, parts = view_message(parsed)
+    body, headers, parts = _view_message(parsed)
     spare = fallback or {}
     return MessageRec(
         gmail_message_id=gmail_message_id,
@@ -166,7 +166,11 @@ def parsed_record(
 
 def view_message(message: EmailMessage) -> tuple[str | None, dict[str, str], tuple[AttachmentRec, ...]]:
     validate_mime(message)
-    return body_text(message), allow_headers(message), attachments(message)
+    return _view_message(message)
+
+
+def _view_message(message: EmailMessage) -> tuple[str | None, dict[str, str], tuple[AttachmentRec, ...]]:
+    return body_text(message), allow_headers(message), _attachments(message)
 
 
 def body_text(message: EmailMessage) -> str | None:
@@ -213,6 +217,10 @@ def allow_headers(message: EmailMessage) -> dict[str, str]:
 
 def attachments(message: EmailMessage) -> tuple[AttachmentRec, ...]:
     validate_mime(message)
+    return _attachments(message)
+
+
+def _attachments(message: EmailMessage) -> tuple[AttachmentRec, ...]:
     if not message.is_multipart():
         if is_attachment(message):
             return (_attachment(message),)
