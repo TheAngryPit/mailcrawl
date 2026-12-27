@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from mailcrawl.contract import GMAIL_LABEL_SQL
 from mailcrawl.paths import UsageError
 from mailcrawl.schema import TEXT_RULE
+from mailcrawl.threadattachments import attachment_names
 
 _ADDRESS = re.compile(r'(?:"([^"]*)"|([^,<>"]*?))\s*<([^<>\s]+@[^<>\s]+)>|([^\s,<>"]+@[^\s,<>"]+)')
 _AUTOMATED = re.compile(
@@ -180,6 +181,7 @@ def _messages(conn: sqlite3.Connection, thread_pk: int, owner: str) -> list[_Mes
         + " FROM messages WHERE thread_pk = ? ORDER BY msg_pk",
         (thread_pk,),
     ).fetchall()
+    attachments = attachment_names(conn, thread_pk, [int(row[0]) for row in rows])
     found = []
     for row in rows:
         msg_pk, message_id = int(row[0]), str(row[1])
@@ -194,13 +196,7 @@ def _messages(conn: sqlite3.Connection, thread_pk: int, owner: str) -> list[_Mes
                 (msg_pk,),
             )
         ]
-        files = [
-            str(name[0])
-            for name in conn.execute(
-                "SELECT filename FROM attachments WHERE msg_pk = ? AND filename IS NOT NULL AND filename <> '' ORDER BY att_pk",
-                (msg_pk,),
-            )
-        ]
+        files = [name for name, _ in attachments.get(msg_pk, [])]
         author = (addresses(row[4]) or [("", "")])[0]
         content, removed = without_quotes(str(row[8] or ""))
         found.append(

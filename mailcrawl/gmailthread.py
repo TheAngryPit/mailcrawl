@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from mailcrawl.contract import GMAIL_LABEL_SQL
 from mailcrawl.paths import UsageError
 from mailcrawl.schema import TEXT_RULE
+from mailcrawl.threadattachments import attachment_names
 
 _HEADERS = (
     ("From", "from_hdr"),
@@ -50,6 +51,7 @@ def gmail_thread(conn: sqlite3.Connection, thread_id: str, *, owner_only: bool =
     ).fetchall()
     if owner_only and any(row[-1] != "owner-export" for row in rows):
         raise UsageError("selected thread contains mail outside the owner export")
+    attachments = attachment_names(conn, thread_pk, [int(row[0]) for row in rows], include_mime=True)
     messages = []
     older = 0
     for row in rows:
@@ -73,14 +75,7 @@ def gmail_thread(conn: sqlite3.Connection, thread_id: str, *, owner_only: bool =
                 "body": {"size": len(body), "data": base64.urlsafe_b64encode(body).decode("ascii")},
             }
         ]
-        for index, (filename, mime) in enumerate(
-            conn.execute(
-                "SELECT filename, mime_type FROM attachments WHERE msg_pk = ? AND filename IS NOT NULL AND filename <> ''"
-                " ORDER BY att_pk",
-                (msg_pk,),
-            ),
-            start=1,
-        ):
+        for index, (filename, mime) in enumerate(attachments.get(msg_pk, []), start=1):
             parts.append(
                 {
                     "partId": str(index),
