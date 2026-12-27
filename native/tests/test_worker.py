@@ -65,6 +65,19 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(self.request(invalid)["error"], "invalid_request")
         self.assertEqual(len(self.request(dict(texts=["test"], max_tokens=10))["vectors"]), 1)
 
+    def test_fragmented_and_pipelined_requests(self):
+        valid = json.dumps(dict(texts=["chunked"], max_tokens=8)).encode()
+        for fragment in (b" " * 4095 + valid[:1], valid[1:] + b"\n{}\n" + valid + b"\n"):
+            self.assertEqual(self.process.stdin.write(fragment), len(fragment))
+        for expected in [True, False, True]:
+            ready, _, _ = select.select([self.process.stdout], [], [], 45)
+            self.assertTrue(ready)
+            response = json.loads(self.process.stdout.readline())
+            if expected:
+                self.assertEqual(len(response["vectors"][0]), 768)
+            else:
+                self.assertEqual(response["error"], "invalid_request")
+
     def test_image(self):
         png = base64.b64encode(bytes.fromhex(
             "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"

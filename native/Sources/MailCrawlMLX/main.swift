@@ -116,13 +116,16 @@ private func run() async throws {
             if errno == EINTR { continue }
             throw CocoaError(.fileReadUnknown)
         }
-        buffer.append(contentsOf: bytes[..<count])
-        while let newline = buffer.firstIndex(of: 10) {
-            let line = Data(buffer[..<newline]); buffer.removeSubrange(...newline)
-            guard line.count <= 11_200_000 else { throw CocoaError(.coderInvalidValue) }
-            do { try await process(line) }
+        var chunk = bytes[..<count]
+        while let newline = chunk.firstIndex(of: 10) {
+            buffer.append(contentsOf: chunk[..<newline])
+            guard buffer.count <= 11_200_000 else { throw CocoaError(.coderInvalidValue) }
+            do { try await process(buffer) }
             catch { try send(Response(vectors: nil, profile: profile, tokens: nil, error: "invalid_request")) }
+            buffer.removeAll(keepingCapacity: true)
+            chunk = chunk[(newline + 1)...]
         }
+        buffer.append(contentsOf: chunk)
         guard buffer.count <= 11_200_000 else { throw CocoaError(.coderInvalidValue) }
     }
     guard buffer.isEmpty else { throw CocoaError(.coderInvalidValue) }
