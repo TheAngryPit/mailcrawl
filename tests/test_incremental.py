@@ -23,6 +23,96 @@ def thread(*messages):
 
 
 class IncrementalTest(unittest.TestCase):
+    def test_missing_is_account_scoped_and_preserves_input_order_and_duplicates(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE messages(account_id INTEGER, gmail_message_id TEXT, "
+                       "UNIQUE(account_id, gmail_message_id))")
+            db.executemany("INSERT INTO messages VALUES (?,?)", [(1, "aa"), (2, "bb")])
+            self.assertEqual(s._missing(db, 1, []), [])
+            self.assertEqual(s._missing(db, 1, iter(["bb", "aa", "cc", "bb"])),
+                             ["bb", "cc", "bb"])
+
+    def test_missing_handles_large_overlap_without_sql_variable_overflow(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE messages(account_id INTEGER, gmail_message_id TEXT, "
+                       "UNIQUE(account_id, gmail_message_id))")
+            ids = [f"{n:x}" for n in range(1500)]
+            db.executemany("INSERT INTO messages VALUES (1,?)", [(mid,) for mid in ids[:1200]])
+            queries = []
+            db.set_trace_callback(queries.append)
+            self.assertEqual(s._missing(db, 1, ids), ids[1200:])
+            self.assertLessEqual(len(queries), 4)
+
+    def test_advance_rechecks_messages_and_rolls_back_cursor(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE messages(account_id INTEGER, gmail_message_id TEXT, "
+                       "UNIQUE(account_id, gmail_message_id))")
+            db.execute("CREATE TABLE cursors(account_id INTEGER, stream TEXT, value TEXT, updated_at INTEGER, "
+                       "PRIMARY KEY(account_id,stream))")
+            db.execute("INSERT INTO messages VALUES(1,'aa')")
+            db.commit()
+            self.assertEqual(s._missing(db, 1, ["aa"]), [])
+            db.execute("DELETE FROM messages WHERE gmail_message_id='aa'")
+            db.commit()
+            with self.assertRaises(UnsupportedSchema):
+                s._advance(db, 1, None, {"through": 200}, ["aa"])
+            self.assertEqual(db.execute("SELECT count(*) FROM cursors").fetchone()[0], 0)
+
+    def test_sync_allows_large_existing_overlap_but_refuses_501_new(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE messages(account_id INTEGER, gmail_message_id TEXT, "
+                       "UNIQUE(account_id, gmail_message_id))")
+            db.execute("CREATE TABLE cursors(account_id INTEGER, stream TEXT, value TEXT, updated_at INTEGER, "
+                       "PRIMARY KEY(account_id,stream))")
+            ids = [f"{n:x}" for n in range(1200)]
+            db.executemany("INSERT INTO messages VALUES (1,?)", [(mid,) for mid in ids])
+            db.commit()
+            calls = []
+            def call(tool, params):
+                calls.append(tool)
+                return {}
+            args = dict(alias="personal", email="ada@example.com", aliases=[], taxonomy_path=None,
+                        raw_dir=None, call=call, source="synthetic", since=100, until=200)
+            with patch.object(s, "sync_account_id", return_value=1), \
+                 patch.object(s, "discover", return_value=["ab"]), \
+                 patch.object(s, "select", return_value=ids), \
+                 patch.object(s, "as_of", return_value=300):
+                result = s.sync(db, **args)
+                self.assertEqual((result["n_seen"], result["n_existing"], result["n_new"]), (1200, 1200, 0))
+                self.assertEqual(calls, [s.f.MCP_THREAD])
+                previous = s._cursor(db, 1)
+                calls.clear()
+                with patch.object(s, "select", return_value=ids + [f"{n:x}" for n in range(1200, 1701)]):
+                    with self.assertRaisesRegex(s.UsageError, "too many new messages"):
+                        s.sync(db, **{**args, "since": None, "until": 201})
+                self.assertEqual(calls, [s.f.MCP_THREAD])
+                self.assertEqual(s._cursor(db, 1), previous)
+
+    def test_sync_refuses_a_message_removed_between_lookup_and_cursor_advance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "archive.db"
+            with closing(sqlite3.connect(path)) as db, closing(sqlite3.connect(path)) as other:
+                db.execute("CREATE TABLE messages(account_id INTEGER, gmail_message_id TEXT, "
+                           "UNIQUE(account_id, gmail_message_id))")
+                db.execute("CREATE TABLE cursors(account_id INTEGER, stream TEXT, value TEXT, updated_at INTEGER, "
+                           "PRIMARY KEY(account_id,stream))")
+                db.execute("INSERT INTO messages VALUES(1,'aa')")
+                db.commit()
+                advance = s._advance
+                def remove_before_advance(*args):
+                    other.execute("DELETE FROM messages WHERE account_id=1 AND gmail_message_id='aa'")
+                    other.commit()
+                    return advance(*args)
+                with patch.object(s, "sync_account_id", return_value=1), \
+                     patch.object(s, "discover", return_value=["ab"]), \
+                     patch.object(s, "select", return_value=["aa"]), \
+                     patch.object(s, "as_of", return_value=300), \
+                     patch.object(s, "_advance", side_effect=remove_before_advance):
+                    with self.assertRaisesRegex(UnsupportedSchema, "archive changed during sync"):
+                        s.sync(db, alias="personal", email="ada@example.com", aliases=[], taxonomy_path=None,
+                               raw_dir=None, call=lambda *_: {}, source="synthetic", since=100, until=200)
+                self.assertIsNone(s._cursor(db, 1))
+
     def test_pagination_query_and_deduplication(self):
         calls = []
         pages = iter([{"threads": [{"id": "aa"}, {"id": "bb"}], "nextPageToken": "a"},
