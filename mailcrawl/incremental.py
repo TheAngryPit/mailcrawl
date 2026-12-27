@@ -13,6 +13,7 @@ from mailcrawl.store import UnsupportedSchema
 
 _ID = re.compile(r"[0-9a-f]{1,32}\Z")
 _EXCLUDED = frozenset({"DRAFT", "TRASH", "SPAM", "CHAT"})
+_LOOKUP_BATCH = 400
 
 
 def _interval(start: int, end: int) -> None:
@@ -87,9 +88,21 @@ def _cursor(conn, account):
 
 
 def _missing(conn, account, ids):
-    return [mid for mid in ids if not conn.execute(
-        "SELECT 1 FROM messages WHERE account_id=? AND gmail_message_id=?", (account, mid)
-    ).fetchone()]
+    ids = list(ids)
+    if len(ids) == 1:
+        return [] if conn.execute(
+            "SELECT 1 FROM messages WHERE account_id=? AND gmail_message_id=?", (account, ids[0])
+        ).fetchone() else ids
+    present = set()
+    for start in range(0, len(ids), _LOOKUP_BATCH):
+        batch = ids[start:start + _LOOKUP_BATCH]
+        placeholders = ",".join("?" for _ in batch)
+        rows = conn.execute(
+            "SELECT gmail_message_id FROM messages WHERE account_id=? "
+            f"AND gmail_message_id IN ({placeholders})", (account, *batch)
+        )
+        present.update(row[0] for row in rows)
+    return [mid for mid in ids if mid not in present]
 
 
 def _advance(conn, account, previous, cursor, ids):
