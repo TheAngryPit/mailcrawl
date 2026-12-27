@@ -569,7 +569,7 @@ def _upsert_message(
     ).fetchone()
     if inserted is not None:
         msg_pk = int(inserted["msg_pk"])
-        _write_children(conn, account_id, msg_pk, message, source)
+        _write_children(conn, account_id, msg_pk, message, source, cleaned)
         return "new", None
     existing = conn.execute(
         """
@@ -590,7 +590,7 @@ def _upsert_message(
             budget = inputio.import_budget.get()
             if budget is not None:
                 budget.replaced_files.append(Path(fetched_file))
-        _complete_record(conn, account_id, msg_pk, message, source, (sender_id, is_from_me, from_me_origin, prov))
+        _complete_record(conn, account_id, msg_pk, message, source, (sender_id, is_from_me, from_me_origin, prov), cleaned)
         if str(existing["gmail_thread_id"]) != message.gmail_thread_id:
             conn.execute("UPDATE messages SET thread_pk = ? WHERE msg_pk = ?", (thread_pk, msg_pk))
         return "completed", kept_sha
@@ -655,6 +655,7 @@ def _complete_record(
     message: MessageRec,
     source: str,
     derived: tuple[int | None, int, str | None, str],
+    cleaned: str | None,
 ) -> None:
     sender_id, is_from_me, from_me_origin, prov = derived
     subject, body, sender = conn.execute("SELECT subject, body_text, from_hdr FROM messages WHERE msg_pk = ?", (msg_pk,)).fetchone()
@@ -666,7 +667,6 @@ def _complete_record(
         )
     conn.execute("DELETE FROM headers WHERE msg_pk = ?", (msg_pk,))
     conn.execute("DELETE FROM attachments WHERE msg_pk = ?", (msg_pk,))
-    cleaned = clean_body(message.body_text)
     conn.execute(
         """
         UPDATE messages SET
@@ -685,7 +685,7 @@ def _complete_record(
             message.raw_sha256, message.raw_json, message.auth_results, prov, msg_pk,
         ),
     )
-    _write_children(conn, account_id, msg_pk, message, source)
+    _write_children(conn, account_id, msg_pk, message, source, cleaned)
 
 
 def _claim_for_owner_export(conn: sqlite3.Connection, existing: sqlite3.Row, door: str) -> None:
@@ -699,6 +699,7 @@ def _write_children(
     msg_pk: int,
     message: MessageRec,
     source: str,
+    cleaned: str | None,
 ) -> None:
     for name, value in message.headers:
         conn.execute(
@@ -715,7 +716,7 @@ def _write_children(
         conn,
         msg_pk,
         message.subject,
-        clean_body(message.body_text),
+        cleaned,
         message.from_hdr,
         attachment_text,
     )

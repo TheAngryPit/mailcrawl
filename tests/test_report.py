@@ -207,6 +207,45 @@ class StatsDryRunTest(unittest.TestCase):
         self.assertNotIn("secretbodyqx", blob)
         self.assertNotIn("@", blob)
 
+    def test_dry_run_reuses_labels_without_conflating_names_and_keys(self) -> None:
+        conn = connect(self.db)
+        try:
+            account = int(conn.execute("SELECT account_id FROM accounts").fetchone()[0])
+            first, second = conn.execute(
+                "SELECT msg_pk, thread_pk FROM messages ORDER BY msg_pk"
+            ).fetchall()
+            conn.execute("UPDATE messages SET thread_pk = ? WHERE msg_pk = ?", (first[1], second[0]))
+            conn.execute(
+                "UPDATE labels SET catalogue_key = 'STARRED' WHERE gmail_label_id = 'STARRED'"
+            )
+            conn.execute(
+                "INSERT INTO labels(account_id, gmail_label_id, name, kind, catalogue_key, seen_at) "
+                "VALUES (?, 'custom', 'Custom', 'user', 'INBOX', ?)",
+                (account, NOW),
+            )
+            conn.executemany(
+                "INSERT INTO message_labels(msg_pk, account_id, gmail_label_id, observed_at) "
+                "VALUES (?, ?, ?, ?)",
+                [(second[0], account, 'STARRED', NOW), (second[0], account, 'custom', NOW)],
+            )
+            statements: list[str] = []
+            conn.set_trace_callback(statements.append)
+            path = self.home / "decisions.csv"
+            report = dry_run(
+                conn, now=NOW, config=load_rules(RULES), export_path=path,
+                categories=("STARRED", "INBOX", "notification"),
+                label_keys={"Custom": ("notification",)},
+            )
+            rows = list(csv.DictReader(io.StringIO(path.read_text(encoding="utf-8"))))
+            label_reads = [sql for sql in statements if "SELECT DISTINCT labels.name" in sql]
+            self.assertEqual(len(label_reads), sum(report["by_rule"].values()))
+            self.assertEqual(report["by_label"], {"Custom": 1, "STARRED": 1})
+            self.assertEqual(report["by_category"], {"STARRED": 2, "INBOX": 1, "notification": 0})
+            self.assertEqual(set(report["decisions_by_category"]), {"STARRED", "notification"})
+            self.assertEqual([row["override_match"] for row in rows if row["gmail_thread_id"] == "rules-1"], ["notification"])
+        finally:
+            conn.close()
+
     def test_a_caller_can_replace_the_stub(self) -> None:
         self._else_thread()
         seen: list[str] = []
