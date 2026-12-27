@@ -95,19 +95,20 @@ def _drop_unaccepted_mbox_labels(conn: sqlite3.Connection) -> None:
         """
     )
     if _has_table(conn, "threads"):
-        conn.execute(
+        rows = conn.execute(
             """
-            DELETE FROM message_labels
-            WHERE gmail_label_id LIKE 'mbox:%'
-              AND msg_pk IN (
-                SELECT messages.msg_pk
-                FROM messages
-                JOIN threads ON threads.thread_pk = messages.thread_pk
-                WHERE messages.raw_path LIKE 'mbox:%'
-                  AND threads.gmail_thread_id LIKE 'mbox:%'
-              )
+            SELECT DISTINCT m.msg_pk, m.raw_path, m.gmail_message_id
+            FROM messages m JOIN threads t USING(thread_pk)
+            JOIN message_labels l USING(msg_pk)
+            WHERE m.raw_path LIKE 'mbox:%' AND t.gmail_thread_id LIKE 'mbox:%'
+              AND l.gmail_label_id LIKE 'mbox:%'
             """
-        )
+        ).fetchall()
+        for pk, path, mid in rows:
+            if not takeout_block(path, mid):
+                conn.execute(
+                    "DELETE FROM message_labels WHERE msg_pk=? AND gmail_label_id LIKE 'mbox:%'", (pk,)
+                )
     _drop_orphan_mbox_labels(conn)
 
 

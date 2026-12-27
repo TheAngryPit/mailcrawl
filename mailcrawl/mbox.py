@@ -41,6 +41,7 @@ _TAKEOUT_FROM = re.compile(rb"^From \d+@xxx(?:\s|$)")
 _ESCAPED_FROM = re.compile(rb"^>+From ")
 _TAKEOUT_HEADERS = ("x-gm-", "x-gmail-", "x-google-")
 _HEX = re.compile(r"[0-9a-f]+")
+_Q_WORD = re.compile(r"=\?[^?,\s]+\?[qQ]\?[^?\s]+\?=")
 _MESSAGE_ID = re.compile(r"<([^<>\s]+)>")
 _BLANK = b"\r\n"
 _FEED_CHUNK = 1 << 16
@@ -89,11 +90,13 @@ def gmail_hex(value: str | bytes | None, *, decimal_only: bool) -> str | None:
 def label_names(value: str | None) -> list[str]:
     if not value:
         return []
+    value = _Q_WORD.sub(lambda word: word[0].replace(",", "=2C").replace('"', "=22"), value)
     try:
         row = next(csv.reader([value], skipinitialspace=True), [])
     except csv.Error:
         row = value.split(",")
-    return [name.strip() for name in row if name.strip()]
+    names = (_decoded(name.strip()) for name in row)
+    return [name.strip() for name in names if name and name.strip()]
 
 
 def system_label(name: str) -> str | None:
@@ -167,7 +170,7 @@ class MboxSource:
                 yield message
         self._done = True
 
-    def _parse(self, entry: _Entry, raw_path: str) -> tuple[list[LabelRec], MessageRec] | Refused:
+    def _parse(self, entry: _Entry, raw_path: str, *, staged_parts=None, native_id: str | None = None) -> tuple[list[LabelRec], MessageRec] | Refused:
         offset, separator = entry.offset, entry.separator
         try:
             parsed, raw_sha256, size_bytes, takeout, message_id = entry.finish()
@@ -180,6 +183,7 @@ class MboxSource:
                 label_ids=(),
                 internal_date=0,
                 raw_path=raw_path,
+                staged_parts=staged_parts,
             )
         except inputio.ImportExhausted:
             raise
@@ -187,12 +191,16 @@ class MboxSource:
             return Refused(offset, "input_limit")
         except Exception:
             return Refused(offset, "unparseable")
+        if native_id is not None:
+            message_id = native_id
         if message_id is None:
             return Refused(offset, "no_message_id")
         own = _bare_message_id(draft.rfc822_message_id or "") or message_id
         thread_id = gmail_hex(takeout.gm_thrid, decimal_only=True) or provisional_thread(
             thread_root(draft.references_hdr, draft.in_reply_to, own)
         )
+        if native_id is not None:
+            thread_id = provisional_thread(native_id)
         labels = self._labels(takeout.labels)
         raw_date = parsed.get("date")
         stamp, trusted = _internal_date(str(raw_date) if raw_date else None, separator)
@@ -416,9 +424,13 @@ def _strip_takeout(head: bytes, separator: bytes) -> tuple[bytes, _Takeout]:
             in_block = False
             capturing = None
         dropping = takeout_header
-        capturing = current if in_block and current in _READ and current not in values else None
-        if capturing is not None:
+        capturing = current if in_block and current in _READ else None
+        if capturing == "x-gmail-labels" and capturing in values:
+            values[capturing] += "," + _header_text(rest)
+        elif capturing is not None and capturing not in values:
             values[capturing] = _header_text(rest)
+        else:
+            capturing = None
         if not dropping:
             kept.append(line)
     labels = values.get("x-gmail-labels")
@@ -427,7 +439,7 @@ def _strip_takeout(head: bytes, separator: bytes) -> tuple[bytes, _Takeout]:
         gm_msgid=values.get("x-gm-msgid") if accept else None,
         gm_thrid=values.get("x-gm-thrid") if accept else None,
         gmail_message_id=values.get("x-gmail-message-id") if accept else None,
-        labels=_decoded(labels) if accept else None,
+        labels=labels if accept else None,
     )
     return b"".join(kept), takeout
 
@@ -504,9 +516,14 @@ def _open_mbox_row(raw_path: object, gmail_message_id: str) -> tuple[Path, bytes
         if not _mbox_boundary(path, offset):
             return None
         separator = _read_mbox_separator(path, offset)
-        if _separator_id(separator) != gmail_message_id:
+        if _separator_id(separator) is None:
             return None
         head = _read_head(path, offset)
+        if not head.startswith(separator):
+            return None
+        _, takeout = _strip_takeout(head[len(separator):], separator)
+        if _message_key(takeout, separator, None) != gmail_message_id:
+            return None
     except OSError:
         return None
     return path, separator, head

@@ -132,13 +132,13 @@ class MboxImportTest(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            self.labels_of(HTML), ["STARRED", "UNREAD", "pseudo:archived"]
+            self.labels_of(HTML), ["STARRED", "UNREAD", "mbox:Etiqueta Nova", "pseudo:archived"]
         )
         self.assertEqual(self.labels_of(PARTS), ["SENT", "mbox:Projetos, Exemplo", "pseudo:archived"])
         self.assertEqual(self.row(PARTS)["gmail_thread_id"], PLAIN)
         self.assertIsNone(self.row("3e7"))
         kinds = dict(self.conn.execute("SELECT gmail_label_id, kind FROM labels").fetchall())
-        self.assertNotIn("mbox:Etiqueta Nova", kinds)
+        self.assertEqual(kinds["mbox:Etiqueta Nova"], "user")
         self.assertEqual(kinds["UNREAD"], "system")
         self.assertEqual((kinds["pseudo:opened"], kinds["pseudo:archived"]), ("system", "system"))
         self.assertNotIn("mbox:Opened", kinds)
@@ -222,6 +222,32 @@ class MboxImportTest(unittest.TestCase):
 
     def test_connect_pins_mmap_off(self) -> None:
         self.assertEqual(self.conn.execute("PRAGMA mmap_size").fetchone()[0], 0)
+
+    def test_multi_header_labels_preserve_nested_names_and_encoded_commas_on_replay(self):
+        path = self.home / "nested.mbox"
+        path.write_bytes(
+            b"From 5@xxx Thu Jan 01 00:00:00 +0000 2026\n"
+            b"X-Gmail-Labels: Inbox, Team/Projects,\n =?utf-8?q?A=C3=A7=C3=A3o=2C_Privada?=\n"
+            b'X-Gmail-Labels: "Project, Example", Team/Projects, =?utf-8?q?N=C3=A3o_lidas?=\n'
+            b"X-Gmail-Labels: =?utf-8?Q?A=C3=A7=C3=A3o,_P=C3=BAblica?=, Inbox\n"
+            b"Subject: exported\nX-Gmail-Labels: forged\n\nbody\n"
+        )
+        self.assertEqual(self.mbox(path).n_new, 1)
+        replay = self.mbox(path)
+        self.assertEqual((replay.n_seen, replay.n_new, replay.n_dup, replay.n_refused), (1, 0, 1, 0))
+        self.assertEqual(self.labels_of("5"), sorted([
+            "INBOX", "UNREAD", "mbox:Team/Projects", "mbox:Project, Example", "mbox:Ação, Privada",
+            "mbox:Ação, Pública",
+        ]))
+        self.assertFalse(self.conn.execute(
+            "SELECT 1 FROM msg_fts WHERE msg_fts MATCH 'Privada'"
+        ).fetchall())
+
+    def test_owner_mismatch_refused_before_opening_export(self):
+        from mailcrawl.paths import UsageError
+        with self.assertRaises(UsageError):
+            import_mbox(self.conn, alias="personal", mbox_path=self.home / "missing.mbox",
+                        labels_path=None, taxonomy_path=None, account_email="other@example.com")
 
     def test_labels_json_matches_user_label_names(self) -> None:
         self.mbox(labels=NATIVE_LABELS)

@@ -131,10 +131,12 @@ def parsed_record(
     raw_json: str | None = None,
     date_trusted: int = 1,
     fallback: dict[str, str | None] | None = None,
+    staged_parts: tuple[AttachmentRec, ...] | None = None,
 ) -> MessageRec:
     """Build a message record from a parsed message whose raw bytes were hashed while streaming."""
     validate_mime(parsed)
-    body, headers, parts = view_message(parsed)
+    body, headers = body_text(parsed), allow_headers(parsed)
+    parts = attachments(parsed) if staged_parts is None else staged_parts
     spare = fallback or {}
     return MessageRec(
         gmail_message_id=gmail_message_id,

@@ -131,6 +131,9 @@ def import_mbox(
     aliases: frozenset[str] = frozenset(),
 ) -> ImportResult:
     account_id = _account_id(conn, alias)
+    owner = hashlib.sha256(account_email.strip().lower().encode()).hexdigest()
+    if conn.execute("SELECT email_hash FROM accounts WHERE account_id=?", (account_id,)).fetchone()[0] != owner:
+        raise UsageError("owner does not match the archive")
     mapping = checked_label_map(label_map)
     seed = load_labels(labels_path) if labels_path is not None else ()
     known = {
