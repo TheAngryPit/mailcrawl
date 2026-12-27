@@ -12,7 +12,15 @@ permissions:
 jobs:
   check:
     name: check
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ vars.HIVE_CI_LINUX == 'true' && github.repository_id == '1413065332' &&
+          (github.actor_id == '7040636' || github.actor_id == '353204912') &&
+          (github.triggering_actor == 'TheAngryPit' || github.triggering_actor == 'TheAngry-K') &&
+          ((github.event_name == 'pull_request' && github.base_ref == 'main' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            (github.event.pull_request.user.id == 7040636 || github.event.pull_request.user.id == 353204912)) ||
+           (github.event_name != 'pull_request' && github.ref == 'refs/heads/main')) &&
+          format('hive-linux-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -21,7 +29,7 @@ jobs:
 
       - name: Install pdftotext
         shell: bash
-        run: sudo apt-get update && sudo apt-get install -y poppler-utils
+        run: command -v pdftotext || (sudo apt-get update && sudo apt-get install -y poppler-utils)
 
       - name: Install Pillow
         shell: bash
@@ -51,7 +59,15 @@ jobs:
 
   python-floor:
     name: python-floor
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ vars.HIVE_CI_LINUX == 'true' && github.repository_id == '1413065332' &&
+          (github.actor_id == '7040636' || github.actor_id == '353204912') &&
+          (github.triggering_actor == 'TheAngryPit' || github.triggering_actor == 'TheAngry-K') &&
+          ((github.event_name == 'pull_request' && github.base_ref == 'main' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            (github.event.pull_request.user.id == 7040636 || github.event.pull_request.user.id == 353204912)) ||
+           (github.event_name != 'pull_request' && github.ref == 'refs/heads/main')) &&
+          format('hive-linux-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,7 +81,7 @@ jobs:
 
       - name: Install pdftotext
         shell: bash
-        run: sudo apt-get update && sudo apt-get install -y poppler-utils
+        run: command -v pdftotext || (sudo apt-get update && sudo apt-get install -y poppler-utils)
 
       - name: Install test dependencies
         shell: bash

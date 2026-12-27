@@ -4,10 +4,12 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -120,6 +122,60 @@ class ArchiveUpgradeTest(unittest.TestCase):
             self.assertEqual(self.version(path), USER_VERSION)
             backup, = (path.parent / ".mailcrawl-backups").glob("*.sqlite")
             self.assertEqual(self.version(backup), 11)
+
+    def test_stats_waits_for_a_slow_legacy_migration(self):
+        make_legacy(self.path, 12, gmail_ids=("m1",))
+        ready = self.root / "migration-ready"
+        hold = """
+import contextlib, os, runpy, sys, time
+import mailcrawl.store
+original = mailcrawl.store.protect
+@contextlib.contextmanager
+def slow(*args, **kwargs):
+    with original(*args, **kwargs):
+        open(os.environ['PROBE_READY'], 'w').close()
+        time.sleep(6.5)
+        yield
+mailcrawl.store.protect = slow
+sys.argv = ['mailcrawl', *sys.argv[1:]]
+runpy.run_module('mailcrawl', run_name='__main__')
+"""
+        args = ["--json", "--home", str(self.home), "stats", "--account", "personal"]
+        first = subprocess.Popen([sys.executable, "-c", hold, *args], cwd=Path(__file__).resolve().parents[1],
+                                 env={**os.environ, "PROBE_READY": str(ready)},
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and first.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists(), "first migration did not acquire the write lock")
+            second = subprocess.run([sys.executable, "-m", "mailcrawl", *args],
+                                    cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=20)
+            out, err = first.communicate(timeout=20)
+            self.assertEqual(first.returncode, 0, (out, err))
+            self.assertEqual(second.returncode, 0, (second.stdout, second.stderr))
+            self.assertEqual(json.loads(second.stdout)["messages"], 1)
+            backup, = self.backups.glob("*.sqlite")
+            self.assertEqual(self.version(backup), 12)
+            with contextlib.closing(connect(self.path)) as db:
+                self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
+                self.assertEqual(db.execute("SELECT archive_key FROM messages").fetchone()[0], "gmail:personal/m1")
+        finally:
+            if first.poll() is None:
+                first.kill()
+                first.communicate()
+
+    def test_legacy_migration_keeps_connection_busy_timeouts(self):
+        make_legacy(self.path, 12)
+        with contextlib.closing(connect(self.path)) as db:
+            self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
+        other = self.root / "other"
+        other.mkdir(mode=0o700)
+        path = init_account(other, "personal", "a@example.com")
+        make_legacy(path, 12)
+        with contextlib.closing(sqlite3.connect(path, timeout=0.25)) as db:
+            migrate(db, archive=path)
+            self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 250)
 
     def test_valid_sql_that_loses_a_checkpoint_is_rolled_back(self):
         make_legacy(self.path, 11)

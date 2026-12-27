@@ -38,7 +38,7 @@ def _version(conn: sqlite3.Connection) -> int:
     return int(conn.execute("PRAGMA user_version").fetchone()[0])
 
 
-def migrate(conn: sqlite3.Connection, *, archive: Path | None = None) -> None:
+def migrate(conn: sqlite3.Connection, *, archive: Path | None = None, wait_for_peer: bool = False) -> None:
     version = _version(conn)
     if version == USER_VERSION:
         return
@@ -50,7 +50,15 @@ def migrate(conn: sqlite3.Connection, *, archive: Path | None = None) -> None:
     legacy_alter = conn.execute("PRAGMA legacy_alter_table").fetchone()[0]
     try:
         conn.execute("PRAGMA foreign_keys = OFF")
-        conn.execute("BEGIN IMMEDIATE")
+        if version and wait_for_peer:
+            busy_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            try:
+                conn.execute("PRAGMA busy_timeout = 10000")
+                conn.execute("BEGIN IMMEDIATE")
+            finally:
+                conn.execute(f"PRAGMA busy_timeout = {busy_timeout}")
+        else:
+            conn.execute("BEGIN IMMEDIATE")
         version = _version(conn)
         if version == USER_VERSION:
             return
@@ -534,7 +542,7 @@ def connect(path: Path | str) -> sqlite3.Connection:
         conn.execute("PRAGMA foreign_keys = ON")
         # Some SQLite builds map the file by default, and mapped pages count as process RSS.
         conn.execute("PRAGMA mmap_size = 0")
-        migrate(conn, archive=None if memory else Path(path))
+        migrate(conn, archive=None if memory else Path(path), wait_for_peer=True)
         if memory:
             conn.execute("PRAGMA journal_mode = MEMORY")
         else:
