@@ -38,7 +38,7 @@ Run from the repository root. This example imports only the synthetic fixture an
 
 ## Build and verify
 
-Use Blood 0.0.26, Xcode with Metal tools, Git and curl on Apple silicon. The first build downloads public dependencies. No GitHub credentials or model weights are needed.
+Use Blood 0.0.26, Xcode 27 with Metal tools, Git and curl on Apple silicon. The first build downloads public dependencies. No GitHub credentials or model weights are needed.
 
 ```sh
 cd src/blood/mailcrawl

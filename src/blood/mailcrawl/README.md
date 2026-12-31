@@ -8,7 +8,7 @@ Build and exercise the macOS executable on synthetic data. The application and i
 
 ## Build and verify
 
-Use Apple silicon, Xcode with the Metal tools, Blood 0.0.26, curl and Git. The first build fetches public dependencies. The manifest and lockfile pin both modules to the same [public CrawlKit revision](https://github.com/TheAngryPit/crawlkit-blood-edition/tree/a494ca49b2be9c69ba501cfa4326007be95f2612). Tested with SQLite 3.55.0. Apple SQLite 3.54.0 returned SQLITE_CANTOPEN for a read-only copy of a WAL database without its sidecar files.
+Use Apple silicon, Xcode 27 with the Metal tools, Blood 0.0.26, curl and Git. The first build fetches public dependencies. The manifest and lockfile pin both modules to the same [public CrawlKit revision](https://github.com/TheAngryPit/crawlkit-blood-edition/tree/a494ca49b2be9c69ba501cfa4326007be95f2612). Tested with SQLite 3.55.0. Apple SQLite 3.54.0 returned SQLITE_CANTOPEN for a read-only copy of a WAL database without its sidecar files.
 
 Run this in the directory containing this guide.
 
