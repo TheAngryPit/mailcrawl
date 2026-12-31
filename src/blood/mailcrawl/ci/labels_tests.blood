@@ -1,0 +1,9 @@
+namespace mailcrawl
+
+test "localized labels map to canonical system labels" {
+ assert localized_id("caixa de entrada")=="INBOX"
+ assert localized_id("boîte de réception")=="INBOX"
+ assert localized_id("borradores")=="DRAFT"
+ assert localized_id("categoria promoções")=="CATEGORY_PROMOTIONS"
+ assert localized_id("not a system label")==""
+}

@@ -1,0 +1,24 @@
+namespace mailcrawl
+const GEMMA_FINGERPRINT:str="blood-native-gemma-bf16-v2@197a32965d4b1105faf060417baa899e193fb73cd401f42ec9295234d5553d79"
+fn semantic_model_id(name:str) -> str {
+ if name=="fake" {"fake-embedder"} else if name=="scripted" {"scripted-embedder"} else if name=="gemma" {"blood-native-gemma-bf16-v2/google/embeddinggemma-2@197a32965d4b1105faf060417baa899e193fb73cd401f42ec9295234d5553d79"} else {"blood-native-mlx8-v1/mlx-community/embeddinggemma-2-8bit@6b7e97f9687ad422ab3625a1cdf6002892187d7dd04d01b2a09253fa1e5d4cfd"}
+}
+fn semantic_mode(name:str) -> inference.EngineMode {if name=="gemma" {.Gemma} else {.Mlx8}}
+
+struct ModelPaths {gemma:str, mlx:str, api_model:str="", api_dim:u64=768,api_port:u64=0,api_token:str="",profile:str="original"}
+
+fn model_locations() -> ModelPaths needs {std.sys.Env} {
+    ModelPaths {
+        profile:if (std.sys.Env.var("MAILCRAWL_MLX_OPTIMIZED") ?? "")!="1" {"original"} else if (std.sys.Env.var("MAILCRAWL_MLX_JIT") ?? "")=="1" {"gpu-jit-v1"} else {"gpu-v1"},
+        api_token:std.sys.Env.var_non_empty("MAILCRAWL_ENGINE_TOKEN") ?? "",
+        api_model:std.sys.Env.var_non_empty("MAILCRAWL_ENGINE_MODEL") ?? "",
+        api_dim:std.num.parse_u64(std.sys.Env.var_non_empty("MAILCRAWL_ENGINE_DIMENSIONS") ?? "768") ?? 0,
+        api_port:std.num.parse_u64(std.sys.Env.var_non_empty("MAILCRAWL_ENGINE_PORT") ?? "") ?? 0,
+        gemma:std.sys.Env.var_non_empty("MAILCRAWL_GEMMA_MODEL") ?? "",
+        mlx:std.sys.Env.var_non_empty("MAILCRAWL_MLX_MODEL") ?? "",
+    }
+}
+
+fn model_location(paths:ModelPaths,name:str) -> str {
+    if name=="gemma" {paths.gemma.clone()} else if name=="mlx" {paths.mlx.clone()} else {""}
+}

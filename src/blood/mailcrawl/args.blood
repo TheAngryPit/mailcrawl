@@ -1,0 +1,149 @@
+namespace mailcrawl
+
+struct Flag {key:str, value:str}
+struct Args {
+    cmd:str="", action:str="", value:str="", json:bool=false, image:str="", export:bool=false,
+    home:str="", account:str="", email:str="", sender:str="", mime:str="", label:str="", since:str="", until:str="", limit:str="", changed:str="", budget:str="", previous:str="",
+    flags:Vec<Flag>=[], config:str="", help:bool=false, older:u64=0, result_code:u8=0, warning:str="", user_home:str="", environment_taxonomy:str="", settings:toml.Value=.Table {entries:[]}
+}
+
+fn contains_word(words:str,key:str) -> bool {
+    for s in std.text.split_whitespace(words) {if key==s {return true}}
+    false
+}
+
+fn canonical(alias:str) -> str fails {std.Malformed} {
+    let name=lower(alias.trim())
+    require(name.len()>0 && name.len()<=32)?
+    for i in 0..name.len() {
+        let c=name.byte(i)
+        require(c>=97 && c<=122 || c>=48 && c<=57 || i>0 && (c==45 || c==95))?
+    }
+    if name=="pessoal" {"personal"} else {name.clone()}
+}
+
+fn flag(a:Args,key:str,default_value:str) -> str {
+    for f in a.flags {if f.key==key {return f.value.clone()}}
+    default_value.clone()
+}
+fn get(a:Args,key:str) -> str {flag(a,key,"")}
+fn has(a:Args,key:str) -> bool {
+    for f in a.flags {if f.key==key {return true}}
+    false
+}
+
+fn arguments(args:[str]) -> Args fails {std.Malformed,ArgumentError} {
+    let a=Args {}
+    let i=0u64
+    let literal=false
+    let positional=false
+    let extra=Vec.new<str>()
+    while i<args.len() {
+        let token=args[i]
+        if !literal && token=="--" {literal=true;i=i+1;continue}
+        if !literal && (token=="-h" || token=="--help") {a.help=true;return move a}
+        if !literal && token.starts_with("--") {
+            read_option(mut a,args,mut i,mut extra)?
+            continue
+        }
+        i=i+1
+        if !literal && !argument_token(token) {extra.push(terminal_text(token)?);continue}
+        let options=commands(a)
+        if options!="" {
+            if !contains_word(options,token) {fail invalid_choice(a,positional_name(a),token,options)}
+            if a.cmd=="" {a.cmd=token.clone()} else {a.action=token.clone()}
+        } else if positional_name(a)!="" && !positional {
+            a.value=token.clone()
+            positional=true
+        } else {extra.push(terminal_text(token)?)}
+    }
+    let missing=Vec.new<str>()
+    if positional_name(a)!="" && !positional {missing.push(positional_name(a))}
+    for key in std.text.split_whitespace(required_options(a)) {
+        if !has(a,key) {missing.push(option_name(a,key,"/"))}
+    }
+    if missing.len()>0 {
+        fail parser_error(a,append_suffix("the following arguments are required: ",std.text.join(missing,", ")))
+    }
+    if extra.len()>0 {fail parser_error(Args {},append_suffix("unrecognized arguments: ",std.text.join(extra," ")))}
+    if a.cmd=="mcp" && has(a,"account") {fail parser_error(Args {},"unrecognized arguments: --account")}
+    if a.cmd!="mcp" {a.account=account_name(a)?}
+    a.home=get(a,"home")
+    a.config=get(a,"config")
+    a.json=has(a,"json")
+    a.email=get(a,"email").trim().clone()
+    require(a.home!="" && (a.cmd!="init" || a.email!=""))?
+    require(a.cmd!="thread" || get(a,"id")!="")?
+    require(a.cmd!="recover" || get(a,"backup")!="" && get(a,"output-dir")!="")?
+    require(a.cmd!="import" || a.action!="gog-export" || get(a,"dir")!="")?
+    require(a.cmd!="sync" || get(a,"executor-namespace")!="")?
+    require(!contains_word("sync fetch",a.cmd) || get(a,"executor-account")!="")?
+    a.image=get(a,"image-only")
+    a.export=has(a,"export-attachments")
+    a.sender=get(a,"sender")
+    a.mime=get(a,"mime")
+    a.label=get(a,"label")
+    a.since=get(a,"since")
+    a.until=get(a,"until")
+    a.limit=flag(a,"limit","500")
+    a.changed=get(a,"changed-since")
+    a.budget=flag(a,"max-import-mib","512")
+    a.previous=get(a,"previous")
+    move a
+}
+fn lab_prefix(path:str) -> str fails {std.Malformed} {
+    let prefix="/private/tmp/mailcrawl-p10."
+    require(path.starts_with("/") && !lower(path).contains("db-v2") && !path.contains("\0") && path.len()<3936 && !path.contains("//") && !path.contains("\n") && !path.contains("\t") && !path.contains("\r"))?
+    if !path.starts_with(prefix) {
+        let marker="/.mailcrawl-native/"
+        let index=path.find(marker) ?? fail std.Malformed {at:0}
+        require(index>0 && !path.contains("/../") && !path.contains("/./") && !path.ends_with("/.") && !path.ends_with("/.."))?
+        let end=index+marker.len()-1
+        require(!path[end+1..].clone().contains(marker))?
+        return path[..end].clone()
+    }
+    let suffix=path[prefix.len()..]
+    let end=suffix.find("/") ?? 0
+    require(end>0 && end+1<suffix.len() && !path.ends_with("/"))?
+    path[..prefix.len()+end].clone()
+}
+
+fn lab_root(path:str) -> str needs {std.sys.Fs,std.os.Libc} fails {std.Malformed,std.sys.IoError} {
+    let root=lab_prefix(path)?
+    require(std.sys.Fs.resolve(path)?==path)?
+    private_dir(root)?
+    root
+}
+
+fn anchored_lab_path(path:str) -> (str,str) needs {std.sys.Fs,std.os.Libc} fails {std.Malformed,std.sys.IoError} {
+    let raw=if path.starts_with("/") {path.clone()} else {join_path(std.sys.Fs.resolve(".")?,path)}
+    let root=lab_prefix(raw)?
+    private_dir(root)?
+    let absolute=root.clone()
+    for part in raw[root.len()+1..].clone().split("/") {
+        if part=="." {continue}
+        if part==".." {
+            require(absolute!=root && std.sys.Fs.resolve(absolute)?==absolute)?
+            absolute=folder_of(absolute)?
+        } else {
+            absolute=join_path(absolute,part)
+        }
+    }
+    require(lab_prefix(absolute)?==root)?
+    (move root,move absolute)
+}
+
+fn archive_root(mut a:Args) -> str needs {std.sys.Fs,std.os.Libc} fails {std.Malformed,std.sys.IoError} {
+    let (root,absolute)=anchored_lab_path(a.home)?
+    if root.ends_with("/.mailcrawl-native") {
+        require(!absolute.contains(".building/") && !absolute.contains(".rollback/") && !absolute.ends_with(".building") && !absolute.ends_with(".rollback"))?
+        if a.cmd=="init" {require(!std.sys.Fs.exists(append_suffix(absolute,".rollback"))?)?}
+    }
+    let parent=folder_of(absolute)?
+    require(std.sys.Fs.resolve(parent)?==parent)?
+    let home=std.sys.Fs.resolve(absolute)?
+    require(lab_prefix(home)?==root)?
+    if a.config==join_path(a.home,"config.toml") {a.config=join_path(home,"config.toml")}
+    a.home=move home
+    root
+}

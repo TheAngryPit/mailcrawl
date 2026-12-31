@@ -1,0 +1,67 @@
+namespace mailcrawl
+
+test "Jev command respects disabled flag, image-only and human authority" {
+ provide {SQLite,VecExtension,std.Unsafe,Unicode,std.sys.Clock.Fixed,http.Client.Stub(http.ClientStubConfig.empty())} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  exec(mut db,"UPDATE threads SET image_only=1 WHERE thread_pk=2",[])?
+  exec(mut db,"UPDATE messages SET body_text='please reply' WHERE thread_pk=1",[])?
+  let a=Args {cmd:"jev",account:"personal",flags:[Flag {key:"thread",value:"1"},Flag {key:"as-of",value:"1700000000"}]}
+  let disabled=std.json.Value.parse(jev_run(mut db,a,.None)?)?
+  assert json_text(disabled,"next_state")=="needs_review"
+  assert sql(mut db,"SELECT count(*) FROM jev_answers",[])?=="0"
+  let enabled=Args {cmd:"jev",account:"personal",settings:config_document("[inference]\njev-battery=true")?,flags:[Flag {key:"thread",value:"1"},Flag {key:"as-of",value:"1700000000"}]}
+  let out=std.json.Value.parse(jev_run(mut db,enabled,.None)?)?
+  assert json_text(out,"next_state")=="reply"
+  assert json_text(out,"origin")=="model"
+  assert sql(mut db,"SELECT count(*) FROM jev_answers",[])?=="6"
+  let image=Args {cmd:"jev",account:"personal",settings:config_document("[inference]\njev-battery=true")?,flags:[Flag {key:"thread",value:"2"},Flag {key:"as-of",value:"1700000000"}]}
+  let out=std.json.Value.parse(jev_run(mut db,image,.None)?)?
+  assert json_text(out,"next_state")=="needs_review"
+  assert sql(mut db,"SELECT count(*) FROM jev_answers",[])?=="6"
+ }
+}
+test "Jev rolls back answers when the decision insert fails" {
+ provide {SQLite,VecExtension,std.Unsafe,Unicode,std.sys.Clock.Fixed,http.Client.Stub(http.ClientStubConfig.empty())} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  exec(mut db,"CREATE TRIGGER reject_test_decision BEFORE INSERT ON decisions BEGIN SELECT RAISE(ABORT,'synthetic failure'); END",[])?
+  let a=Args {cmd:"jev",account:"personal",settings:config_document("[inference]\njev-battery=true")?,flags:[Flag {key:"thread",value:"1"},Flag {key:"as-of",value:"1700000000"}]}
+  let failed=try {let _=jev_run(mut db,a,.None)?;false} catch {SqlError {..}=>true,_=>?}
+  assert failed
+  assert sql(mut db,"SELECT count(*) FROM jev_answers",[])?=="0"
+  assert sql(mut db,"SELECT count(*) FROM decisions",[])?=="0"
+ }
+}
+test "Jev leaves a human decision and its cache untouched" {
+ provide {SQLite,VecExtension,std.Unsafe,Unicode,std.sys.Clock.Fixed,http.Client.Stub(http.ClientStubConfig.empty())} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  exec(mut db,"INSERT INTO decisions(thread_pk,next_state,lane,source,origin,source_detail,rule_id,rules_version,evidence,created_at) VALUES(1,'resolved','imbox','human','human','human','manual','v1','[]',1)",[])?
+  let a=Args {cmd:"jev",account:"personal",settings:config_document("[inference]\njev-battery=true")?,flags:[Flag {key:"thread",value:"1"},Flag {key:"as-of",value:"1700000000"}]}
+  let out=std.json.Value.parse(jev_run(mut db,a,.None)?)?
+  assert json_text(out,"next_state")=="resolved" && json_text(out,"origin")=="human"
+  assert sql(mut db,"SELECT count(*) FROM jev_answers",[])?=="0"
+ }
+}
+test "Jev HTTP requires permission and a synthetic fixture" {
+ provide {SQLite,VecExtension,std.Unsafe,Unicode,std.sys.Clock.Fixed,http.Client.Stub(http.ClientStubConfig.empty())} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  let a=Args {cmd:"jev",account:"personal",settings:config_document("[inference]\njev-battery=true")?,flags:[Flag {key:"thread",value:"1"},Flag {key:"as-of",value:"1700000000"},Flag {key:"client",value:"http"}]}
+  let denied=try {let _=jev_run(mut db,a,.None)?;false} catch {Failure {..}=>true,_=>?}
+  assert denied && http.ClientStubCtrl.request_count()==0
+ }
+}
+test "Jev command HTTP uses the injected synthetic client and commits its result" {
+ provide {SQLite,VecExtension,std.Unsafe,Unicode,std.sys.Clock.Fixed,http.Client.Stub(http.ClientStubConfig.empty())} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  http.ClientStubCtrl.on_post("/v1/systemone",200,JEV_FAKE_RESPONSE)
+  let a=Args {cmd:"jev",account:"personal",settings:config_document("[inference]\njev-battery=true\n[inference.jev]\nallow_remote=true")?,flags:[Flag {key:"thread",value:"1"},Flag {key:"as-of",value:"1700000000"},Flag {key:"client",value:"http"}]}
+  let out=std.json.Value.parse(jev_run(mut db,a,.Some(JevHttp {port:12345,token:"synthetic-test-token"}))?)?
+  assert json_text(out,"next_state")=="reply" && json_text(out,"origin")=="model"
+  assert sql(mut db,"SELECT count(*) FROM jev_answers",[])?=="6"
+  assert http.ClientStubCtrl.request_count()==1 && http.ClientStubCtrl.open_body_count()==0
+ }
+}

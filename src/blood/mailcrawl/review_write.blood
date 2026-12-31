@@ -1,0 +1,206 @@
+namespace mailcrawl
+
+const REVIEW_STATES:str="reply action waiting read_later reference noise needs_review resolved screener"
+const REVIEW_LANES:str="imbox feed paper_trail screened_out"
+const REVIEW_SOURCES:str="rule knn model"
+
+struct ReviewChoice {
+    tid:str,detail:str,action:str="set",state:str="",lane:str="",kind:str="",reason:str=""
+}
+
+fn review_text(raw:std.json.Value,key:str,limit:u64) -> str fails {Failure} {
+    let v=trim_spaces(json_text(raw,key))
+    if v=="" {fail invalid(append_suffix(key," is required"))}
+    if limit!=0 {
+        if scalars(v)>limit {fail invalid(append_suffix(key," is too long"))}
+        for i in 0..v.len() {if v.byte(i)<32 {fail invalid(append_suffix(key," is too long"))}}
+    }
+    move v
+}
+
+fn review_choice(key:str,v:str,choices:str) -> str fails {Failure} {
+    if !contains_word(choices,v) {fail invalid(append_suffix(key," is not in the fixed list"))}
+    v.clone()
+}
+
+fn parse_review(raw:std.json.Value) -> ReviewChoice fails {Failure} {
+    if !raw.is_object() {fail invalid("a decision is one JSON object")}
+    let action=if !has_field(raw,"action") {"set"} else {json_text(raw,"action")}
+    if action=="keep" || action=="revive" {
+        if !json_fields(raw,if action=="keep" {"action source_detail thread_id"} else {"action kind reason source_detail state thread_id"}) {fail invalid("a decision has an unknown field")}
+        let tid=review_text(raw,"thread_id",0)?
+        if action=="keep" {return ReviewChoice {tid,detail:review_text(raw,"source_detail",200)?,action:"keep"}}
+        let state=review_choice("state",json_text(raw,"state"),"reply action")?
+        return ReviewChoice {tid,state,detail:review_text(raw,"source_detail",200)?,action:"revive",lane:"imbox",reason:review_text(raw,"reason",400)?,kind:review_choice("kind",json_text(raw,"kind"),"forgotten opportunity")?}
+    }
+    if action!="set" {fail invalid("action is not in the fixed list")}
+    let tid=review_text(raw,"thread_id",0)?
+    let state=review_choice("state",json_text(raw,"state"),REVIEW_STATES)?
+    let lane=review_choice("lane",json_text(raw,"lane"),REVIEW_LANES)?
+    let detail=review_text(raw,"source_detail",0)?
+    if has_field(raw,"origin") && json_text(raw,"origin")!="model" {fail invalid("agent decisions are origin model")}
+    let reason=json_part(raw,"reason")
+    if !(reason is .Null) && !reason.is_str() {fail invalid("reason is text")}
+    ReviewChoice {tid,state,lane,detail,reason:json_text(raw,"reason")}
+}
+
+fn read_review(a:Args) -> Vec<ReviewChoice> needs {std.sys.Stdio,std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed,Failure} {
+    if !has(a,"file") {
+        let raw=std.json.object()
+        for key in ["thread","lane","state","source-detail","reason"] {
+            let field=if key=="thread" {"thread_id"} else if key=="source-detail" {"source_detail"} else {key.clone()}
+            raw.push(field,jtext(get(a,key)))
+        }
+        return [parse_review(raw.finish())?]
+    }
+    for key in ["thread","lane","state","source-detail","reason"] {
+        if get(a,key)!="" {fail invalid("decide takes flags or a file")}
+    }
+    let path=get(a,"file")
+    let data=if path=="-" {
+        let buf=std.bytes.Bytes.with_capacity(65536)
+        let all=std.bytes.Bytes.new()
+        loop {
+            buf.clear()
+            if std.sys.Stdio.read_in(mut buf)?==0 {break}
+            if all.len()+buf.len()>67108864 {fail invalid("decision input exceeds 64 MiB")}
+            all.push_bytes(buf)
+        }
+        all.to_str()?
+    } else {
+        if lab_root(path)?!=lab_root(a.home)? || !std.sys.Fs.exists(path)? {fail invalid("decision file is missing")}
+        read_local_text(path,67108864)?
+    }
+    let result=Vec.new<ReviewChoice>()
+    for line in data.split("\n") {
+        if trim_spaces(line)=="" {continue}
+        let raw=try {json_value(line)?} catch {std.Malformed {..}=>fail invalid("a decision line is not JSON")}
+        result.push(parse_review(raw)?)
+    }
+    if result.is_empty() {fail invalid("decide needs one item")}
+    move result
+}
+
+fn keep_only(d:Decision) -> bool {
+    if d.malformed_notes || d.evidence.is_empty() {return false}
+    for note in d.evidence {
+        if has_field(note,"time_reason") || json_text(note,"type")=="revive" || !json_part(note,"time_closure").is_object() {return false}
+    }
+    true
+}
+
+fn marked_closure(d:Decision) -> str {
+    for note in d.evidence {
+        let marker=json_part(note,"time_closure")
+        let state=json_text(marker,"state")
+        if contains_word("reference resolved",state) && json_text(marker,"lane")=="paper_trail" {return move state}
+    }
+    ""
+}
+
+fn handled_review(d:Decision) -> bool {
+    d.origin=="model" && d.rule_id=="harness" && (revive_kind(d)!="" || keep_only(d))
+}
+
+fn closure_target(d:Decision) -> str {
+    if d.id==0 || !contains_word(REVIEW_SOURCES,d.origin) || handled_review(d) {return ""}
+    let held=marked_closure(d)
+    if held=="" {return ""}
+    if d.lane=="paper_trail" && contains_word("reference resolved",d.next_state) {return d.next_state.clone()}
+    if d.next_state=="needs_review" {move held} else {""}
+}
+
+fn same_review(d:Decision,r:ReviewChoice) -> bool {
+    if d.origin!="model" || d.next_state!=r.state || d.lane!=r.lane || d.source_detail!=r.detail {return false}
+    if r.action=="revive" {return revive_kind(d)==r.kind}
+    if r.action=="keep" {return keep_only(d)}
+    true
+}
+
+fn bind_review(mut db:Connection,row:DecisionRow,mut r:ReviewChoice,override:bool) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+    let d=row.current
+    let target=closure_target(d)
+    if target=="" {
+        let q=std.text.join(["WITH RECURSIVE ancestors(id) AS (SELECT decision_id FROM decisions WHERE superseded_by=?1 AND thread_pk=?2",
+            " UNION SELECT p.decision_id FROM decisions p JOIN ancestors a ON p.superseded_by=a.id WHERE p.thread_pk=?2)",
+            " SELECT ",decision_columns()," FROM ancestors a JOIN decisions d ON d.decision_id=a.id JOIN threads t ON t.thread_pk=d.thread_pk ORDER BY d.decision_id DESC"],"")
+        let previous=query(mut db,q,[std.text.show(d.id),row.pk.clone()])?
+        for raw in previous {
+            let old=read_decision_row(raw)?.current
+            if old.origin=="human" {break}
+            target=closure_target(old)
+            if target!="" {break}
+        }
+        if target=="" {fail invalid("a time closure is required")}
+        if r.action=="keep" {r.state=target.clone();r.lane="paper_trail"}
+        if !override && !same_review(d,r) {fail invalid("override is required")}
+        return
+    }
+    if r.action=="keep" {r.state=move target;r.lane="paper_trail"}
+}
+
+fn review_draft(r:ReviewChoice,now:i64) -> Decision {
+    let d=Decision {origin:"model",rule_id:"harness",rules_version:"review-v1",next_state:r.state.clone(),lane:r.lane.clone(),source_detail:r.detail.clone()}
+    if r.state=="waiting" {d.review_date=.Some(now)}
+    let note=std.json.object()
+    if r.action=="keep" {
+        let closure=std.json.object()
+        closure.push("state",jtext(r.state))
+        closure.push("lane",jtext(r.lane))
+        note.push("time_closure",closure.finish())
+    } else if r.reason!="" {
+        if r.action=="revive" {note.push("kind",jtext(r.kind))}
+        note.push("text",jtext(r.reason))
+        note.push("type",jtext(if r.action=="revive" {"revive"} else {"reason"}))
+    } else {return move d}
+    d.evidence.push(note.finish())
+    move d
+}
+
+fn review_document(tid:str,d:Decision,changed:bool) -> std.json.Value {
+    let doc=std.json.object()
+    doc.push("changed",.Bool {value:changed})
+    doc.push("lane",if d.lane=="" {std.json.Value.Null} else {jtext(d.lane)})
+    doc.push("origin",jtext(d.origin))
+    doc.push("source_detail",jtext(d.source_detail))
+    doc.push("state",jtext(d.next_state))
+    doc.push("thread_id",jtext(tid))
+    let kind=revive_kind(d)
+    if kind!="" {doc.push("kind",jtext(kind))}
+    doc.finish()
+}
+
+fn review_override(a:Args) -> bool fails {Failure} {
+    has(a,"override") || boolean_setting(section(a.settings,"review")?,"allow_override",false)?
+}
+
+fn apply_review(mut db:Connection,mut r:ReviewChoice,now:i64,override:bool) -> std.json.Value needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+    let row=lookup_decision(mut db,r.tid)?
+    if row.current.origin=="human" {fail invalid("a human decision stays")}
+    if r.action=="set" {
+        if row.current.id!=0 && row.current.next_state!="needs_review" && !(override && contains_word(REVIEW_SOURCES,row.current.origin)) {
+            return review_document(r.tid,row.current,false)
+        }
+    } else {bind_review(mut db,row,mut r,override)?}
+    if same_review(row.current,r) {return review_document(r.tid,row.current,false)}
+    let d=review_draft(r,now)
+    let _=store_decision(mut db,row,d,now)?
+    review_document(r.tid,d,true)
+}
+
+@derive(std.Json)
+struct ReviewResults {ok:bool=true,decisions:Vec<std.json.Value>=[]}
+
+fn decide(mut db:Connection,a:Args) -> str needs {SQLite,std.Unsafe,std.sys.Fs,std.os.Libc,std.sys.Stdio} fails {SqlError,std.Malformed,Failure,std.sys.IoError} {
+    let now=decision_time(mut db,a)?
+    let override=review_override(a)?
+    let choices=read_review(a)?
+    let out=ReviewResults {}
+    transaction(mut db) {mut tx=>
+        for r in choices {
+            let candidate=r.clone()
+            out.decisions.push(apply_review(mut tx,mut candidate,now,override)?)
+        }
+    }?
+    std.json.encode(out)
+}

@@ -1,0 +1,350 @@
+namespace inference
+pub extern service Image {
+ fn data(alloc:u64,@ptr bytes:[u8],length:i64) -> u64 = "CFDataCreate"
+ fn string(alloc:u64,@ptr text:[u8],encoding:u32) -> u64 = "CFStringCreateWithCString"
+ fn props(src:u64,index:u64,options:u64) -> u64 = "CGImageSourceCopyPropertiesAtIndex"
+ fn lookup(dict:u64,key:u64) -> u64 = "CFDictionaryGetValue"
+ fn number_type() -> u64 = "CFNumberGetTypeID"
+ fn type_id(obj:u64) -> u64 = "CFGetTypeID"
+ fn number_value(num:u64,kind:i32,@ptr mut out:[i32]) -> bool = "CFNumberGetValue"
+ fn release(obj:u64) = "CFRelease"
+ fn source(data:u64,options:u64) -> u64 = "CGImageSourceCreateWithData"
+ fn count(src:u64) -> u64 = "CGImageSourceGetCount"
+ fn image(src:u64,index:u64,options:u64) -> u64 = "CGImageSourceCreateImageAtIndex"
+ fn image_release(image:u64) = "CGImageRelease"
+ fn color_space(img:u64) -> u64 = "CGImageGetColorSpace"
+ fn color_model(space:u64) -> i32 = "CGColorSpaceGetModel"
+ fn provider_copy(provider:u64) -> u64 = "CGDataProviderCopyData"
+ fn data_ptr(data:u64) -> u64 = "CFDataGetBytePtr"
+ fn data_len(data:u64) -> i64 = "CFDataGetLength"
+ fn bits_component(img:u64) -> u64 = "CGImageGetBitsPerComponent"
+ fn bits_pixel(img:u64) -> u64 = "CGImageGetBitsPerPixel"
+ fn row_bytes(img:u64) -> u64 = "CGImageGetBytesPerRow"
+ fn bitmap_info(img:u64) -> u32 = "CGImageGetBitmapInfo"
+ fn provider(img:u64) -> u64 = "CGImageGetDataProvider"
+ fn decode_array(img:u64) -> u64 = "CGImageGetDecode"
+ fn interpolate(img:u64) -> bool = "CGImageGetShouldInterpolate"
+ fn intent(img:u64) -> i32 = "CGImageGetRenderingIntent"
+ fn create(w:u64,h:u64,bpc:u64,bpp:u64,row:u64,cs:u64,info:u32,provider:u64,decode:u64,interpolate:bool,intent:i32) -> u64 = "CGImageCreate"
+ fn width(image:u64) -> u64 = "CGImageGetWidth"
+ fn height(image:u64) -> u64 = "CGImageGetHeight"
+ fn rgb() -> u64 = "CGColorSpaceCreateDeviceRGB"
+ fn rgb_release(rgb:u64) = "CGColorSpaceRelease"
+ fn context(@ptr mut pixels:[u8],width:u64,height:u64,bits:u64,row:u64,rgb:u64,info:u32) -> u64 = "CGBitmapContextCreate"
+ fn draw(ctx:u64,x:f64,y:f64,w:f64,h:f64,image:u64) = "CGContextDrawImage"
+ fn context_release(ctx:u64) = "CGContextRelease"
+}
+pub struct Pixels { width:u64,height:u64,rgba:Vec<u8> }
+@derive(Copy)
+pub struct ImageInfo { width:u64,height:u64,frames:u64 }
+priv fn tiff_magic(bytes:[u8]) -> bool {
+ std.bytes.common_prefix_len(bytes,[73u8,73,42,0])==4 || std.bytes.common_prefix_len(bytes,[77u8,77,0,42])==4 ||
+ std.bytes.common_prefix_len(bytes,[73u8,73,43,0])==4 || std.bytes.common_prefix_len(bytes,[77u8,77,0,43])==4
+}
+priv fn big_tiff_magic(bytes:[u8]) -> bool {
+ std.bytes.common_prefix_len(bytes,[73u8,73,43,0])==4 || std.bytes.common_prefix_len(bytes,[77u8,77,0,43])==4
+}
+priv fn tiff_number(bytes:[u8],offset:u64,size:u64,little:bool) -> u64 fails {std.Malformed} {
+ require(size>0 && size<=8 && offset<=bytes.len() && size<=bytes.len()-offset)?
+ let value=0u64
+ for i in 0..size {
+  let at=if little {offset+size-1-i} else {offset+i}
+  value=(value<<8) | bytes[at].to_u64()
+ }
+ value
+}
+priv fn big_tiff_orientation(bytes:[u8],page:u64) -> u64 fails {std.Malformed} {
+ require(big_tiff_magic(bytes) && bytes.len()>=16)?
+ let little=bytes[0]==73
+ require(tiff_number(bytes,4,2,little)?==8 && tiff_number(bytes,6,2,little)?==0)?
+ let offset=tiff_number(bytes,8,8,little)?
+ for index in 0..page+1 {
+  require(offset>0 && offset<=bytes.len() && bytes.len()-offset>=8)?
+  let count=tiff_number(bytes,offset,8,little)?
+  require(count<=4096 && count<=(bytes.len()-offset-8)/20)?
+  let entries=offset+8
+  let orientation=1u64
+  for entry in 0..count {
+   let at=entries+entry*20
+   if tiff_number(bytes,at,2,little)?==274 {
+    let kind=tiff_number(bytes,at+2,2,little)?
+    require((kind==3 || kind==4 || kind==16) && tiff_number(bytes,at+4,8,little)?==1)?
+    orientation=tiff_number(bytes,at+12,if kind==3 {2u64} else if kind==4 {4u64} else {8u64},little)?
+   }
+  }
+  if index==page {return orientation}
+  offset=tiff_number(bytes,entries+count*20,8,little)?
+ }
+ 1
+}
+priv fn image_magic(bytes:[u8]) -> bool {
+ if bytes.len()<12 {return false}
+ if std.bytes.common_prefix_len(bytes,[137u8,80,78,71,13,10,26,10])==8 {return true}
+ if bytes[0]==255 && bytes[1]==216 && bytes[2]==255 {return true}
+ if std.bytes.common_prefix_len(bytes,"GIF87a")==6 || std.bytes.common_prefix_len(bytes,"GIF89a")==6 {return true}
+ if std.bytes.common_prefix_len(bytes,"RIFF")==4 && std.bytes.common_prefix_len(bytes[8..],"WEBP")==4 {return true}
+ if tiff_magic(bytes) {return true}
+ false
+}
+priv fn property_number(props:u64,name:str) -> u64 needs {Image} fails {std.Malformed} {
+ let key=cbytes(name)
+ let cfkey=Image.string(0,key,134217984)
+ require(cfkey!=0)?
+ defer Image.release(cfkey)
+ let value=Image.lookup(props,cfkey)
+ require(value!=0 && Image.type_id(value)==Image.number_type())?
+ let out=[0i32]
+ require(Image.number_value(value,3,mut out) && out[0]>0)?
+ out[0].to_u64()
+}
+pub fn inspect_image(bytes:[u8]) -> ImageInfo needs {Image} fails {std.Malformed} {
+ require(bytes.len()<=8388608 && image_magic(bytes))?
+ let data=Image.data(0,bytes,bytes.len().to_i64())
+ require(data!=0)?
+ defer Image.release(data)
+ let src=Image.source(data,0)
+ require(src!=0)?
+ defer Image.release(src)
+ let count=Image.count(src)
+ require(count>=1 && count<=64)?
+ let width=0u64
+ let height=0u64
+ for index in 0..count {
+  let props=Image.props(src,index,0)
+  require(props!=0)?
+  let w=property_number(props,"PixelWidth") catch {_=>{Image.release(props);fail std.Malformed {at:0}}}
+  let h=property_number(props,"PixelHeight") catch {_=>{Image.release(props);fail std.Malformed {at:0}}}
+  let tiff=tiff_magic(bytes)
+  let orientation=if big_tiff_magic(bytes) {big_tiff_orientation(bytes,index) catch {_=>{Image.release(props);fail std.Malformed {at:0}}}} else if tiff {try {property_number(props,"Orientation")?} catch {std.Malformed {..}=>1u64}} else {1u64}
+  Image.release(props)
+  require(!(tiff && orientation>=5 && orientation<=8 && w!=h))?
+  if index==0 {width=w;height=h}
+  require(w<=width && h<=height)?
+ }
+ require(width>=32 && height>=32 && width<=8192 && height<=8192 && width*height<=25000000 && width*height*count<=25000000)?
+ ImageInfo {width,height,frames:count}
+}
+pub fn decode_image(bytes:[u8]) -> Pixels needs {Image,std.Unsafe} fails {std.Malformed} {
+ let info=inspect_image(bytes)?
+ let data=Image.data(0,bytes,bytes.len().to_i64())
+ require(data!=0)?
+ defer Image.release(data)
+ let src=Image.source(data,0)
+ require(src!=0)?
+ defer Image.release(src)
+ let img=Image.image(src,0,0)
+ require(img!=0)?
+ defer Image.image_release(img)
+ let w=Image.width(img)
+ let h=Image.height(img)
+ require(w==info.width && h==info.height)?
+ let bitmap=Image.bitmap_info(img)
+ let model=Image.color_model(Image.color_space(img))
+ let orientation=1u64
+ if big_tiff_magic(bytes) {orientation=big_tiff_orientation(bytes,0)?}
+ else if tiff_magic(bytes) {
+  let props=Image.props(src,0,0)
+  if props!=0 {orientation=try {property_number(props,"Orientation")?} catch {std.Malformed {..}=>1u64};Image.release(props)}
+ }
+ if model==2 {return orient_tiff(cmyk_pixels(img,w,h,bitmap)?,orientation)}
+ if model==1 && ((Image.bits_component(img)==8 && (Image.bits_pixel(img)==24 || Image.bits_pixel(img)==32) && (bitmap & 28672)==0) || (Image.bits_component(img)==16 && (Image.bits_pixel(img)==48 || Image.bits_pixel(img)==64) && ((bitmap & 28672)==4096 || (bitmap & 28672)==12288))) {return orient_tiff(rgb_pixels(img,w,h,bitmap)?,orientation)}
+ if model==0 && ((Image.bits_component(img)==8 && (Image.bits_pixel(img)==8 || Image.bits_pixel(img)==16)) || (Image.bits_component(img)==16 && (Image.bits_pixel(img)==16 || Image.bits_pixel(img)==32))) {return orient_tiff(gray_pixels(img,w,h,bitmap)?,orientation)}
+ let alpha=bitmap & 31
+ let converted=if alpha==3 || alpha==4 {
+  Image.create(w,h,Image.bits_component(img),Image.bits_pixel(img),Image.row_bytes(img),Image.color_space(img),(bitmap & 4294967264u32) | if alpha==3 {5u32} else {6u32},Image.provider(img),Image.decode_array(img),Image.interpolate(img),Image.intent(img))
+ } else {0u64}
+ if alpha==3 || alpha==4 {require(converted!=0)?}
+ if alpha==1 || alpha==2 {fail std.Malformed {at:0}}
+ defer {if converted!=0 {Image.image_release(converted)}}
+ let rgb=Image.rgb()
+ require(rgb!=0)?
+ defer Image.rgb_release(rgb)
+ let pixels=Vec.zeroed_u8(w*h*4)
+ let ctx=Image.context(mut pixels.view_of_mut(),w,h,8,w*4,rgb,16385)
+ require(ctx!=0)?
+ defer Image.context_release(ctx)
+ Image.draw(ctx,0.0,0.0,w.to_f64(),h.to_f64(),if converted!=0 {converted} else {img})
+ orient_tiff(Pixels {width:w,height:h,rgba:move pixels},orientation)
+}
+
+priv struct ResizeRow { first:u64, taps:Vec<f32> }
+priv fn cubic(v:f64) -> f64 {
+ let x=v.abs()
+ if x<1.0 {return (1.5*x-2.5)*x*x+1.0}
+ if x<2.0 {return (((x-5.0)*x+8.0)*x-4.0)*(-0.5)}
+ 0.0
+}
+priv fn weights(input:u64,output:u64) -> Vec<ResizeRow> {
+ let rows=Vec<ResizeRow>.new()
+ let scale=input.to_f64()/output.to_f64()
+ let filter=if scale>1.0 {scale} else {1.0}
+ let support=2.0*filter
+ for y in 0..output {
+  let center=(y.to_f64()+0.5)*scale
+  let first=(center-support+0.5).to_i64()
+  let last=(center+support+0.5).to_i64()
+  let lo=if first<0 {0u64} else {first.to_u64()}
+  let hi=if last<0 {0u64} else if last.to_u64()>input {input} else {last.to_u64()}
+  let taps=Vec<f64>.new()
+  let total=0.0f64
+  for x in lo..hi {let t=cubic((x.to_f64()-center+0.5)/filter);taps.push(t);total=total+t}
+  let normalized=Vec<f32>.new()
+  for x in taps {normalized.push((x/total).to_f32())}
+  rows.push(ResizeRow {first:lo,taps:move normalized})
+ }
+ rows
+}
+pub fn target_size(w:u64,h:u64) -> (u64,u64) {
+ let factor=(645120.0/(w*h).to_f64()).sqrt()
+ let tw=(factor*w.to_f64()/48.0).floor().to_u64()
+ let th=(factor*h.to_f64()/48.0).floor().to_u64()
+ if th==0 {th=1;tw=w/h;if tw>280 {tw=280};if tw==0 {tw=1}}
+ else if tw==0 {tw=1;th=h/w;if th>280 {th=280};if th==0 {th=1}}
+ (tw*48,th*48)
+}
+pub fn resize(p:Pixels) -> (Vec<f32>,u64,u64) {
+ let (w,h)=target_size(p.width,p.height)
+ let horiz=weights(p.width,w)
+ let vert=weights(p.height,h)
+ let tmp=Vec.filled(3*p.height*w,0.0f32)
+ for c in 0..3 {
+  for y in 0..p.height {
+   for x in 0..w {
+    let row=horiz[x]
+    let sum=0.0f32
+    for k in 0..row.taps.len() {
+     let pixel=p.rgba[(y*p.width+row.first+k)*4+c].to_f32()/255.0
+     sum=sum+pixel*row.taps[k]
+    }
+    tmp[(c*p.height+y)*w+x]=sum
+   }
+  }
+ }
+ let out=Vec.filled(3*h*w,0.0f32)
+ for c in 0..3 {
+  for y in 0..h {
+   let row=vert[y]
+   for x in 0..w {
+    let sum=0.0f32
+    for k in 0..row.taps.len() {sum=sum+tmp[(c*p.height+row.first+k)*w+x]*row.taps[k]}
+    let clipped=(sum*255.0).clamp(0.0,255.0)
+    out[(c*h+y)*w+x]=clipped.round_ties_even()/255.0
+   }
+  }
+ }
+ (move out,w,h)
+}
+
+priv fn cmyk_pixels(img:u64,w:u64,h:u64,bitmap:u32) -> Pixels needs {Image,std.Unsafe} fails {std.Malformed} {
+ let bpc=Image.bits_component(img);let bpp=Image.bits_pixel(img)
+ require((bitmap & 31)==0 && (bpc==8 && bpp==32 || bpc==16 && bpp==64))?
+ let stride=bpp/8;let row=Image.row_bytes(img)
+ require(row>=w*stride && row<=w*stride+4096 && row*h<=268435456)?
+ let order=bitmap & 28672
+ if bpc==16 {require(order==4096 || order==12288)?}
+ let data=Image.provider_copy(Image.provider(img))
+ require(data!=0)?
+ defer Image.release(data)
+ let size=Image.data_len(data)
+ require(size>=0 && size.to_u64()>=row*h && size.to_u64()<=268435456)?
+ let raw=std.ffi.Ptr<u8>.from_raw(Image.data_ptr(data))
+ require(!raw.is_null())?
+ let decode=std.ffi.Ptr<f64>.from_raw(Image.decode_array(img))
+ let invert=[false;4]
+ if !decode.is_null() {
+  for i in 0..4 {
+   let lo=decode.read_at(i*2);let hi=decode.read_at(i*2+1)
+   require((lo==0.0 && hi==1.0) || (lo==1.0 && hi==0.0))?
+   invert[i]=lo==1.0
+  }
+ }
+ let rgba=Vec.zeroed_u8(w*h*4)
+ for y in 0..h {for x in 0..w {
+  let offset=y*row+x*stride
+  let values=[0u64;4]
+  for c in 0..4 {
+   let i=offset+c*(bpc/8)
+   let v=if bpc==8 {raw.read_at(i).to_u64()} else if order==4096 {raw.read_at(i+1).to_u64()} else {raw.read_at(i).to_u64()}
+   values[c]=if invert[c] {255-v} else {v}
+  }
+  for c in 0..3 {rgba[(y*w+x)*4+c]=(((255-values[c])*(255-values[3])+127)/255).to_u8()}
+  rgba[(y*w+x)*4+3]=255
+ }}
+ Pixels {width:w,height:h,rgba:move rgba}
+}
+
+priv fn gray_pixels(img:u64,w:u64,h:u64,bitmap:u32) -> Pixels needs {Image,std.Unsafe} fails {std.Malformed} {
+ let bpc=Image.bits_component(img);let bpp=Image.bits_pixel(img);let alpha=bitmap & 31
+ let components=bpp/bpc;require(components==1 || components==2)?
+ if components==1 {require(alpha==0)?} else {require(alpha>=3 && alpha<=6)?}
+ let stride=bpp/8;let row=Image.row_bytes(img);require(row>=w*stride && row<=w*stride+4096 && row*h<=268435456)?
+ let data=Image.provider_copy(Image.provider(img));require(data!=0)?;defer Image.release(data)
+ let size=Image.data_len(data);require(size>=0 && size.to_u64()>=row*h && size.to_u64()<=268435456)?
+ let raw=std.ffi.Ptr<u8>.from_raw(Image.data_ptr(data));require(!raw.is_null())?
+ let order=bitmap & 28672
+ if bpc==16 {require(order==4096 || order==12288)?}
+ let decode=std.ffi.Ptr<f64>.from_raw(Image.decode_array(img));let invert=false
+ if bpc==8 && !decode.is_null() {
+  let lo=decode.read_at(0);let hi=decode.read_at(1)
+  require((lo==0.0 && hi==1.0) || (lo==1.0 && hi==0.0))?
+  invert=lo==1.0
+ }
+ let rgba=Vec.zeroed_u8(w*h*4)
+ let unit=bpc/8;let grayoffset=if alpha==2 || alpha==4 || alpha==6 {unit} else {0u64}
+ for y in 0..h {for x in 0..w {
+  let i=y*row+x*stride+grayoffset
+  let value=if bpc==8 {raw.read_at(i).to_u64()} else if order==4096 {raw.read_at(i).to_u64()+raw.read_at(i+1).to_u64()*256} else {raw.read_at(i).to_u64()*256+raw.read_at(i+1).to_u64()}
+  let pixel=if bpc==16 && components==1 {if value>255 {255u64} else {value}} else if bpc==16 {value/256} else if invert {255-value} else {value}
+  for c in 0..3 {rgba[(y*w+x)*4+c]=pixel.to_u8()}
+  rgba[(y*w+x)*4+3]=255
+ }}
+ Pixels {width:w,height:h,rgba:move rgba}
+}
+priv fn orient_tiff(p:Pixels,orientation:u64) -> Pixels {
+ if orientation<2 || orientation>8 {return p.clone()}
+ let w=p.width;let h=p.height
+ let tw=if orientation>=5 {h} else {w};let th=if orientation>=5 {w} else {h}
+ let out=Vec.zeroed_u8(w*h*4)
+ for y in 0..h {for x in 0..w {
+  let dx=if orientation==2 || orientation==3 {w-1-x} else if orientation==5 || orientation==8 {y} else if orientation==6 || orientation==7 {h-1-y} else {x}
+  let dy=if orientation==3 || orientation==4 {h-1-y} else if orientation==5 || orientation==6 {x} else if orientation==7 || orientation==8 {w-1-x} else {y}
+  for c in 0..4 {out[(dy*tw+dx)*4+c]=p.rgba[(y*w+x)*4+c]}
+ }}
+ Pixels {width:tw,height:th,rgba:move out}
+}
+
+priv fn rgb_pixels(img:u64,w:u64,h:u64,bitmap:u32) -> Pixels needs {Image,std.Unsafe} fails {std.Malformed} {
+ let bpc=Image.bits_component(img);let bpp=Image.bits_pixel(img);let components=bpp/bpc;let alpha=bitmap & 31
+ require(components==3 && alpha==0 || components==4 && alpha>=1 && alpha<=6)?
+ let unit=bpc/8;let stride=bpp/8;let row=Image.row_bytes(img);require(row>=w*stride && row<=w*stride+4096 && row*h<=268435456)?
+ let data=Image.provider_copy(Image.provider(img));require(data!=0)?;defer Image.release(data)
+ let size=Image.data_len(data);require(size>=0 && size.to_u64()>=row*h && size.to_u64()<=268435456)?
+ let raw=std.ffi.Ptr<u8>.from_raw(Image.data_ptr(data));require(!raw.is_null())?
+ let decode=std.ffi.Ptr<f64>.from_raw(Image.decode_array(img));let invert=[false;3]
+ if !decode.is_null() {
+  for i in 0..3 {
+   let lo=decode.read_at(i*2);let hi=decode.read_at(i*2+1)
+   require((lo==0.0 && hi==1.0) || (lo==1.0 && hi==0.0))?
+   invert[i]=lo==1.0
+  }
+ }
+ let rgba=Vec.zeroed_u8(w*h*4)
+ let offset=if alpha==2 || alpha==4 || alpha==6 {unit} else {0u64}
+ let max=if bpc==16 {65535u64} else {255u64};let little=(bitmap & 28672)==4096
+ for y in 0..h {for x in 0..w {
+  let input=y*row+x*stride+offset
+  let apos=if alpha==1 {y*row+x*stride+3*unit} else {y*row+x*stride}
+  let opacity=if alpha==1 || alpha==2 {if bpc==8 {raw.read_at(apos).to_u64()} else if little {raw.read_at(apos).to_u64()+raw.read_at(apos+1).to_u64()*256} else {raw.read_at(apos).to_u64()*256+raw.read_at(apos+1).to_u64()}} else {max}
+  for c in 0..3 {
+   let pos=input+c*unit
+   let v=if bpc==8 {raw.read_at(pos).to_u64()} else if little {raw.read_at(pos).to_u64()+raw.read_at(pos+1).to_u64()*256} else {raw.read_at(pos).to_u64()*256+raw.read_at(pos+1).to_u64()}
+   let value=if invert[c] {max-v} else {v}
+   let value8=if bpc==16 {value/256} else {value}
+   let opacity8=if bpc==16 {opacity/256} else {opacity}
+   let unassociated=if alpha==1 || alpha==2 {if opacity8==0 {0u64} else {let q=value8*255/opacity8;if q>255 {255u64} else {q}}} else {value8}
+   rgba[(y*w+x)*4+c]=unassociated.to_u8()
+  }
+  rgba[(y*w+x)*4+3]=255
+ }}
+ Pixels {width:w,height:h,rgba:move rgba}
+}

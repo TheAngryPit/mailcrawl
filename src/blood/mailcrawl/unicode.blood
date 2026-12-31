@@ -1,0 +1,79 @@
+namespace mailcrawl
+
+shareable extern service Unicode {
+    fn kind(c:i32) -> i8 = "u_charType"
+    fn alphanumeric(c:i32) -> i8 = "u_isalnum"
+    fn convert(@ptr dest:[u8],@ptr source:[u8],@ptr mut output:[u8],capacity:i32,@ptr input:[u8],n:i32,@ptr mut err:[i32]) -> i32 = "ucnv_convert"
+    fn canonical(@ptr mut err:[i32]) -> u64 = "unorm2_getNFCInstance"
+    fn compatibility(@ptr mut err:[i32]) -> u64 = "unorm2_getNFKCInstance"
+    fn normalize(form:u64,@ptr src:[u16],n:i32,@ptr mut dest:[u16],capacity:i32,@ptr mut err:[i32]) -> i32 = "unorm2_normalize"
+    fn fold(@ptr mut dest:[u16],capacity:i32,@ptr src:[u16],n:i32,flags:u32,@ptr mut err:[i32]) -> i32 = "u_strFoldCase"
+    fn to_lower(@ptr mut dest:[u16],capacity:i32,@ptr src:[u16],n:i32,@ptr locale:[u8],@ptr mut err:[i32]) -> i32 = "u_strToLower"
+    fn collator_open(@ptr locale:[u8],@ptr mut err:[i32]) -> u64 = "ucol_open"
+    fn collator_compare(collator:u64,@ptr left:[u8],left_len:i32,@ptr right:[u8],right_len:i32,@ptr mut err:[i32]) -> i32 = "ucol_strcollUTF8"
+    fn collator_close(collator:u64) = "ucol_close"
+}
+
+fn unicode_units(src:[u16],form:u64) -> Vec<u16> needs {Unicode} fails {std.Malformed} {
+    require(src.len()<2147483647)?
+    let err=[0i32;1]
+    let probe=[0u16;1]
+    let size=if form==0 {Unicode.fold(mut probe,0,src,src.len().to_i32(),0,mut err)}
+        else {Unicode.normalize(form,src,src.len().to_i32(),mut probe,0,mut err)}
+    require(size>=0 && size<2147483647 && (err[0]<=0 || err[0]==15))?
+    let dest=Vec.filled<u16>(size.to_u64()+1,0)
+    err[0]=0
+    let used=if form==0 {Unicode.fold(mut dest,size+1,src,src.len().to_i32(),0,mut err)}
+        else {Unicode.normalize(form,src,src.len().to_i32(),mut dest,size+1,mut err)}
+    require(used==size && err[0]<=0)?
+    let _=dest.pop() ?? fail std.Malformed {at:0}
+    move dest
+}
+
+fn folded(s:str,compatibility:bool) -> str needs {Unicode} fails {std.Malformed} {
+    let ascii=true
+    for i in 0..s.len() {if s.byte(i)>127 {ascii=false;break}}
+    if ascii {return lower(s)}
+        let err=[0i32;1]
+        let form=if compatibility {Unicode.compatibility(mut err)} else {Unicode.canonical(mut err)}
+        require(err[0]<=0 && form!=0)?
+        let normalized=unicode_units(std.utf16.utf8_to_utf16(s),form)?
+        let units=unicode_units(normalized,0)?
+        std.utf16.utf16_to_utf8_strict(units)?
+    }
+
+test "case folding respects canonical equivalence and explicit compatibility mode" {
+    provide {Unicode} {
+        assert folded("João@example.com",false)?==folded("JOÃO@EXAMPLE.COM",false)?
+        assert folded("Ｓtraße",true)?=="strasse"
+        assert folded("📥",false)?=="📥"
+    }
+}
+fn decode_legacy(input:[u8],name:str) -> str needs {Unicode} fails {std.Malformed} {
+    require(name.len()>0 && name.len()<=63 && input.len()<=67108864)?
+    for i in 0..name.len() {
+        let c=name.byte(i)
+        require(c>=97 && c<=122 || c>=48 && c<=57 || c==45 || c==95 || c==46)?
+    }
+    if input.len()==0 {return ""}
+    let source=std.bytes.of_str(name)
+    source.push(0)
+    let err=[0i32;1]
+    let probe=[0u8;1]
+    let size=Unicode.convert("UTF-8\0",source,mut probe,0,input,input.len().to_i32(),mut err)
+    require(size>=0 && size<=100663296 && (err[0]<=0 || err[0]==15))?
+    let dest=Vec.filled<u8>(size.to_u64()+1,0)
+    err[0]=0
+    let used=Unicode.convert("UTF-8\0",source,mut dest,size+1,input,input.len().to_i32(),mut err)
+    require(used==size && err[0]<=0)?
+    std.bytes.to_str(dest[..size.to_u64()])?
+}
+
+test "legacy MIME charsets use explicit byte lengths" {
+    provide {Unicode} {
+        assert charset_text([207u8,240u8,232u8,226u8,229u8,242u8],"windows-1251")?=="Привет"
+        assert charset_text([147u8,250u8,150u8,123u8,140u8,234u8],"shift-jis")?=="日本語"
+        assert charset_text([255u8,254u8,97u8,0u8,0u8,0u8,98u8,0u8],"utf-16")?=="a\0b"
+        assert try {let _=charset_text("a","utf-8\0ignore")?;false} catch {std.Malformed {..}=>true}
+    }
+}

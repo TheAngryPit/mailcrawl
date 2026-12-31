@@ -1,0 +1,105 @@
+namespace mailcrawl
+
+fn json_value(s:str) -> std.json.Value fails {std.Malformed} {
+    try {std.json.Value.parse(s)?} catch {_=>fail std.Malformed {at:0}}
+}
+
+fn escaped_unit(mut out:std.bytes.Bytes, n:u64) {
+    out.push_bytes("\\u")
+    out.push_hex(n,4,.Lower)
+}
+
+fn quote_json(mut out:std.bytes.Bytes,s:str) {
+    out.push_byte(34)
+    let i:u64=0
+    while i<s.len() {
+        let c=s.byte(i)
+        if c==34 || c==92 {out.push_byte(92);out.push_byte(c)}
+        else if c==8 {out.push_bytes("\\b")}
+        else if c==9 {out.push_bytes("\\t")}
+        else if c==10 {out.push_bytes("\\n")}
+        else if c==12 {out.push_bytes("\\f")}
+        else if c==13 {out.push_bytes("\\r")}
+        else if c>=32 && c<127 {out.push_byte(c)}
+        else {
+            let code=std.text.scalar_at(s,i).to_u64()
+            if code<=65535 {escaped_unit(mut out,code)}
+            else {
+                escaped_unit(mut out,55296+(code-65536)/1024)
+                escaped_unit(mut out,56320+(code-65536)%1024)
+            }
+        }
+        i=i+std.text.scalar_len(c)
+    }
+    out.push_byte(34)
+}
+
+fn format_value(mut out:std.bytes.Bytes,v:std.json.Value,compact:bool,ascii:bool) {
+    match v {
+        .Null => out.push_bytes("null"),
+        .Bool {value} => out.push_bytes(if value {"true"} else {"false"}),
+        .Number {value} => out.push_bytes(value.text),
+        .Str {value} => {if ascii {quote_json(mut out,value)} else {out.push_str(std.json.encode(value))}},
+        .List {items} => {
+            out.push_byte(91)
+            for i in 0..items.len() {
+                if i>0 {out.push_bytes(if compact {","} else {", "})}
+                format_value(mut out,items.get(i),compact,ascii)
+            }
+            out.push_byte(93)
+        },
+        .Object {keys, values} => {
+            let order=Vec.new<u64>()
+            for i in 0..keys.len() {order.push(i)}
+            std.sort.sort_by_key(mut order) {index=>keys.get(index).clone()}
+            out.push_byte(123)
+            for i in 0..order.len() {
+                if i>0 {out.push_bytes(if compact {","} else {", "})}
+                if ascii {quote_json(mut out,keys.get(order[i]))} else {out.push_str(std.json.encode(keys.get(order[i])))}
+                out.push_bytes(if compact {":"} else {": "})
+                format_value(mut out,values.get(order[i]),compact,ascii)
+            }
+            out.push_byte(125)
+        },
+    }
+}
+
+fn sorted_json(s:str) -> str fails {std.Malformed} {
+    let v=json_value(s)?
+    let out=std.bytes.Bytes.with_capacity(s.len())
+    format_value(mut out,v,false,true)
+    std.bytes.Bytes.into_str(move out)?
+}
+
+test "stable CLI JSON sorts object fields and encodes supplementary Unicode" {
+    assert sorted_json("{\"z\":[2,1.00,true,null],\"a\":{\"🐝\":\"ação\\n\"}}")?=="{\"a\": {\"\\ud83d\\udc1d\": \"a\\u00e7\\u00e3o\\n\"}, \"z\": [2, 1.00, true, null]}"
+}
+
+test "CLI JSON transfers expanded Unicode and rejects invalid documents" {
+    let input=std.bytes.Bytes.new()
+    let expected=std.bytes.Bytes.new()
+    input.push_str("{\"x\":\"")
+    expected.push_str("{\"x\": \"")
+    for _ in 0..2000 {
+        input.push_str("🐝")
+        expected.push_str("\\ud83d\\udc1d")
+    }
+    input.push_str("\"}")
+    expected.push_str("\"}")
+    assert sorted_json(input.to_str()?)?==expected.to_str()?
+    assert sorted_json("{}")?=="{}"
+    assert try {let _=sorted_json("{\"a\":[3,}")?;false} catch {std.Malformed {..}=>true}
+}
+
+fn canonical_json(s:str) -> str fails {std.Malformed} {
+    let v=json_value(s)?
+    let out=std.bytes.Bytes.with_capacity(s.len())
+    format_value(mut out,v,true,true)
+    out.to_str()?
+}
+
+fn utf8_json(v:std.json.Value,compact:bool) -> str fails {std.Malformed} {
+    let out=std.bytes.Bytes.new()
+    format_value(mut out,v,compact,false)
+    out.to_str()?
+}

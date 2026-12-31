@@ -1,0 +1,45 @@
+namespace mailcrawl
+
+test "PST compact arbitrary UTF-8 round trips and never expands beyond framing" {
+    verify.property(seed: 4431, trials: 1024) { mut t =>
+        let value=t.utf8(2048)
+        let raw=if t.bool() {value.clone()} else {std.text.join([value.clone(),value.clone(),value.clone()],"")}
+        let packed=pst_pack(raw) ?? return false
+        let decoded=pst_unpack(packed) ?? return false
+        decoded==raw && packed.len()<=raw.len()+5
+    }
+}
+
+test "PST compact malformed input either refuses or decodes within bounds" {
+    verify.property(seed: 4432, trials: 1024) { mut t =>
+        let bytes=std.bytes.Bytes.new()
+        bytes.push_str("PST1")
+        bytes.push_byte(if t.bool() {1u8} else {0u8})
+        bytes.push_bytes(t.bytes(512))
+        let value:Option<str>=try pst_unpack(bytes.view_of())
+        if value is .Some(raw) {raw.len()<=16777216} else {true}
+    }
+}
+
+priv struct PstDelivery {}
+
+impl verify.Model<u64,u64> for PstDelivery {
+    fn init(_m:Self,mut out:Vec<u64>) {out.push(0)}
+    fn actions(_m:Self,_s:u64,mut out:Vec<u64>) {
+        for bit in 0..5 {out.push(1u64 << bit)}
+    }
+    fn step(_m:Self,s:u64,action:u64) -> Option<u64> {.Some(s ^ action)}
+    fn check(_m:Self,s:u64,mut broken:Vec<verify.FailureId>) {
+        let size=if (s & 1)==0 {7u64} else {6u64}
+        let hash=if (s & 2)==0 {"expected"} else {"other"}
+        let written=if (s & 4)==0 {7u64} else {8u64}
+        let allowed=pst_ready(7,"expected",size,hash,written,(s & 8)==0,(s & 16)==0)
+        if allowed!=(s==0) {broken.push(verify.FailureId.invariant("attachment",.Custom("bad publication decision")))}
+    }
+}
+
+test "PST compact delivery requires all five checks" {
+    let model=verify.spec<PstDelivery,u64,u64>(PstDelivery {})
+    let space=model.explore(.{})
+    assert space.is_exhausted() && space.states_len()==32 && space.generated_edges()==160
+}

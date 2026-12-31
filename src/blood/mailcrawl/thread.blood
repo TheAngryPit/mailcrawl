@@ -1,0 +1,134 @@
+namespace mailcrawl
+
+@derive(std.Json)
+struct NamedHeader {name:str, value:str}
+@derive(std.Json)
+struct NamedFile {name:str, mime:str}
+@derive(std.Json)
+struct ReadMail {
+    mid:str, sent:str, rfc_date:str, iso:str, history:str, body:str, rfc:str, reply:str,
+    sender:str, recipient:str, cc:str, reply_to:str, subject:str, mine:i64, current:i64,
+    door:str, files:Vec<NamedFile>, labels:Vec<str>, headers:Vec<NamedHeader>
+}
+
+fn read_message_sql() -> str {
+    std.text.join([
+        "SELECT json_object(",
+        "'mid',m.gmail_message_id,'sent',coalesce(cast(m.internal_date*1000 as text),''),",
+        "'rfc_date',coalesce(substr('SunMonTueWedThuFriSat',1+3*strftime('%w',m.internal_date,'unixepoch'),3)||strftime(', %d ',m.internal_date,'unixepoch')||substr('JanFebMarAprMayJunJulAugSepOctNovDec',1+3*(strftime('%m',m.internal_date,'unixepoch')-1),3)||strftime(' %Y %H:%M:%S +0000',m.internal_date,'unixepoch'),''),",
+        "'iso',coalesce(strftime('%Y-%m-%dT%H:%M:%S.000Z',m.internal_date,'unixepoch'),''),",
+        "'history',coalesce(cast(m.gmail_history_id as text),''),'body',CASE WHEN typeof(coalesce(m.body_text_raw,m.body_text,''))='text' THEN '' ELSE coalesce(m.body_text_raw,m.body_text,'') END,",
+        "'rfc',coalesce(m.rfc822_message_id,''),'reply',coalesce(m.in_reply_to,''),",
+        "'sender',coalesce(m.from_hdr,''),'recipient',coalesce(m.to_hdr,''),'cc',coalesce(m.cc_hdr,''),",
+        "'reply_to',coalesce(m.reply_to_hdr,''),'subject',coalesce(m.subject,''),'mine',coalesce(m.is_from_me,0),",
+        "'current',m.text_rule IS 1,'door',coalesce(m.door,''),",
+        "'files',json((SELECT json_group_array(json_object('name',filename,'mime',coalesce(nullif(mime_type,''),'application/octet-stream')) ORDER BY att_pk) FROM attachments WHERE msg_pk=m.msg_pk AND filename<>'')),",
+        "'labels',json((SELECT json_group_array(ml.gmail_label_id ORDER BY ml.rowid) FROM message_labels ml JOIN labels l USING(account_id,gmail_label_id) WHERE ml.msg_pk=m.msg_pk AND l.gmail_label_id NOT LIKE 'pseudo:%')),",
+        "'headers',json((SELECT json_group_array(json_object('name',CASE name WHEN 'list-unsubscribe' THEN 'List-Unsubscribe' WHEN 'list-id' THEN 'List-Id' WHEN 'precedence' THEN 'Precedence' WHEN 'auto-submitted' THEN 'Auto-Submitted' ELSE 'References' END,'value',coalesce(value,'')) ORDER BY name) FROM headers WHERE msg_pk=m.msg_pk AND name IN ('list-unsubscribe','list-id','precedence','auto-submitted','references')))",
+        ") , coalesce(m.body_text_raw,m.body_text,'') FROM messages m WHERE m.thread_pk=? ORDER BY m.internal_date,m.gmail_message_id"
+    ],"")
+}
+
+fn thread_identity_sql() -> str {
+    std.text.join([
+        "SELECT json_object('pk',cast(t.thread_pk as text),'history',coalesce(cast(t.change_seq as text),'')) ",
+        "FROM accounts CROSS JOIN threads t USING(account_id) WHERE t.gmail_thread_id=? ",
+        "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.thread_pk=t.thread_pk AND m.account_id IS NOT t.account_id)"
+    ],"")
+}
+
+fn load_thread(mut db:Connection,tid:str,only_export:bool) -> (str,Vec<ReadMail>) needs {SQLite,std.Unsafe} fails {Failure,SqlError,std.Malformed} {
+    let identity=sql(mut db,thread_identity_sql(),[tid.clone()])?
+    if identity=="" {fail invalid("thread not found")}
+    let key=json_value(identity)?
+    let pk=json_text(key,"pk")
+    let items=Vec.new<ReadMail>()
+    let malformed=false
+    let refusal:Option<Failure>=.None
+    mailcrawl.rows.read(mut db,read_message_sql(),pk) {rows,_=>
+        while rows.next()? {
+            let raw=rows.text(0)?
+            let body=rows.text(1)?
+            if malformed || refusal.is_some() {continue}
+            let parsed:Option<ReadMail>=try { .Some(std.json.decode<ReadMail>(raw)?) } catch {std.json.Bad {..}=>.None}
+            let .Some(msg)=parsed else {malformed=true;continue}
+            msg.body=move body
+            if only_export && msg.door!="owner-export" {
+                refusal=.Some(invalid("selected thread contains mail outside the owner export"))
+            } else if msg.iso=="" || msg.sent=="" {
+                refusal=.Some(invalid(std.text.join(["message ",msg.mid.clone()," has no time"],"")))
+            } else {items.push(move msg)}
+        }
+    }?
+    if malformed {fail std.Malformed {at:0}}
+    if refusal is .Some(e) {fail e}
+    (json_text(key,"history"),move items)
+}
+
+fn included(items:[str],name:str) -> bool {
+    for s in items {if s==name {return true}}
+    false
+}
+
+fn add_header(mut headers:Vec<NamedHeader>,key:str,text:str) {
+    if text!="" {headers.push(NamedHeader {name:key.clone(),value:text.clone()})}
+}
+
+fn as_gmail(tid:str,msg:ReadMail) -> str {
+    let headers=Vec.new<NamedHeader>()
+    add_header(mut headers,"Date",msg.rfc_date)
+    add_header(mut headers,"From",msg.sender)
+    add_header(mut headers,"To",msg.recipient)
+    add_header(mut headers,"Cc",msg.cc)
+    add_header(mut headers,"Reply-To",msg.reply_to)
+    add_header(mut headers,"Subject",msg.subject)
+    add_header(mut headers,"Message-ID",msg.rfc)
+    add_header(mut headers,"In-Reply-To",msg.reply)
+    for h in msg.headers {headers.push(h.clone())}
+    let parts=Vec.new<str>()
+    parts.push(std.text.join(["{\"partId\":\"0\",\"mimeType\":\"text/plain\",\"filename\":\"\",\"headers\":[{\"name\":\"Content-Type\",\"value\":\"text/plain; charset=\\\"utf-8\\\"\"}],\"body\":{\"size\":",dec(msg.body.len()),",\"data\":\"",std.enc.base64_str(msg.body,.Url),"\"}}"],""))
+    for file in msg.files {
+        parts.push(std.text.join(["{\"partId\":\"",dec(parts.len()),"\",\"mimeType\":",std.json.encode(file.mime),",\"filename\":",std.json.encode(file.name),",\"headers\":[],\"body\":{\"size\":0}}"],""))
+    }
+    let history=if msg.history=="" {""} else {append_suffix(",\"historyId\":",std.json.encode(msg.history))}
+    std.text.join(["{\"id\":",std.json.encode(msg.mid),",\"threadId\":",std.json.encode(tid),",\"labelIds\":",std.json.encode(msg.labels),",\"internalDate\":",std.json.encode(msg.sent),",\"payload\":{\"partId\":\"\",\"mimeType\":\"multipart/mixed\",\"filename\":\"\",\"headers\":",std.json.encode(headers),",\"body\":{\"size\":0},\"parts\":[",std.text.join(parts,","),"]}",history,"}"],"")
+}
+struct ThreadView {data:str,older:u64=0}
+fn render_thread(mut db:Connection,tid:str,format:str,owner:str) -> ThreadView needs {SQLite,std.Unsafe} fails {Failure,SqlError,std.Malformed} {
+    let (change,items)=load_thread(mut db,tid,format=="gmail-owner-export")?
+    thread_view(tid,format,owner,change,items)?
+}
+
+fn thread_view(tid:str,format:str,owner:str,change:str,items:[ReadMail]) -> ThreadView fails {Failure,std.Malformed} {
+    let n:u64=0
+    let refs=Map.new<str,str>()
+    for msg in items {
+        if included(msg.labels,"DRAFT") {continue}
+        if msg.current==0 {n=n+1}
+        let rfc=trim_spaces(msg.rfc)
+        if rfc!="" {refs.insert(move rfc,msg.mid.clone())}
+    }
+    let parts=Vec.new<str>()
+    if format=="rows" {
+        if owner=="" {fail invalid("account is not initialized")}
+        let patterns=read_patterns()?
+        let account=std.text.lower(trim_spaces(owner))
+        for msg in items {
+            if !included(msg.labels,"DRAFT") {parts.push(knowledge_row(msg,patterns,tid,account,refs))}
+        }
+        return ThreadView {data:std.text.join(parts,"\n"),older:n}
+    }
+    for msg in items {parts.push(as_gmail(tid,msg))}
+    let history=if change=="" {""} else {append_suffix(",\"historyId\":",std.json.encode(change))}
+    ThreadView {data:std.text.join(["{\"id\":",std.json.encode(tid),",\"messages\":[",std.text.join(parts,","),"]",history,"}"],""),older:n}
+}
+
+fn older_text(older:u64,tid:str) -> str {
+    let safe=std.bytes.Bytes.new()
+    for i in 0..tid.len() {
+        let c=tid.byte(i)
+        if c>=32 && c<127 {safe.push_byte(c)} else {safe.push_byte(63)}
+    }
+    std.text.join(["warning: ",dec(older)," message(s) in thread ",safe.to_str() ?? "unknown",
+        " were stored by an older text rule, so a quote in them may be credited to their sender. They refresh only when the source that stored them brings them in again: a Takeout reimport for messages stored from Takeout, or a gog export or `mailcrawl fetch` with the same message bytes for messages stored from either of those. A Takeout import does not refresh a message a gog export or a fetch stored, and a copy whose bytes differ refreshes nothing."],"")
+}

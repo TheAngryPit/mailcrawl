@@ -1,0 +1,65 @@
+namespace mailcrawl
+
+@derive(std.Json)
+struct Reassessment {
+    applied:bool,csv:str,ok:bool=true,source_detail:str="time",
+    changed:u64=0,skipped_human:u64=0,skipped_review:u64=0,unchanged:u64=0
+}
+
+priv fn assess_existing(mut db:Connection,row:DecisionRow,now:i64,policy:TimePolicy,mut report:Reassessment,mut out:std.bytes.Bytes)
+    needs {SQLite,std.Unsafe,Unicode} fails {Failure,SqlError,std.Malformed} {
+    let c=row.current
+    let d=c.clone()
+    let skipped=""
+    let reason=""
+    let changed=false
+    if c.origin=="human" {skipped="human";report.skipped_human=report.skipped_human+1}
+    else if revive_holds(mut db,row)? {skipped="revive"}
+    else if c.next_state=="needs_review" {skipped="needs_review";report.skipped_review=report.skipped_review+1}
+    else if !contains_word("rule knn model",c.origin) {skipped="origin"}
+    else {
+        let facts=thread_time(mut db,row.pk,now)?
+        if apply_time(mut d,facts,now,policy)? {
+            reason=std.text.join(time_reasons(d),"|")
+            changed=d.next_state!=c.next_state || d.lane!=c.lane || optional_number(d.review_date)!=optional_number(c.review_date)
+        } else {d=c.clone()}
+        if changed {
+            report.changed=report.changed+1
+            if report.applied {
+                if d.next_state=="waiting" && d.review_date is .None {d.review_date=.Some(now)}
+                if d.rule_id=="harness" {d.rule_id="time"}
+                d.source_detail="time"
+                let _=store_decision(mut db,row,d,now)?
+            }
+        } else {report.unchanged=report.unchanged+1}
+    }
+    csv_row(mut out,[row.tid.clone(),c.origin.clone(),c.next_state.clone(),c.lane.clone(),
+        d.next_state.clone(),d.lane.clone(),bit_value(changed),skipped,reason,revive_kind(c)])
+}
+
+fn reevaluate(mut db:Connection,a:Args,now:i64,policy:TimePolicy) -> str
+    needs {SQLite,std.Unsafe,Unicode,Publish,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.Malformed,std.sys.IoError} {
+    let path=get(a,"csv")
+    if path=="" {fail invalid("reevaluate needs a csv path")}
+    prepare_export(path)?
+    let apply=has(a,"apply")
+    let report=Reassessment {applied:apply,csv:path.clone()}
+    let out=std.bytes.Bytes.new()
+    out.push_str("gmail_thread_id,origin,state,lane,next_state,next_lane,changed,skipped,reason,kind\n")
+    if SQLite.autocommit(db.db)!=0 {exec(mut db,if apply {"BEGIN IMMEDIATE"} else {"BEGIN"},[])?}
+    errdefer rollback(mut db)
+    let stmt=append_suffix(decisions_select(),"WHERE d.decision_id IS NOT NULL AND t.thread_pk>CAST(? AS INTEGER) ORDER BY t.thread_pk LIMIT 256")
+    let after="0"
+    while true {
+        let rows=query(mut db,stmt,[after.clone()])?
+        for raw in rows {
+            let item=read_decision_row(raw)?
+            assess_existing(mut db,item,now,policy,mut report,mut out)?
+            after=item.pk.clone()
+        }
+        if rows.len()<256 {break}
+    }
+    write_private(path,out.view_of(),true)?
+    exec(mut db,"COMMIT",[])?
+    std.json.encode(report)
+}

@@ -1,0 +1,43 @@
+namespace mailcrawl
+
+test "malformed encoded filenames keep literal percent bytes" {
+    provide {Unicode} {
+        assert extended("utf-8''a%GG")?=="a%GG"
+        assert extended("utf-8''a%蜂")?=="a%蜂"
+        assert extended("utf-8''a%")?=="a%"
+        assert extended("utf-8''a%%20b")?=="a% b"
+    }
+}
+
+test "MIME alone recovers non-alphabet characters and missing padding" {
+    for s in ["aGVsbG8=","aGVs\nbG8","!aG VsbG8=?","aG!Vs\r\nbG8==","aGVsbG8=discarded"] {
+        let v=std.bytes.Bytes.new()
+        transfer(s,"base64",mut v)?
+        assert v.to_str()?=="hello"
+    }
+    let odd=std.bytes.Bytes.new()
+    transfer("aGVs\nb","base64",mut odd)?
+    assert odd.to_str()?=="aGVsb"
+    let raw=std.bytes.Bytes.new()
+    assert try {decode("!aG VsbG8=",mut raw)?;false} catch {std.Malformed {..}=>true}
+}
+
+test "a missing multipart terminator preserves the final attachment" {
+    provide {Unicode} {
+        let v=Limits {payload:std.bytes.Bytes.new()}
+        let m=read_mime("Content-Type: multipart/mixed; boundary=a\r\nMessage-ID: <b@example.com>\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nbody\r\n--a\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=test.txt\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n","",false,mut v)?
+        assert m.has_body && m.body=="body" && m.files.len()==1
+        assert v.payload.to_str()?=="hello"
+    }
+}
+test "HTML character references honor legacy spellings, unknown tokens and invalid numeric codes" {
+    assert basic_html("&eacute; &Alpha; &trade; &rarr; &NotEqualTilde; &aacute; &#x1F41D; &frasl; &unknown;")?=="é Α ™ → ≂̸ á 🐝 ⁄ &unknown;"
+    assert basic_html("&#128; &#0; &amp &notit; &lt; &amp;lt; &#55301; &#x110000;")?=="€ � & ¬it; < &lt; � �"
+}
+
+test "HTML scanning preserves comparisons, literal script data and quotes" {
+    assert basic_html("<p>1 < 2 && 2 > 0.</p><img alt=\"&lt;\"/>")?=="1 < 2 && 2 > 0."
+    assert basic_html("first<div><blockquote>    first &gt;<blockquote>second</blockquote>third</blockquote>last</div>")?=="first\n\n> first >\n> > second\n> third\nlast"
+    assert basic_html("<p>intro</p><script>1<2 &lt; 4</script><div>after</div>")?=="intro1<2 &lt; 4\nafter"
+    assert basic_html("<p>abc <!-- this is a comment")?=="abc"
+}

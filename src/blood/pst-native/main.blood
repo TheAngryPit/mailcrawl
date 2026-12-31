@@ -1,0 +1,563 @@
+namespace pst_native
+extern service Native {
+    fn open(@ptr path:[u8], flags:i32) -> i32 = "open"
+    fn link(@ptr source:[u8], @ptr target:[u8]) -> i32 = "link"
+    fn read(fd:i32, @ptr mut data:[u8], size:u64) -> i64 = "read"
+    fn write(fd:i32, @ptr data:[u8], size:u64) -> i64 = "write"
+    fn mkstemp(@ptr mut path:[u8]) -> i32 = "mkstemp"
+    fn unlink(@ptr path:[u8]) -> i32 = "unlink"
+    fn seek(fd:i32, offset:i64, whence:i32) -> i64 = "lseek"
+    fn close(fd:i32) -> i32 = "close"
+    fn init(@ptr mut file:[u64], error:u64) -> i32 = "libpff_file_initialize"
+    fn file_open(file:u64, @ptr path:[u8], flags:i32, error:u64) -> i32 = "libpff_file_open"
+    fn file_close(file:u64, error:u64) -> i32 = "libpff_file_close"
+    fn file_free(@ptr mut file:[u64], error:u64) -> i32 = "libpff_file_free"
+    fn root(file:u64, @ptr mut out:[u64], error:u64) -> i32 = "libpff_file_get_root_folder"
+    fn item_free(@ptr mut item:[u64], error:u64) -> i32 = "libpff_item_free"
+    fn id(item:u64, @ptr mut out:[u32], error:u64) -> i32 = "libpff_item_get_identifier"
+    fn folders(item:u64, @ptr mut out:[i32], error:u64) -> i32 = "libpff_folder_get_number_of_sub_folders"
+    fn messages(item:u64, @ptr mut out:[i32], error:u64) -> i32 = "libpff_folder_get_number_of_sub_messages"
+    fn subfolder(item:u64, i:i32, @ptr mut out:[u64], error:u64) -> i32 = "libpff_folder_get_sub_folder"
+    fn submessage(item:u64, i:i32, @ptr mut out:[u64], error:u64) -> i32 = "libpff_folder_get_sub_message"
+    fn recipients(item:u64, @ptr mut out:[u64], error:u64) -> i32 = "libpff_message_get_recipients"
+    fn record_sets(item:u64, @ptr mut out:[i32], error:u64) -> i32 = "libpff_item_get_number_of_record_sets"
+    fn parts(item:u64, @ptr mut out:[i32], error:u64) -> i32 = "libpff_message_get_number_of_attachments"
+    fn part(item:u64, i:i32, @ptr mut out:[u64], error:u64) -> i32 = "libpff_message_get_attachment"
+    fn method(item:u64, set:i32, key:u32, @ptr mut out:[u32], flags:u8, error:u64) -> i32 = "libpff_item_get_entry_value_32bit"
+    fn record_set(item:u64, i:i32, @ptr mut out:[u64], error:u64) -> i32 = "libpff_item_get_record_set_by_index"
+    fn set_free(@ptr mut item:[u64], error:u64) -> i32 = "libpff_record_set_free"
+    fn entry(set:u64, key:u32, typ:u32, @ptr mut out:[u64], flags:u8, error:u64) -> i32 = "libpff_record_set_get_entry_by_type"
+    fn entry_free(@ptr mut item:[u64], error:u64) -> i32 = "libpff_record_entry_free"
+    fn entry_type(item:u64, @ptr mut out:[u32], error:u64) -> i32 = "libpff_record_entry_get_value_type"
+    fn kind(item:u64, @ptr mut out:[i32], error:u64) -> i32 = "libpff_attachment_get_type"
+    fn size(item:u64, @ptr mut out:[u64], error:u64) -> i32 = "libpff_attachment_get_data_size"
+    fn data(item:u64, @ptr mut out:[u8], size:u64, error:u64) -> i64 = "libpff_attachment_data_read_buffer"
+    fn embedded(item:u64, @ptr mut out:[u64], error:u64) -> i32 = "libpff_attachment_get_item"
+    fn subject_size(item:u64, key:u32, @ptr mut out:[u64], error:u64) -> i32 = "libpff_message_get_entry_value_utf8_string_size"
+    fn subject(item:u64, key:u32, @ptr mut out:[u8], size:u64, error:u64) -> i32 = "libpff_message_get_entry_value_utf8_string"
+    fn folder_name_size(item:u64, @ptr mut out:[u64], error:u64) -> i32 = "libpff_folder_get_utf8_name_size"
+    fn folder_name(item:u64, @ptr mut out:[u8], size:u64, error:u64) -> i32 = "libpff_folder_get_utf8_name"
+    fn binary_size(item:u64, set:i32, key:u32, @ptr mut out:[u64], flags:u8, error:u64) -> i32 = "libpff_item_get_entry_value_binary_data_size"
+    fn binary(item:u64, set:i32, key:u32, @ptr mut out:[u8], size:u64, flags:u8, error:u64) -> i32 = "libpff_item_get_entry_value_binary_data"
+    fn html_size(item:u64, @ptr mut out:[u64], error:u64) -> i32 = "libpff_message_get_html_body_size"
+    fn html(item:u64, @ptr mut out:[u8], size:u64, error:u64) -> i32 = "libpff_message_get_html_body"
+    fn rtf_size(item:u64, @ptr mut out:[u64], error:u64) -> i32 = "libpff_message_get_rtf_body_size"
+    fn rtf(item:u64, @ptr mut out:[u8], size:u64, error:u64) -> i32 = "libpff_message_get_rtf_body"
+    fn delivery(item:u64, @ptr mut out:[u64], error:u64) -> i32 = "libpff_message_get_delivery_time"
+    fn att_string_size(item:u64, set:i32, key:u32, @ptr mut out:[u64], flags:u8, error:u64) -> i32 = "libpff_item_get_entry_value_utf8_string_size"
+    fn att_string(item:u64, set:i32, key:u32, @ptr mut out:[u8], size:u64, flags:u8, error:u64) -> i32 = "libpff_item_get_entry_value_utf8_string"
+    fn body_size(item:u64, @ptr mut out:[u64], error:u64) -> i32 = "libpff_message_get_plain_text_body_size"
+    fn body(item:u64, @ptr mut out:[u8], size:u64, error:u64) -> i32 = "libpff_message_get_plain_text_body"
+}
+@derive(Copy)
+struct Failed {}
+fn need(ok:bool) fails {Failed} { if !ok { fail Failed {} } }
+fn cbytes(s:str) -> Vec<u8> { let b=std.bytes.of_str(s); b.push(0); b }
+fn write_all(fd:i32,data:[u8]) needs {Native} fails {Failed} {
+    let offset:u64=0
+    while offset<data.len() {
+        let n=Native.write(fd,data[offset..],data.len()-offset)
+        need(n>0 && n.to_u64()<=data.len()-offset)?
+        offset+=n.to_u64()
+    }
+}
+fn snapshot(fd:i32,scratch:str,stream:bool) -> (i32,str) needs {Native} fails {Failed} {
+    let name=cbytes("$scratch/pst-native.XXXXXXXX")
+    let target=Native.mkstemp(mut name)
+    need(target>=0)?
+    if Native.unlink(name)!=0 {let _=Native.close(target); fail Failed {}}
+    let result=try {
+        let hash=std.crypto.Sha256.new()
+        let block=Vec.filled(65536,0u8)
+        let total:u64=0
+        while true {
+            let n=Native.read(fd,mut block,65536)
+            need(n>=0 && n<=65536)?
+            if n==0 {break}
+            total+=n.to_u64()
+            need(total<=if stream {1073741824u64} else {40000000u64})?
+            let bytes=block.view_of()[0..n.to_u64()]
+            hash.update(bytes)
+            write_all(target,bytes)?
+        }
+        std.enc.hex_32(hash.finish())
+    }
+    let digest=match result {.Ok(value) => value, .Err(_) => {let _=Native.close(target); fail Failed {}}}
+    let allowed=digest=="bf5c90abb584ac154fae47c40acc4d01cafa7af74ce8bf147c2402073733157d" ||
+         digest=="4a2b1c87b7db2455370e8c253e41f00f54014f9f942e8fea0d4387e6e58abb4d" ||
+         digest=="fb1777b0311e6cc0286f7c40adae22ebb6649703726d73a740751b553a964291" ||
+         digest=="fcc2f84ae1c83502d50403854f4af9abdb8d3285d19811aaae72b7e579b8f5ca" ||
+         digest=="fd9671b07c497c6aa9b81463be08013c6c6d7dc63c2f72a4356e526d9986602e" ||
+         digest=="764a1bbc4bc99610600a25b51b6b1879f4959e5886c0439b11eb8ec97631be8c" ||
+         digest=="bb17237c82c944d0eee882cf3e809040645f3061b3f9223259a9460b7d58a95e" ||
+         digest=="f6dd36bba7943fcf8d6c68efcf2444712e08c28c6bac82f7ecad376714cdc349" ||
+         digest=="264157cf5ef3fdd2d1d7e6865b14e35962deb10f7a1431fe2e13b5eca5a061d8" ||
+         digest=="00e8f0c38f5fd6a712fcbbb772a0d05dcdd299407cafaa5fa50962091e74f0e0" ||
+         digest=="35068e76fe0a512ab7e0311f594f85722363d1855a96970f7a5efacf221ec87f" ||
+         digest=="593698c60a5f0db6ec9af0a4c28ece11cfd3ccf725f9169758c3a07c45ffe0f7" ||
+         digest=="f962fb63113761cce39b2060c5202f47aa30ceffc925d6e260cdb9326dca1c7c" ||
+         digest=="37adc4826e4c8a7ea0b44397b8bb5abf8d5137acaa1e474810090b9db50201a4" ||
+         digest=="302799761bdf4fc918375044d12d4fdd94186584516a8d873ccfbb8a37155991" ||
+         digest=="d2873f4b60eac80d762f4ab16e5848c1ae0b8cc11b74de51754d418d670af6cc" ||
+         digest=="b53c90c042ce071258d94d9d389fe50c3238f4ae2369124ce2d1c9524c0b7f79" ||
+         digest=="56d4381af478909a94b81b5f5c497bd46b925ba059cea6c078e4e31b517fe69e" ||
+         digest=="d9ba0716a6c315360882778e33a4a57c2f6cd6cda1a4e20d202170185e124565" ||
+         digest=="48cd50a3a0ab6622d3d0841e3e1a7070ff7903ac50bd728b221f1f5d1e4d2d15" ||
+         digest=="2f382db086861eafd6b619282749ce8322d2eb07525cb331eec4e3224ec65c28" ||
+         digest=="a86281b69a337fc35dfb0308ea945db6cb86f3124da02a08947a67e2838af725" ||
+         digest=="1b65f60eadcfe29a1a98261b6bbbaf12b6cf1d34e58dd37ca2f475010ae46703" ||
+         digest=="07b14679cd716f7a9378ccb914d06e016d469f0b3070a883460ff73bb31dcc88" ||
+         digest=="e1d0847d69279ae2b57a0af8beafc88204dd9c2981257230bbd7bbb8d41ea6fc" ||
+         digest=="a9dd19df908c2ddfd6fa0a9eed8da259af4a9739aeaa330561687219ffd00a7a" ||
+         digest=="ca42c574475aff22edaec848bbe7bb385bd291bab776b78f8aca7ebc6c7378f9" ||
+         digest=="e0dad09888fedd4e5e94ec854618d8d31292460118d356aed351ae69887597cd" ||
+         digest=="5a9a92fed97fe240f61d42cf397155ca2e768985805a2b0f7a4e12a56a73584b" ||
+         digest=="0c2a68006c64c448edfb51172bcc59fae3a11e12857cfadc56c0bded6c025510" ||
+         digest=="b6b5275afb37d278b16917b498962c90e85d4f320bc31503e022a2b395715e54" ||
+         digest=="e912b64e6eb0c82c3791eaf0d979233881b7a6a540e63fe3f4c306102cc8efbc" ||
+         digest=="98a3c29fee88bd2eedc5e655b6e99184115b7ef8f6d48556a2e520415be28c35" ||
+         digest=="fae9114f910e449ca6ec8f75847655bd7dc573dbee9e322d6da81112a196bc81" ||
+         digest=="418348e4f66e12103e42c35718fa8d0eddbcd98c0a3c7cf98803e19a13de395c" ||
+         digest=="b7bb0b51b6805867a1dec8e8a6bee95ff38b32a97350091557f23c3233147da0" ||
+         digest=="9f5c662599fd69d4a3085cbc7163694efc4d553b50861511b7407cbd12acfe28" ||
+         digest=="9b12efe804ce25a7a6712e9235a344dc79da5a8376ba51e97d6094c048802d66" ||
+         digest=="12cb10acdad888c221fbf1716fe37594d9f47eea0dc6fb636da2b505a13a0813" ||
+         digest=="5feddaa3c98875b9d128995071b3b299c2861b316543bb45e35c6a6385f8e15f" ||
+         digest=="909c850d2853efda73df4e6f0542b7a13760e67f5c1c153b7ce561bacb13646d" ||
+         digest=="59d59036d367a1886193fc3ffb9e28bde08a80db592257abc9227d609050ecf1" ||
+         digest=="10c839db8bc95f04699437ebbd28e463ed979ac939d7aa07fb9f0a7ccc0743b0" ||
+         digest=="4185c3b6913966f6207b6b772c83d09f99a7e6d6a7f29ef7cd42c069c17fd588" ||
+         digest=="c8cb872b681c79bcdb00d81cb3a2ad98ad60be2f4382c72dae4f3c9549941abc" ||
+         digest=="801bab7dd81398a643fdfd8592e7e68eef5f846d982cfa7025cdfa4f1f911934" ||
+         digest=="b72efebedd8cc039b727af1fd14aa7eb1120419a6c7af520117d9f9c11990a90" ||
+         (stream && (digest=="104c2fbefaf35f4bf4010184299fa073435a595e86eb54bce897d20c433a5342" ||
+                     digest=="07bd4483e84ffcd434989002da929e89c55df3279cf8bc7359b3cc470a2e5fd9" ||
+                     digest=="9b6c15df6e46275156484a134a005143e5775d7094e8bd3190435dda022e6645" ||
+                     digest=="f58f670ac99e7735a8389c5474d534c04bbb4d3f18512522bfda018e23a09da6" ||
+                     digest=="661f13a4dc742c067e279db4b750dee7595e40c23a68426b4f48e5943cde9ddd"))
+    if !allowed {let _=Native.close(target); fail Failed {}}
+    if Native.seek(target,0,0)!=0 {let _=Native.close(target); fail Failed {}}
+    (target,digest)
+}
+fn field(item:u64,body:bool) -> str needs {Native} fails {Failed} {
+    let n=[0u64;1]
+    let rc=if body {Native.body_size(item,mut n,0)} else {Native.subject_size(item,0x37,mut n,0)}
+    if rc==0 {return "null"}
+    need(rc==1 && n[0]>0 && n[0]<=8388608)?
+    let b=Vec.filled(n[0],0u8)
+    let r=if body {Native.body(item,mut b,n[0],0)} else {Native.subject(item,0x37,mut b,n[0],0)}
+    need(r==1 && b[n[0]-1]==0)?
+    let t=std.text.from_utf8_slice(b.view_of()[0..n[0]-1]) ?? fail Failed {}
+    need(!t.contains("\0"))?
+    std.json.encode(t)
+}
+fn identifier(item:u64) -> u32 needs {Native} fails {Failed} {
+    let out=[0u32;1]
+    need(Native.id(item,mut out,0)==1 && out[0]!=0)?
+    out[0]
+}
+fn message(item:u64,folder:u32,parent:u32,slot:i32,depth:u32,mut out:str) needs {Native} fails {Failed} {
+    need(depth<=8)?
+    let id=identifier(item)?
+    let count=[0i32;1]
+    need(Native.parts(item,mut count,0)==1 && count[0]>=0 && count[0]<=1024)?
+    let subject=field(item,false)?
+    let body=field(item,true)?
+    out.push("message $folder $id parent_attachment=$parent slot=$slot attachments=${count[0]} subject=$subject body=$body\n")
+    let i:i32=0
+    while i<count[0] {
+        let p=[0u64;1]
+        need(Native.part(item,i,mut p,0)==1 && p[0]!=0)?
+        let result=try {part(p[0],folder,id,depth,mut out)?}
+        let freed=Native.item_free(mut p,0)
+        need(freed==1)?
+        result?
+        i+=1
+    }
+}
+fn is_ole_object(item:u64) -> bool needs {Native} fails {Failed} {
+    let set=[0u64;1]
+    need(Native.record_set(item,0,mut set,0)==1 && set[0]!=0)?
+    let result=try {
+        let entry=[0u64;1]
+        need(Native.entry(set[0],0x3701,0,mut entry,1,0)==1 && entry[0]!=0)?
+        let typ=[0u32;1]
+        let rc=Native.entry_type(entry[0],mut typ,0)
+        let freed=Native.entry_free(mut entry,0)
+        need(rc==1 && freed==1)?
+        typ[0]==0x000d
+    }
+    let freed=Native.set_free(mut set,0)
+    need(freed==1)?
+    result?
+}
+fn attachment_bytes(item:u64,method:u32,limit:u64) -> Vec<u8> needs {Native} fails {Failed} {
+    let size=[0u64;1]
+    need(Native.size(item,mut size,0)==1 && size[0]<=limit)?
+    if size[0]==0 {
+        // libpff can also report zero for a corrupt nonempty subnode.
+        let declared=[0u32;1]
+        need(method==1 && Native.method(item,0,0x0e20,mut declared,0,0)==1 && declared[0]==0)?
+        return Vec.new<u8>()
+    }
+    let data=Vec.filled(size[0],0u8)
+    need(Native.data(item,mut data,size[0],0)==size[0].to_i64())?
+    move data
+}
+fn part(item:u64,folder:u32,mid:u32,depth:u32,mut out:str) needs {Native} fails {Failed} {
+    let id=identifier(item)?
+    let method=[0u32;1]
+    let kind=[0i32;1]
+    need(Native.method(item,0,0x3705,mut method,0,0)==1)?
+    if method[0]==1 || method[0]==5 || method[0]==6 {need(Native.kind(item,mut kind,0)==1)?}
+    if (method[0]==1 || (method[0]==6 && is_ole_object(item)?)) && kind[0]==100 {
+        let data=attachment_bytes(item,method[0],33554432)?
+        let hash=std.enc.hex_32(std.crypto.sha256(data))
+        let payload=""
+        std.enc.push_base64(mut payload,data.view_of(),data.len(),.Standard)
+        out.push("attachment $folder $mid $id method=${method[0]} size=${data.len()} sha256=$hash payload_base64=$payload\n")
+    } else if method[0]==2 || method[0]==3 || method[0]==4 || method[0]==7 {
+        let long_path=property(item,0x370d,true)?
+        let reference_path=if long_path=="null" {property(item,0x3708,true)?} else {long_path}
+        out.push("attachment $folder $mid $id method=${method[0]} reference_path=$reference_path\n")
+    } else if method[0]==5 && kind[0]==105 {
+        out.push("attachment $folder $mid $id method=5 status=embedded_object_partial\n")
+        let nested=[0u64;1]
+        need(Native.embedded(item,mut nested,0)==1 && nested[0]!=0)?
+        let result=try {message(nested[0],folder,id,0,depth+1,mut out)?}
+        let freed=Native.item_free(mut nested,0)
+        need(freed==1)?
+        result?
+    } else {fail Failed {}}
+}
+fn folder(item:u64,parent:u32,depth:u32,mut total:u32,mut out:str) needs {Native} fails {Failed} {
+    total+=1
+    need(depth<=64 && total<=100000)?
+    let id=identifier(item)?
+    let folders=[0i32;1]
+    let messages=[0i32;1]
+    need(Native.folders(item,mut folders,0)==1 && folders[0]>=0 && folders[0]<=100000 && Native.messages(item,mut messages,0)==1 && messages[0]>=0 && messages[0]<=100000)?
+    out.push("folder $id parent=$parent messages=${messages[0]}\n")
+    let i:i32=0
+    while i<messages[0] {
+        let child=[0u64;1]
+        need(Native.submessage(item,i,mut child,0)==1 && child[0]!=0)?
+        let result=try {message(child[0],id,0,i,0,mut out)?}
+        let freed=Native.item_free(mut child,0)
+        need(freed==1)?
+        result?
+        i+=1
+    }
+    i=0
+    while i<folders[0] {
+        let child=[0u64;1]
+        need(Native.subfolder(item,i,mut child,0)==1 && child[0]!=0)?
+        let result=try {folder(child[0],id,depth+1,mut total,mut out)?}
+        let freed=Native.item_free(mut child,0)
+        need(freed==1)?
+        result?
+        i+=1
+    }
+}
+fn property_at(item:u64,key:u32,attachment:bool,set:i32) -> str needs {Native} fails {Failed} {
+    let n=[0u64;1]
+    let rc=if attachment {Native.att_string_size(item,set,key,mut n,0,0)} else {Native.subject_size(item,key,mut n,0)}
+    if rc==0 {return "null"}
+    need(rc==1 && n[0]>0 && n[0]<=8388608)?
+    let b=Vec.filled(n[0],0u8)
+    let rc=if attachment {Native.att_string(item,set,key,mut b,n[0],0,0)} else {Native.subject(item,key,mut b,n[0],0)}
+    need(rc==1 && b[n[0]-1]==0)?
+    let t=std.text.from_utf8_slice(b.view_of()[0..n[0]-1]) ?? fail Failed {}
+    need(!t.contains("\0"))?
+    std.json.encode(t)
+}
+fn property(item:u64,key:u32,attachment:bool) -> str needs {Native} fails {Failed} {
+    property_at(item,key,attachment,0)?
+}
+fn recipient_rows(item:u64) -> str needs {Native} fails {Failed} {
+    let rows=[0u64;1]
+    let rc=Native.recipients(item,mut rows,0)
+    if rc==0 {return "null"}
+    need(rc==1 && rows[0]!=0)?
+    let result=try {
+        let count=[0i32;1]
+        need(Native.record_sets(rows[0],mut count,0)==1 && count[0]>=0 && count[0]<=100000)?
+        let out=""
+        let i:i32=0
+        while i<count[0] {
+            let name=property_at(rows[0],0x3001,true,i)?
+            let address_type=property_at(rows[0],0x3002,true,i)?
+            let email=property_at(rows[0],0x3003,true,i)?
+            let smtp=property_at(rows[0],0x39fe,true,i)?
+            let typ=[0u32;1]
+            let rc=Native.method(rows[0],i,0x0c15,mut typ,0,0)
+            need(rc==0 || rc==1)?
+            let role=if rc==0 {"null"} else {"${typ[0]}"}
+            if i>0 {out.push(",")}
+            out.push("{\"type\":$role,\"name\":$name,\"address_type\":$address_type,\"email\":$email,\"smtp\":$smtp}")
+            i+=1
+        }
+        "[$out]"
+    }
+    let freed=Native.item_free(mut rows,0)
+    need(freed==1)?
+    result?
+}
+fn folder_name(item:u64) -> str needs {Native} fails {Failed} {
+    let n=[0u64;1]
+    let rc=Native.folder_name_size(item,mut n,0)
+    if rc==0 {return "null"}
+    need(rc==1 && n[0]>0 && n[0]<=8388608)?
+    let b=Vec.filled(n[0],0u8)
+    need(Native.folder_name(item,mut b,n[0],0)==1 && b[n[0]-1]==0)?
+    let t=std.text.from_utf8_slice(b.view_of()[0..n[0]-1]) ?? fail Failed {}
+    need(!t.contains("\0"))?
+    std.json.encode(t)
+}
+fn compressed_rtf(item:u64) -> str needs {Native} fails {Failed} {
+    let n=[0u64;1]
+    let rc=Native.binary_size(item,0,0x1009,mut n,0,0)
+    if rc==0 {return "null"}
+    need(rc==1 && n[0]>0 && n[0]<=8388608)?
+    let b=Vec.filled(n[0],0u8)
+    need(Native.binary(item,0,0x1009,mut b,n[0],0,0)==1)?
+    let payload=""
+    std.enc.push_base64(mut payload,b.view_of(),n[0],.Standard)
+    std.json.encode(payload)
+}
+fn little32(b:[u8],i:u64) -> u64 {
+    b[i].to_u64() + b[i+1].to_u64()*256 + b[i+2].to_u64()*65536 + b[i+3].to_u64()*16777216
+}
+fn mela(item:u64) -> str needs {Native} fails {Failed} {
+    let n=[0u64;1]
+    let rc=Native.binary_size(item,0,0x1009,mut n,0,0)
+    if rc==0 {return "null"}
+    need(rc==1 && n[0]>0 && n[0]<=8388608)?
+    let b=Vec.filled(n[0],0u8)
+    need(Native.binary(item,0,0x1009,mut b,n[0],0,0)==1)?
+    if n[0]<16 {return "null"}
+    if little32(b.view_of(),8)!=0x414c454d || little32(b.view_of(),0)+4!=n[0] || little32(b.view_of(),4)!=n[0]-16 || little32(b.view_of(),12)!=0 {return "null"}
+    let payload=""
+    std.enc.push_base64(mut payload,b.view_of()[16..n[0]],n[0]-16,.Standard)
+    std.json.encode(payload)
+}
+fn rich(item:u64,html:bool) -> str needs {Native} fails {Failed} {
+    let n=[0u64;1]
+    let rc=if html {Native.html_size(item,mut n,0)} else {Native.rtf_size(item,mut n,0)}
+    if rc==0 {return "null"}
+    need(rc==1 && n[0]>0 && n[0]<=8388608)?
+    let b=Vec.filled(n[0],0u8)
+    let rc=if html {Native.html(item,mut b,n[0],0)} else {Native.rtf(item,mut b,n[0],0)}
+    if !html && rc!=1 {return "null"}
+    need(rc==1 && b[n[0]-1]==0)?
+    let payload=""
+    std.enc.push_base64(mut payload,b.view_of()[0..n[0]-1],n[0]-1,.Standard)
+    std.json.encode(payload)
+}
+fn json_message(item:u64,folder:u32,parent:u32,slot:i32,depth:u32,path:str,parent_path:str,payload_fd:i32,mut payload_offset:u64,mut messages:str) needs {Native} fails {Failed} {
+    need(depth<=8)?
+    let id=identifier(item)?
+    let count=[0i32;1]
+    need(Native.parts(item,mut count,0)==1 && count[0]>=0 && count[0]<=1024)?
+    let subject=field(item,false)?
+    let body=field(item,true)?
+    let recipients=recipient_rows(item)?
+    let path_json=std.json.encode(path)
+    let parent_path_json=if parent_path.is_empty() {"null"} else {std.json.encode(parent_path)}
+    let html=rich(item,true)?
+    let decoded_rtf=rich(item,false)?
+    let rtf_compressed=compressed_rtf(item)?
+    let fallback=if decoded_rtf=="null" {mela(item)?} else {"null"}
+    let rtf=if decoded_rtf=="null" {fallback} else {decoded_rtf}
+    let rtf_status=if rtf_compressed=="null" {"absent"} else if decoded_rtf!="null" {"decoded"} else if fallback!="null" {"mela"} else {"decode_failed"}
+    let headers=property(item,0x007d,false)?
+    let sender_name=property(item,0x0c1a,false)?
+    let sender_email=property(item,0x0c1f,false)?
+    let to=property(item,0x0e04,false)?
+    let cc=property(item,0x0e03,false)?
+    let bcc=property(item,0x0e02,false)?
+    let time=[0u64;1]
+    let rc=Native.delivery(item,mut time,0)
+    need(rc==0 || rc==1)?
+    let date=if rc==0 {"null"} else {"${time[0]}"}
+    if !messages.is_empty() {messages.push(",")}
+    messages.push("{\"folder\":$folder,\"id\":$id,\"path\":$path_json,\"parent_path\":$parent_path_json,\"recipients\":$recipients,\"parent_attachment\":$parent,\"slot\":$slot,\"subject\":$subject,\"body\":$body,\"html_base64\":$html,\"rtf_base64\":$rtf,\"rtf_compressed_base64\":$rtf_compressed,\"rtf_status\":\"$rtf_status\",\"headers\":$headers,\"sender_name\":$sender_name,\"sender_email\":$sender_email,\"to_display\":$to,\"cc_display\":$cc,\"bcc_display\":$bcc,\"delivery_filetime\":$date")
+    let rfc822_message_id=property(item,0x1035,false)?
+    if rfc822_message_id!="null" {messages.push(",\"rfc822_message_id\":$rfc822_message_id")}
+    let in_reply_to=property(item,0x1042,false)?
+    if in_reply_to!="null" {messages.push(",\"in_reply_to\":$in_reply_to")}
+    let references_hdr=property(item,0x1039,false)?
+    if references_hdr!="null" {messages.push(",\"references_hdr\":$references_hdr")}
+    messages.push(",\"attachments\":[")
+    let nested_messages=""
+    let i:i32=0
+    while i<count[0] {
+        let p=[0u64;1]
+        need(Native.part(item,i,mut p,0)==1 && p[0]!=0)?
+        let result=try {json_part(p[0],folder,depth,path,i,payload_fd,mut payload_offset,mut messages,mut nested_messages)?}
+        let freed=Native.item_free(mut p,0)
+        need(freed==1)?
+        result?
+        need(payload_fd<0 || messages.len()+nested_messages.len()<=16777216)?
+        i+=1
+    }
+    messages.push("]}")
+    if !nested_messages.is_empty() {messages.push(","); messages.push(nested_messages)}
+}
+fn json_part(item:u64,folder:u32,depth:u32,path:str,slot:i32,payload_fd:i32,mut payload_offset:u64,mut attachments:str,mut messages:str) needs {Native} fails {Failed} {
+    let id=identifier(item)?
+    let method=[0u32;1]
+    let kind=[0i32;1]
+    need(Native.method(item,0,0x3705,mut method,0,0)==1)?
+    if method[0]==1 || method[0]==5 || method[0]==6 {need(Native.kind(item,mut kind,0)==1)?}
+    let short_name=property(item,0x3704,true)?
+    let long_name=property(item,0x3707,true)?
+    if slot>0 {attachments.push(",")}
+    if (method[0]==1 || (method[0]==6 && is_ole_object(item)?)) && kind[0]==100 {
+        if payload_fd>=0 {
+            let size=[0u64;1]
+            need(Native.size(item,mut size,0)==1 && size[0]<=1073741824)?
+            if size[0]==0 {
+                let declared=[0u32;1]
+                need(method[0]==1 && Native.method(item,0,0x0e20,mut declared,0,0)==1 && declared[0]==0)?
+            }
+            need(payload_offset+size[0]<=1073741824)?
+            let start=payload_offset
+            let hash=std.crypto.Sha256.new()
+            let block=Vec.filled(65536,0u8)
+            let remaining=size[0]
+            while remaining>0 {
+                let request=if remaining<65536 {remaining} else {65536u64}
+                let n=Native.data(item,mut block,request,0)
+                need(n>0 && n.to_u64()<=request)?
+                let bytes=block.view_of()[0..n.to_u64()]
+                hash.update(bytes)
+                write_all(payload_fd,bytes)?
+                remaining-=n.to_u64()
+                payload_offset+=n.to_u64()
+            }
+            let digest=std.enc.hex_32(hash.finish())
+            attachments.push("{\"id\":$id,\"slot\":$slot,\"method\":${method[0]},\"size\":${size[0]},\"sha256\":\"$digest\",\"payload_base64\":null,\"payload_offset\":$start,\"short_name\":$short_name,\"long_name\":$long_name}")
+        } else {
+        let data=attachment_bytes(item,method[0],40000000)?
+        let hash=std.enc.hex_32(std.crypto.sha256(data))
+        attachments.push("{\"id\":$id,\"slot\":$slot,\"method\":${method[0]},\"size\":${data.len()},\"sha256\":\"$hash\",\"payload_base64\":\"")
+        std.enc.push_base64(mut attachments,data.view_of(),data.len(),.Standard)
+        attachments.push("\",\"short_name\":$short_name,\"long_name\":$long_name}")
+        }
+    } else if method[0]==2 || method[0]==3 || method[0]==4 || method[0]==7 {
+        let long_path=property(item,0x370d,true)?
+        let reference_path=if long_path=="null" {property(item,0x3708,true)?} else {long_path}
+        attachments.push("{\"id\":$id,\"slot\":$slot,\"method\":${method[0]},\"size\":null,\"sha256\":null,\"payload_base64\":null,\"short_name\":$short_name,\"long_name\":$long_name,\"reference_path\":$reference_path}")
+    } else if method[0]==5 && kind[0]==105 {
+        attachments.push("{\"id\":$id,\"slot\":$slot,\"method\":5,\"size\":null,\"sha256\":null,\"payload_base64\":null,\"short_name\":$short_name,\"long_name\":$long_name}")
+        let nested=[0u64;1]
+        need(Native.embedded(item,mut nested,0)==1 && nested[0]!=0)?
+        let result=try {json_message(nested[0],folder,id,0,depth+1,"$path/$slot",path,payload_fd,mut payload_offset,mut messages)?}
+        let freed=Native.item_free(mut nested,0)
+        need(freed==1)?
+        result?
+    } else {fail Failed {}}
+}
+fn json_folder(item:u64,parent:u32,depth:u32,mut total:u32,payload_fd:i32,mut payload_offset:u64,mut folders:str,mut messages:str) needs {Native} fails {Failed} {
+    total+=1
+    need(depth<=64 && total<=100000)?
+    let id=identifier(item)?
+    let fs=[0i32;1]
+    let ms=[0i32;1]
+    need(Native.folders(item,mut fs,0)==1 && fs[0]>=0 && fs[0]<=100000 && Native.messages(item,mut ms,0)==1 && ms[0]>=0 && ms[0]<=100000)?
+    if !folders.is_empty() {folders.push(",")}
+    let name=if parent==0 {"null"} else {folder_name(item)?}
+    folders.push("{\"id\":$id,\"parent\":$parent,\"name\":$name,\"messages\":${ms[0]}}")
+    let i:i32=0
+    while i<ms[0] {
+        let child=[0u64;1]
+        need(Native.submessage(item,i,mut child,0)==1 && child[0]!=0)?
+        let result=try {json_message(child[0],id,0,i,0,"$id/$i","",payload_fd,mut payload_offset,mut messages)?}
+        let freed=Native.item_free(mut child,0)
+        need(freed==1)?
+        result?
+        need(payload_fd<0 || folders.len()+messages.len()<=16777216)?
+        i+=1
+    }
+    i=0
+    while i<fs[0] {
+        let child=[0u64;1]
+        need(Native.subfolder(item,i,mut child,0)==1 && child[0]!=0)?
+        let result=try {json_folder(child[0],id,depth+1,mut total,payload_fd,mut payload_offset,mut folders,mut messages)?}
+        let freed=Native.item_free(mut child,0)
+        need(freed==1)?
+        result?
+        i+=1
+    }
+}
+fn run(path:str,scratch:str,json:bool,stream:bool) -> str needs {Native} fails {Failed} {
+    need(!path.contains("\0"))?
+    let fd=Native.open(cbytes(path),0x104)
+    need(fd>=0)?
+    defer {let _=Native.close(fd)}
+    let (snapshot,digest)=snapshot(fd,scratch,stream)?
+    defer {let _=Native.close(snapshot)}
+    let payload_fd=if stream {
+        let name=cbytes("$scratch/payloads.XXXXXXXX")
+        let target=Native.mkstemp(mut name)
+        need(target>=0)?
+        let linked=Native.link(name,cbytes("$scratch/payloads"))==0
+        let removed=Native.unlink(name)==0
+        if !linked || !removed {let _=Native.close(target); fail Failed {}}
+        target
+    } else {-1}
+    need(!stream || payload_fd>=0)?
+    defer {if payload_fd>=0 {let _=Native.close(payload_fd)}}
+    let payload_offset:u64=0
+    let p=cbytes("/dev/fd/$snapshot")
+    let file=[0u64;1]
+    need(Native.init(mut file,0)==1 && file[0]!=0)?
+    let opened=Native.file_open(file[0],p,1,0)==1
+    let outcome=try {
+        need(opened)?
+        let root=[0u64;1]
+        need(Native.root(file[0],mut root,0)==1 && root[0]!=0)?
+        let out=""
+        let total:u32=0
+        let walked=try {
+            if json {
+                let folders=""
+                let messages=""
+                json_folder(root[0],0,0,mut total,payload_fd,mut payload_offset,mut folders,mut messages)?
+                need(!stream || folders.len()+messages.len()<=16777216)?
+                out.push("{\"sha256\":\"$digest\",\"folders\":[$folders],\"messages\":[")
+                out.push(messages)
+                out.push("],\"coverage\":\"recipient_rows_partial_no_mime\"}\n")
+                need(!stream || out.len()<=16777216)?
+            } else {
+                out.push("fixture_sha256 $digest\npartial_projection no_mime html_rtf_headers_not_inspected\n")
+                folder(root[0],0,0,mut total,mut out)?
+            }
+        }
+        let freed=Native.item_free(mut root,0)
+        need(freed==1)?
+        walked?
+        out
+    }
+    let closed=if opened {Native.file_close(file[0],0)==0} else {true}
+    let freed=Native.file_free(mut file,0)==1
+    need(closed && freed)?
+    outcome?
+}
+pub fn main() -> u8 needs {std.sys.Env,std.sys.Stdio} {
+    let args=std.os.args()
+    if args.len()!=1 && !(args.len()==2 && (args[0]=="--json" || args[0]=="--stream")) {return 2}
+    let stream=args.len()==2 && args[0]=="--stream"
+    let json=args.len()==2
+    let path=if json {args[1]} else {args[0]}
+    let scratch=std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    if !scratch.starts_with("/") {return 2}
+    provide {Native} {
+        let result=try {run(path,scratch,json,stream)?}
+        match result {
+            .Ok(text) => {if (try std.sys.Stdio.write_out(text)) is .Err(_) {return 1}; return 0}
+            .Err(_) => {return 1}
+        }
+    }
+}

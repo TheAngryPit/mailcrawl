@@ -1,0 +1,48 @@
+namespace mailcrawl
+const JEV_FAKE_RESPONSE:str="{\"model\":\"jev-1.13.0\",\"answers\":{\"asks-reply\":{\"noul\":0.95},\"asks-deadline\":{\"noul\":0.05},\"is-receipt\":{\"noul\":0.05},\"is-bulk\":{\"noul\":0.05},\"category\":{\"choice\":\"other\",\"confidence\":0.9},\"urgency\":{\"confidence\":0.9}}}"
+test "Jev HTTP uses pinned model, synthetic loopback, bounded streams" {
+ provide {std.sys.Clock.Fixed,http.Client.Stub(http.ClientStubConfig.empty())} {
+  http.ClientStubCtrl.on_post("/v1/systemone",200,JEV_FAKE_RESPONSE)
+  http.ClientStubCtrl.set_chunk_size(11)
+  let answer=jev_http(JevHttp {port:12345,token:"synthetic-test-token"},"please reply")?
+  let .Answers {document}=move answer else {assert false;return}
+  assert jev_response(document)?.reply==0.95
+  let requests=http.ClientStubCtrl.requests()
+  assert requests.len()==1
+  assert requests[0].url=="http://127.0.0.1:12345/v1/systemone"
+  assert http.ClientStubCtrl.open_body_count()==0
+  let invalid_cfg=try {let _=jev_http(JevHttp {port:12345,token:"real"},"x")?;false} catch {Failure {..}=>true}
+  assert invalid_cfg && http.ClientStubCtrl.request_count()==1
+ }
+}
+test "Jev HTTP reviews rate and token limits and closes body" {
+ provide {std.sys.Clock.Fixed,http.Client.Stub(http.ClientStubConfig.empty())} {
+  http.ClientStubCtrl.on_post("/v1/systemone",429,"limited")
+  let answer=jev_http(JevHttp {port:12345,token:"synthetic-test-token"},"x")?
+  assert answer is .Review
+  assert http.ClientStubCtrl.open_body_count()==0
+ }
+}
+test "Jev HTTP caches only valid complete results and marks remote evidence" {
+ provide {SQLite,VecExtension,std.Unsafe,std.sys.Clock.Fixed,http.Client.Stub(http.ClientStubConfig.empty())} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  http.ClientStubCtrl.on_post("/v1/systemone",200,JEV_FAKE_RESPONSE)
+  let p=jev_produce_http(mut db,"1",JevHttp {port:12345,token:"synthetic-test-token"})?
+  assert p.battery.reply==0.95 && p.left
+  assert sql(mut db,"SELECT count(*) FROM jev_answers",[])?=="6"
+  let again=jev_produce_http(mut db,"1",JevHttp {port:12345,token:"synthetic-test-token"})?
+  assert again.battery.reply==0.95 && http.ClientStubCtrl.request_count()==1
+  let draft=jev_draft_source(again.battery,again.left)?
+  assert std.json.encode(draft).contains("\"left_machine\":true")
+ }
+}
+
+test "Jev rejects missing or non-object urgency answer" {
+ for urgency in ["null","false"] {
+  let raw=std.text.join(["{\"model\":\"jev-1.13.0\",\"answers\":{\"asks-reply\":{\"noul\":0.05},\"asks-deadline\":{\"noul\":0.05},\"is-receipt\":{\"noul\":0.05},\"is-bulk\":{\"noul\":0.05},\"category\":{\"choice\":\"other\"},\"urgency\":",urgency.clone(),"}}"],"")
+  let doc=std.json.Value.parse(raw)?
+  let rejected=try {let _=jev_response(doc)?;false} catch {Failure {..}=>true}
+  assert rejected
+ }
+}

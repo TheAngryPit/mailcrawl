@@ -1,0 +1,19 @@
+namespace mailcrawl
+
+test "CrawlBar counts the rows belonging to existing accounts before and after statistics" {
+    provide { SQLite,std.Unsafe,std.sys.Host } {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        batch(mut db,"CREATE TABLE accounts(account_id INTEGER PRIMARY KEY); CREATE TABLE messages(account_id INTEGER); CREATE INDEX messages_account ON messages(account_id); CREATE TABLE threads(account_id INTEGER); CREATE INDEX threads_account ON threads(account_id); CREATE TABLE cursors(account_id INTEGER,stream TEXT,value TEXT,updated_at INTEGER); INSERT INTO accounts VALUES(0),(1),(7); INSERT INTO messages VALUES(0),(1),(1),(7),(8),(NULL); INSERT INTO threads VALUES(1),(7),(7),(8),(NULL);")?
+        for _ in 0..2 {
+            let row=json_value(control_status(mut db,6000,"")?)?
+            assert json_text(row,"summary")=="4 messages · 3 conversations"
+            let counts=json_part(row,"counts")
+            assert json_integer(counts.at(0)?,"value",0)==4 && json_integer(counts.at(1)?,"value",0)==3
+            batch(mut db,"ANALYZE")?
+        }
+        batch(mut db,"DELETE FROM accounts")?
+        let empty=json_value(control_status(mut db,6000,"")?)?
+        assert json_text(empty,"summary")=="0 messages · 0 conversations"
+    }
+}

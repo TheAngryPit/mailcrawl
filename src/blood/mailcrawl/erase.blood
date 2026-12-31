@@ -1,0 +1,82 @@
+namespace mailcrawl
+
+fn pruned_json(mut out:std.bytes.Bytes,v:std.json.Value,ids:std.Map<str,bool>,depth:u64) -> u64 fails {std.Malformed} {
+    require(depth<128)?
+    let removed:u64=0
+    match v {
+        .List {items}=>{
+            out.push_byte(91)
+            let first=true
+            for i in 0..items.len() {
+                let item=items.get(i)
+                let id=item.as_str() ?? json_text(item,"gmail_message_id")
+                if id!="" && ids.contains_str(id) {removed=removed+1;continue}
+                if !first {out.push_byte(44)}
+                first=false
+                removed=removed+pruned_json(mut out,item,ids,depth+1)?
+            }
+            out.push_byte(93)
+        },
+        .Object {keys,values}=>{
+            out.push_byte(123)
+            for i in 0..keys.len() {
+                if i>0 {out.push_byte(44)}
+                quote_json(mut out,keys.get(i))
+                out.push_byte(58)
+                removed=removed+pruned_json(mut out,values.get(i),ids,depth+1)?
+            }
+            out.push_byte(125)
+        },
+        _=>format_value(mut out,v,true,true)
+    }
+    removed
+}
+
+struct LedgerPatch {seq:str,detail:str,previous:str,hash:str}
+
+fn prune_ledger(mut db:Connection,ids:std.Map<str,bool>,apply:bool) -> u64 needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    if ids.len()==0 {return 0}
+    let updates=Vec.new<LedgerPatch>()
+    let removed:u64=0
+    let previous=""
+    let original=""
+    let cursor=mailcrawl.rows.open(db,"SELECT seq,ts,action,coalesce(ref,''),detail_json,prev_hash,row_hash,account_id,actor FROM ledger ORDER BY seq")?
+    defer mailcrawl.rows.Cursor.close(move cursor)
+    while cursor.next()? {
+        let input=cursor.text(4)?
+        let out=std.bytes.Bytes.new()
+        let count=pruned_json(mut out,json_value(input)?,ids,0)?
+        removed=removed+count
+        if !apply {continue}
+        let ts=cursor.text(1)?
+        let action=cursor.text(2)?
+        let ref=cursor.text(3)?
+        let hash=cursor.text(6)?
+        require(cursor.text(7)?=="1" && cursor.text(8)?=="mailcrawl" && cursor.text(5)?==original)?
+        require(hash==chain_hash(original,action,ref,ts,input)?)?
+        original=hash.clone()
+        if removed==0 {previous=move hash;continue}
+        let detail=canonical_json(out.to_str()?)?
+        let after=chain_hash(previous,action,ref,ts,detail)?
+        updates.push(LedgerPatch {seq:cursor.text(0)?,detail:move detail,previous:previous.clone(),hash:after.clone()})
+        previous=move after
+    }
+    if !updates.is_empty() {
+        require(SQLite.autocommit(db.db)==0)?
+        exec(mut db,"DROP TRIGGER ledger_no_update",[])?
+        for patch in updates {
+            exec(mut db,"UPDATE ledger SET detail_json=?,prev_hash=?,row_hash=? WHERE seq=?",[patch.detail.clone(),patch.previous.clone(),patch.hash.clone(),patch.seq.clone()])?
+        }
+        batch(mut db,"CREATE TRIGGER ledger_no_update BEFORE UPDATE ON ledger BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;")?
+    }
+    removed
+}
+
+test "ledger redaction removes only matching list members and nested records" {
+    let ids=std.Map.new<str,bool>()
+    ids.insert("gone",true)
+    let input=json_value("{\"conflicts\":[\"gone\",\"kept\"],\"nested\":[[{\"gmail_message_id\":\"gone\",\"value\":4},{\"gmail_message_id\":\"kept\"}]],\"count\":2}")?
+    let out=std.bytes.Bytes.new()
+    assert pruned_json(mut out,input,ids,0)?==2
+    assert out.to_str()?=="{\"conflicts\":[\"kept\"],\"nested\":[[{\"gmail_message_id\":\"kept\"}]],\"count\":2}"
+}

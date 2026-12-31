@@ -1,0 +1,58 @@
+namespace inference
+
+pub const EMBED_CHILD:str="--embeddinggemma-worker"
+
+pub fn Client.optimized(model:str,jit:bool) -> Client needs {std.sys.Process} fails {std.sys.IoError,std.Malformed} {
+ require(model.starts_with("/") && model.len()>1 && model.len()<4096)?
+ let parent=std.path.parent(std.sys.Process.self_path()?) ?? fail std.Malformed {at:0}
+ let cmd=std.sys.command(std.path.join(parent,"mailcrawl-embed"))
+ std.sys.arg(mut cmd,EMBED_CHILD)
+ cmd.env=.Some(["PATH=/nonexistent","HF_HUB_OFFLINE=1",std.text.join(["MAILCRAWL_MLX_MODEL=",model.clone()],""),if jit {"MAILCRAWL_MLX_JIT=1"} else {"MAILCRAWL_MLX_JIT=0"}])
+ cmd.cwd="/"
+ let opt=std.sys.SpawnOptions.piped()
+ opt.stderr=.Null
+ Client {child:std.sys.spawn_io(cmd,opt)?,failed:false}
+}
+
+// A Darwin pollfd has a four-byte descriptor followed by two 16-bit flags.
+priv fn more_text() -> bool needs {MLX} {
+ for _ in 0..8 {
+  let fds=[0i32,1i32]
+  let rc=MLX.wait_input(mut fds,1,250)
+  if rc!=0 {return true}
+  let ok=try {checkpoint()?;true} catch {std.Malformed {..}=>false}
+  if !ok {return false}
+ }
+ false
+}
+
+priv fn text_loop(model:str,jit:bool) needs {MLX,std.Unsafe,std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.json.Bad,std.sys.IoError,std.NotFound} {
+ loop {
+  let .Some((kind,bytes))=read_request()? else {return}
+  require(kind==TEXT_BATCH)?
+  let texts=unpack_texts(bytes)?
+  let session=Session.open(Config {model_dir:model.clone(),max_tokens:2048,mode:.Mlx8})?
+  defer Session.close(move session)
+  session.jit=jit
+  loop {
+   let vectors=session.encode_sorted(texts.view_of())?
+   checkpoint()?
+   child_vectors(vectors)?
+   if !more_text() {break}
+   let .Some((next,data))=read_request()? else {return}
+   require(next==TEXT_BATCH)?
+   texts=unpack_texts(data)?
+  }
+ }
+}
+
+pub fn embedding_child() needs {MLX,std.Unsafe,std.sys.Fs,std.sys.Stdio,std.sys.Env} fails {std.sys.IoError} {
+ MLX.set_handler(MLX.error_symbol(),0,0)
+ try {text_loop(std.sys.Env.var("MAILCRAWL_MLX_MODEL") ?? "",(std.sys.Env.var("MAILCRAWL_MLX_JIT") ?? "")=="1")?} catch {
+  std.Malformed {at}=>{
+   let code=if at==BUSY {3u8} else if at==PAUSED {4u8} else {1u8}
+   std.sys.Stdio.write_out([code,0,0,0,0])?
+  },
+  _=>{std.sys.Stdio.write_out([1u8,0,0,0,0])?}
+ }
+}

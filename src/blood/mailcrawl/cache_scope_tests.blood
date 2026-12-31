@@ -1,0 +1,55 @@
+namespace mailcrawl
+
+priv fn cached_first(mut db:Connection,sql:str,key:str) -> str needs {SQLite,std.Unsafe} fails {SqlError} {
+    mailcrawl.rows.read(mut db,sql,key) {rows,_=>
+        if rows.next()? {rows.text(0)?} else {"missing"}
+    }?
+}
+
+test "cached reads reset after a partial visit and preserve empty text" {
+    provide {SQLite,std.Unsafe} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        let query="SELECT CASE WHEN ?1 IS NULL THEN 'null' ELSE ?1 END UNION ALL SELECT 'last'"
+        for key in ["first","","second","0","é",""] {
+            assert cached_first(mut db,query,key)?==key
+        }
+        assert db.cache.len()==1
+        assert cached_first(mut db,"SELECT ? WHERE 0","a")?=="missing"
+    }
+}
+
+test "cached statement failures release bindings and step state" {
+    provide {SQLite,std.Unsafe} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        assert try {let _=cached_first(mut db,"SELECT ?,?","a")?;false} catch {SqlError {code}=>code==25}
+        assert sql(mut db,"SELECT ?,?",["ok","second"])?=="ok"
+        let statement="SELECT json_extract(?, '$.n')"
+        assert try {let _=cached_first(mut db,statement,"{")?;false} catch {SqlError {code}=>code==1}
+        assert cached_first(mut db,statement,"{\"n\":7}")?=="7"
+        assert db.cache.len()==2
+    }
+}
+
+test "time scanning releases the reader when a stored timestamp is invalid" {
+    provide {SQLite,std.Unsafe,Unicode} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        batch(mut db,"CREATE TABLE messages(msg_pk INTEGER PRIMARY KEY,thread_pk INTEGER,internal_date,date_trusted,from_hdr,is_from_me,subject,body_text);")?
+        assert thread_time(mut db,"1",1000)?.first_at is .None
+        batch(mut db,"INSERT INTO messages VALUES(1,1,'bad',1,'sender@example.com',0,'subject','body');")?
+        assert try {let _=thread_time(mut db,"1",1000)?;false} catch {SqlError {code}=>code==20,_=>?}
+        batch(mut db,"UPDATE messages SET internal_date=900;")?
+        let updated=thread_time(mut db,"1",1000)?
+        assert updated.date_trusted && updated.last_human=="other"
+        assert updated.first_at is .Some(900)
+        assert db.cache.len()==1
+    }
+}
+
+namespace mailcrawl.rows
+
+pub fn Cache.len(cache:Cache) -> u64 {
+    match cache {.Ready {entries,..}=>entries.len()}
+}

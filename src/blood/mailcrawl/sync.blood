@@ -1,0 +1,63 @@
+namespace mailcrawl
+
+fn sync_cursor(mut db:Connection) -> str needs {SQLite,std.Unsafe} fails {SqlError} {
+    sql(mut db,"SELECT value FROM cursors WHERE account_id=1 AND stream='gmail-mcp-sync'",[])?
+}
+
+fn sync_window(saved:str,since:str,through:str,b:Binding,now:u64) -> Window fails {Failure} {
+    let end=if through=="" {if now>20 {now-20} else {0u64}} else {std.num.parse_u64(through) ?? fail invalid("invalid interval")}
+    let floor=if since!="" {std.num.parse_u64(since) ?? fail invalid("invalid interval")} else {0u64}
+    let start=floor
+    if saved=="" {
+        if since=="" {fail invalid("first sync requires --since in Unix seconds")}
+    } else {
+        let v=json_value(saved) ?? fail unsupported()
+        if json_text(v,"source")!=b.source {fail invalid("sync connection differs from the original connection")}
+        floor=json_part(v,"since").as_u64() ?? fail unsupported()
+        let last=json_part(v,"through").as_u64() ?? fail unsupported()
+        if floor==0 || floor>=last {fail unsupported()}
+        if since!="" && (std.num.parse_u64(since) ?? 0)!=floor {fail invalid("omit --since to resume the existing sync")}
+        if end<last {fail invalid("sync cannot move backwards")}
+        start=if last-floor>600 {last-600} else {floor}
+    }
+    if start==0 || start>=end {fail invalid("invalid interval")}
+    if end>now {fail invalid("sync cannot advance into the future")}
+    Window {start,until:end,floor,previous:saved.clone()}
+}
+
+fn missing_messages(mut db:Connection,ids:[str]) -> Vec<str> needs {SQLite,std.Unsafe} fails {SqlError} {
+    let missing=Vec.new<str>()
+    let start:u64=0
+    while start<ids.len() {
+        let end=if ids.len()-start>400 {start+400} else {ids.len()}
+        let batch=Vec.new<str>()
+        for i in start..end {batch.push(ids[i].clone())}
+        let rows=query(mut db,"SELECT value FROM json_each(?) AS a WHERE NOT EXISTS (SELECT 1 FROM messages WHERE account_id=1 AND gmail_message_id=a.value) ORDER BY a.key",[std.json.encode(batch)])?
+        for id in rows {missing.push(id.clone())}
+        start=end
+    }
+    move missing
+}
+
+@derive(std.Json)
+struct SyncCursor {source:str,since:u64,through:u64}
+
+fn advance_sync(mut db:Connection,b:Binding,w:Window,ids:[str]) needs {SQLite,std.Unsafe} fails {SqlError,Failure,std.Malformed} {
+    let cursor=sorted_json(std.json.encode(SyncCursor {source:b.source.clone(),since:w.floor,through:w.until}))?
+    transaction(mut db) {mut tx=>
+        if sync_cursor(mut tx)?!=w.previous || !missing_messages(mut tx,ids)?.is_empty() {fail unsupported()}
+        exec(mut tx,"INSERT INTO cursors(account_id,stream,value,updated_at) VALUES(1,'gmail-mcp-sync',?,?) ON CONFLICT(account_id,stream) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[cursor.clone(),dec(w.until)])?
+    }?
+}
+
+@derive(std.Json)
+struct SyncReceipt {
+    ok:bool=true,account:str,door:str="agent-fetch",start:u64,through:u64,threads:u64,n_seen:u64,n_new:u64,n_existing:u64
+}
+
+fn verify_selection(row:Fetched,selected:Selected,w:Window) fails {Failure} {
+    if w.start==0 {return}
+    let tid=selected.owners.get_cloned_str(row.mail.mid) ?? fail unsupported()
+    let stamp=std.num.parse_u64(row.origin.receipt.stamp) ?? fail unsupported()
+    if row.mail.tid!=tid || excluded_labels(row.origin.ids) || stamp<w.start || stamp>=w.until {fail unsupported()}
+}

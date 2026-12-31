@@ -1,0 +1,268 @@
+namespace mailcrawl
+fn read_archive(mut db:Connection,a:Args) -> str needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    if a.cmd=="threads" {return sql(mut db,changes_sql(),[a.changed.clone(),a.limit.clone(),a.account.clone(),lower(db.email)])?}
+    if a.cmd=="search" || a.cmd=="crawlbar" {
+        let fts=quote_query(a.value)
+        require(fts!="")?
+        let statement=search_sql(mut db)?
+        return sql(mut db,statement,[a.value.clone(),fts.clone(),like_escape(a.sender),a.label.clone(),a.mime.clone(),a.since.clone(),a.until.clone(),a.image.clone(),if a.cmd=="crawlbar" {"10"} else {"-1"}])?
+    }
+    if a.cmd=="backfill" {return backfill(mut db)?}
+    fail std.Malformed {at:0}
+}
+
+fn dispatch(mut a:Args) -> str needs {std.sys.Stdio,Unicode,VecExtension,http.Client,std.sys.Env,std.sys.Clock,std.sys.Process,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,std.Malformed,std.Overflow,std.sys.IoError,Failure} {
+    let root=archive_root(mut a)?
+    require(lab_root(a.config)?==root && a.config!=account_path(a.home,a.account))?
+    if a.cmd=="init" {guard_storage(a.home,a.config,root)?}
+    if has(a,"export-decisions") {guard_output(a,get(a,"export-decisions"))?}
+    if has(a,"csv") {guard_output(a,get(a,"csv"))?}
+    if a.cmd=="metadata" && !has(a,"enable-sync") {return control_manifest(a)?}
+    if a.cmd!="upgrade" || !has(a,"list-backups") {read_settings(mut a)?}
+    if a.cmd=="init" {require(simple_address(a.email) && (root.ends_with("/.mailcrawl-native") || lower(a.email).ends_with("@example.com")))?}
+    if a.cmd=="init" && !std.sys.Fs.exists(a.home)? {create_parents(a.home)?}
+    private_dir(a.home)?
+    let name=account_path(a.home,a.account)
+    let path=std.sys.Fs.resolve(name)?
+    require(lab_root(path)?==root)?
+    let home=folder_of(path)?
+    private_dir(home)?
+    if a.cmd=="recover" {return restore_copy(a,home)?}
+    if a.cmd=="upgrade" && has(a,"list-backups") {return upgrade_result(a,home,0)?}
+    let fresh=!std.sys.Fs.exists(path)?
+    if fresh && a.cmd!="init" {fail invalid(if a.cmd=="upgrade" {"select an existing archive file"} else {"account is not initialized"})}
+    guard_files(path,fresh,false)?
+    if fresh {
+        require(path==name)?
+        create_archive(home,a.account,a.email)?
+    }
+    if a.cmd=="upgrade" {
+        let trial=has(a,"check")
+        let database=open_database(path,if trial {1} else {2},5000)?
+        defer close(move database)
+        options(mut database,!trial)?
+        database.email=a.email.clone()
+        let v=selected_version(mut database,a.account)?
+        if !trial {guard_files(path,false,true)?}
+        if trial {rehearse(mut database,path,a.account)?}
+        else {upgrade_live(mut database,path,home,a.account)?}
+        return upgrade_result(a,home,v)?
+    }
+    if a.cmd=="from-me" && !has(a,"apply") {return observe_owner(mut a,path)?}
+    let db=open_current(a,path,home)?
+    defer close(move db)
+    if a.cmd=="fetch" || a.cmd=="sync" || a.cmd=="crawlbar" && a.action=="refresh" {return agent_intake(mut db,a,path,home)?}
+    if a.cmd=="decide" {return decide(mut db,a)?}
+    if a.cmd=="review" && a.action=="queue" {
+        let now=decision_time(mut db,a)?
+        return std.json.encode(review_queue(mut db,a,now)?)
+    }
+    if a.cmd=="review" && a.action=="undo" {return review_undo(mut db,a)?}
+    if a.cmd=="review" && a.action=="run" {return run_review(mut db,a)?}
+    if a.cmd=="forget" {
+        if mcr_table(mut db,"mcr_gmail")? {fail invalid("forget cannot safely remove shared MCR1 objects in this lab")}
+        return forget(mut db,a,home)?
+    }
+    if contains_word("embed jev knn bench",a.cmd) {
+        let _=inference_settings(a)?
+        let model=model_locations()
+        if a.cmd=="embed" {return semantic_embed(mut db,a,model)?}
+        if a.cmd=="knn" {return semantic_knn(mut db,a,model)?}
+        if a.cmd=="jev" {return jev_run(mut db,a,jev_lab())?}
+        return bench_run(mut db,a,path,model)?
+    }
+    if a.cmd=="stats" || a.cmd=="dry-run" {return counted(mut db,a)?}
+    if a.cmd=="rules" {
+        if has(a,"apply") && !has(a,"reevaluate") {fail invalid("apply needs reevaluate")}
+        let cfg=read_rules(a)?
+        let now=decision_time(mut db,a)?
+        let policy=time_policy(a)?
+        if has(a,"reevaluate") {return reevaluate(mut db,a,now,policy)?}
+        return apply_rules(mut db,cfg,now,policy)?
+    }
+    if a.cmd=="takeout" {return status_labels(mut db,a,root)?}
+    if a.cmd=="from-me" {return apply_owner(mut db,owner_aliases(a)?)?}
+    if a.cmd=="init" {
+        write_account(a.config,a.account,a.email)?
+        return sql(mut db,"SELECT json_object('account',?,'database',?,'ok',json('true'))",[a.account.clone(),path.clone()])?}
+    if a.cmd=="metadata" || a.cmd=="crawlbar" && contains_word("status doctor install",a.action) {
+        let expected=if has(a,"enable-sync") {bar_binding(a)?.source.clone()} else {""}
+        if expected!="" && a.email=="" {fail invalid("account is not initialized")}
+        let status=control_status(mut db,0,expected)?
+        if a.cmd=="metadata" {return control_manifest(a)?}
+        if a.action=="install" {return register_control(a,control_manifest(a)?)?}
+        return status.clone()
+    }
+    if a.cmd=="thread" {
+        let result=render_thread(mut db,get(a,"id"),flag(a,"format","rows"),a.email)?
+        a.older=result.older
+        return result.data.clone()
+    }
+    if a.cmd=="search" || a.cmd=="crawlbar" && a.action=="search" {
+        if a.value.trim()=="" {fail invalid("search needs a query")}
+        if (std.num.parse_u64(flag(a,"k","10")) ?? 0)<1 {fail invalid("k needs a positive count")}
+    }
+    if a.cmd=="search" {return search_command(mut db,a,model_locations())?}
+    if a.cmd=="threads" {
+        if a.changed.starts_with("-") {fail invalid("changed-since needs a change number of 0 or more")}
+        if (std.num.parse_u64(a.limit) ?? 0)<1 {fail invalid("limit needs a positive count")}
+    }
+    if a.cmd!="import" {
+        require(!has(a,"semantic") && !has(a,"apply") && (a.cmd!="crawlbar" || a.action=="search"))?
+        return read_archive(mut db,a)?
+    }
+    let taxonomy=read_taxonomy(a)?
+    let mib=import_budget(mut a,root)?
+    let intake=empty_intake()?
+    intake.labels.catalogue=taxonomy.catalogue.clone()
+    intake.aliases=owner_aliases(a)?
+    if a.action=="gog-export" {
+        if get(a,"dir")=="" {fail invalid("export directory is required")}
+        let counts=ingest_gog(mut db,move intake,get(a,"dir"),home,root,mib)?
+        return import_result(mut db,a,path,counts,[],taxonomy)?
+    }
+    intake.seed=label_seed(get(a,"labels"),root)?
+    intake.labels.overrides=takeout_map(a)?
+    let r=ingest_mbox(mut db,move intake,a.value,mib,a.previous,home,a.export)?
+    import_result(mut db,a,path,r.counts,r.unmapped,taxonomy)?
+}
+
+fn import_result(mut db:Connection,a:Args,path:str,c:Counts,names:Vec<str>,taxonomy:Taxonomy) -> str needs {SQLite,std.Unsafe} fails {SqlError} {
+    let missing=missing_labels(mut db,taxonomy)?
+    let unmapped=std.json.encode(names)
+    sql(mut db,"SELECT json_object('account',?1,'database',?2,'max_import_mib',cast(?3 as integer),'missing_labels',json(?12),'n_completed',?4+0,'n_dup',?5+0,'n_error',?6+0,'n_new',?7+0,'n_reconciled',?8+0,'n_refused',?9+0,'n_seen',?10+0,'ok',json('true'),'takeout_unmapped',json(?11),'taxonomy_warnings',json_array_length(?12))",[a.account.clone(),path.clone(),a.budget.clone(),dec(c.n_completed),dec(c.n_dup),dec(c.n_error),dec(c.n_new),dec(c.n_reconciled),dec(c.n_refused),dec(c.n_seen),unmapped.clone(),std.json.encode(missing)])?
+}
+
+fn output_line(s:str) needs {std.sys.Stdio} fails {std.sys.IoError} {
+    std.sys.Stdio.write_out(s)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+fn execute(mut a:Args) -> u8 needs {Unicode,VecExtension,http.Client,std.sys.Env,std.sys.Clock,std.sys.Process,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc,std.sys.Stdio} fails {std.sys.IoError,std.Malformed} {
+    if a.help {
+        output_line(cli_help(a))?
+        return 0
+    }
+    if a.cmd=="mcp" {serve_rpc(a)?;return 0}
+    let error=Failure {name:"",status:0}
+    let result=try {dispatch(mut a)?} catch {
+        Failure {status,name,detail}=>{error=Failure {status,name:name.clone(),detail:detail.clone()};""},
+        SqlError {..}=>{error=Failure {status:1,name:"database_error",detail:"database operation failed"};""},
+        std.sys.IoError {..}=>{error=damaged("archive files unavailable");""},
+        std.Overflow {..}=>{error=invalid("numeric value out of range");""},
+        std.Malformed {at}=>{
+            error=if vlm_error(at)!="" {Failure {status:1,name:"mlx_vlm_error",detail:vlm_error(at)}} else if at==inference.BUSY {Failure {status:1,name:"inference_busy",detail:"MLX is busy or its lock is unavailable. Retry later."}}
+            else if at==inference.PAUSED {Failure {status:1,name:"inference_paused",detail:"Memory pressure, budget or unavailable telemetry paused MLX. Retry later."}}
+            else {invalid("invalid archive or arguments")}
+            ""
+        }
+    }
+    if error.status!=0 {
+        if a.json || a.cmd=="crawlbar" || a.cmd=="metadata" {output_line(sorted_json(problem(error))?)?}
+        else {
+            if error.detail!="" {std.sys.Stdio.eprintln(terminal_text(error.detail)?)}
+            output_line(error.name)?
+        }
+        return error.status
+    }
+    if a.warning!="" {std.sys.Stdio.eprintln(terminal_text(a.warning)?)}
+    if a.cmd=="thread" {
+        if result!="" {output_line(result)?}
+        if a.older>0 {std.sys.Stdio.eprintln(older_text(a.older,get(a,"id")));return 4}
+        return 0
+    }
+    if a.json || contains_word("metadata crawlbar upgrade recover",a.cmd) {output_line(sorted_json(result)?)?}
+    else {output_line(human_text(a,result)?)?}
+    a.result_code
+}
+
+pub fn main() needs {std.sys.Stdio,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Net,std.sys.Poll} fails {std.sys.IoError,std.Malformed} {
+    provide { Unicode,VecExtension,Publish,SQLite,std.Unsafe,std.os.Libc,inference.MLX,inference.Image,BenchSystem } {
+        let raw=std.os.args()
+        if raw.len()>0 && raw[0]=="embed-eml" {
+            try {eml_packet(raw)?} catch {
+                std.Malformed {at}=>{std.sys.Stdio.eprintln(if vlm_error(at)=="" {"Invalid EML, media or private scratch directory."} else {vlm_error(at)});std.os.exit(2)},
+                _=>{std.sys.Stdio.eprintln("Embedding failed during media or process I/O.");std.os.exit(2)}
+            }
+            return
+        }
+        if raw.len()>0 && raw[0]=="eg2-packet" {
+            try {eml_packet(raw)?} catch {_=>{std.sys.Stdio.eprintln("Cannot prepare media. Use eg2-packet --deckmedia or eg2-packet PRIVATE_SCRATCH < message.eml with supported attachments.");std.os.exit(2)}}
+            return
+        }
+        if raw.len()==1 && raw[0]=="serve-embeddings" {serve_embeddings(model_locations())?;return}
+        if raw.len()==2 && (raw[0]=="rollback-profile" || raw[0]=="resume-profile") {
+            let result=try {profile_switch(raw[1],raw[0]=="resume-profile")?} catch {_=>{std.sys.Stdio.eprintln("Profile switch refused. Stop writers and select the migrated directory.");std.os.exit(2);return}}
+            output_line(result)?
+            return
+        }
+        if raw.len()>0 && raw[0]=="migrate-profile" {
+            let result=try {profile_migrate(raw)?} catch {_=>{std.sys.Stdio.eprintln("Migration refused. Use migrate-profile SOURCE_HOME CONFIG MBOX_ROOT NEW_PROFILE ACCOUNT... with a private source and a new directory under .mailcrawl-native.");std.os.exit(2);return}}
+            output_line(result)?
+            return
+        }
+        if raw.len()>0 && raw[0]=="mcr2" {
+            if raw.len()>=2 {raw[1]=std.text.join(["mcr2-",raw[1].clone()],"")}
+            let result=try {pst_command(raw)?} catch {_ => {std.sys.Stdio.eprintln("MCR2 operation refused. For an older profile check the original files and permissions before retrying. Use mcr2 search|open|show|list|read|file|restore|index|eml|pst|attachments with a private account database or lab directory.");std.os.exit(2);return}}
+            output_line(result)?
+            return
+        }
+        if raw.len()>0 && raw[0]=="pst" {
+            let result=try {pst_command(raw)?} catch {_ => {std.sys.Stdio.eprintln("PST operation refused. Usage: pst import|search|archive|compact|pack|add|sync|record LAB_DIR FILE_OR_KEY or pst restore|extract LAB_DIR KEY OUTPUT or pst attachment LAB_DIR SOURCE ATT_PK OUTPUT");std.os.exit(2);return}}
+            output_line(result)?
+            return
+        }
+        if raw.len()==1 && raw[0]==inference.CHILD_ARG {inference.child_main()?;return}
+        if raw.len()==1 && raw[0]==inference.IMAGE_PROBE_ARG {inference.image_probe_main()?;return}
+        if raw.len()==1 && raw[0]==BENCH_CHILD_ARG {bench_child_main()?;return}
+        if raw.len()==1 && raw[0]=="--internal-pdf" {
+            provide {ChildLimits} {
+                let code=pdf_worker()?
+                if code!=0 {std.os.exit(code)}
+            }
+            return
+        }
+        let home=std.sys.Env.var_non_empty("HOME") ?? ""
+        if knowledge_command(raw) is .Some(options) {
+            let code=knowledge_main(options,home)?
+            if code!=0 {std.os.exit(code)}
+            return
+        }
+        let args=Vec.new<str>()
+        let explicit=false
+        let json=false
+        for item in raw {
+            if item=="--" {break}
+            if item=="--json" {json=true}
+            if item=="--home" || item=="--db" || item.starts_with("--home=") || item.starts_with("--db=") {explicit=true}
+        }
+        if !explicit {
+            let from_env=std.sys.Env.var_non_empty("MAILCRAWL_HOME") ?? ""
+            let location=if from_env!="" {from_env.clone()} else {join_path(home,".local/share/mailcrawl")}
+            if lab_location(location) {args.push("--home");args.push(location.clone())}
+        }
+        for item in raw {args.push(item.clone())}
+        let parsed=try {arguments(args)?} catch {
+            ArgumentError {message,usage}=>{
+                if !usage {std.sys.Stdio.eprintln(message)}
+                else if json {output_line(sorted_json(problem(invalid(message)))?)?}
+                else {std.sys.Stdio.eprintln(terminal_text(message)?);output_line("usage")?}
+                std.os.exit(2)
+                return
+            },
+            std.Malformed {..}=>{
+                if json {output_line(sorted_json(problem(invalid("invalid or missing command arguments")))?)?}
+                else {std.sys.Stdio.eprintln("mailcrawl: invalid or missing command arguments")}
+                std.os.exit(2)
+                return
+            }
+        }
+        default_paths(mut parsed,home)
+        let t=std.sys.Env.var_non_empty("MAILCRAWL_TAXONOMY") ?? ""
+        if lab_location(t) {parsed.environment_taxonomy=t.clone()}
+        let code=provide {std.tasks.PoolTasks,crawlkit.transport.Curl,crawlkit.transport.System} {
+            execute(mut parsed)?
+        }
+        if code!=0 {std.os.exit(code)}
+    }
+}

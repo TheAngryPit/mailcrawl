@@ -1,0 +1,139 @@
+namespace mailcrawl
+
+@derive(Copy)
+enum GmailRead {Search,Metadata,Raw,Full,Labels,RestList,RestGet,RestLabels}
+
+fn executor_tool(read:GmailRead) -> str {
+    match read {
+        .Search=>"search_threads",
+        .Metadata=>"get_thread",
+        .Raw | .Full=>"get_message",
+        .Labels=>"list_labels",
+        .RestList=>"gmailUsersMessagesList",
+        .RestGet=>"gmailUsersMessagesGet",
+        .RestLabels=>"gmailUsersLabelsList",
+    }
+}
+
+fn rest_allowed(now:u64) -> bool fails {Failure} {
+    if now>=1801440000 {
+        fail invalid("from 1 February 2027 Gmail agent fetch may not read through Executor's Google REST app; pass --executor-namespace for Google's Gmail MCP server (ADR 0003)")
+    }
+    true
+}
+
+fn read_binding(a:Args,now:u64) -> Binding fails {std.Malformed,Failure} {
+    if a.cmd=="crawlbar" {return bar_binding(a)?}
+    let id=get(a,"executor-account")
+    if a.cmd=="fetch" && !has(a,"executor-namespace") {
+        let _=rest_allowed(now)?
+        return Binding {account:id.clone(),space:"tools.google.api.gmail.users",source:""}
+    }
+    binding(id,get(a,"executor-namespace"))?
+}
+
+fn has_field(item:std.json.Value,key:str) -> bool {
+    (try item.get(key)) is .Ok(_)
+}
+
+fn truth(v:std.json.Value) -> bool {
+    match v {
+        .Null=>false,
+        .Bool {value}=>value,
+        .Number {..}=>(v.as_f64() ?? 1.0)!=0.0,
+        .Str {value}=>value!="",
+        .List {items}=>items.len()>0,
+        .Object {keys,..}=>keys.len()>0,
+    }
+}
+
+fn json_fields(item:std.json.Value,allowed:str) -> bool {
+    let .Object {keys,..}=item else {return false}
+    for i in 0..keys.len() {
+        if !contains_word(allowed,keys.get(i)) {return false}
+    }
+    true
+}
+
+fn unavailable_raw(text:str) -> bool {
+    let n=if text.len()<4000 {text.len()} else {4000}
+    while n>0 && n<text.len() && text.byte(n)>=128 && text.byte(n)<192 {n=n-1}
+    let part=lower(text[..n]).replace(" ","_")
+    !part.contains("permission_denied") && !part.contains("unauthenticated") && part.contains("invalid_argument")
+}
+
+fn tool_fallback(v:std.json.Value) -> bool {
+    let .List {items}=json_part(v,"content") else {return false}
+    if items.len()!=1 || json_text(items.get(0),"type")!="text" {return false}
+    let text=json_text(items.get(0),"text")
+    unavailable_raw(text) || text.starts_with("RAW format is not supported for messages with attachments or non-body parts.")
+}
+
+fn is_rest(read:GmailRead) -> bool {read is .RestList || read is .RestGet || read is .RestLabels}
+
+fn executor_value(raw:str,read:GmailRead,sync:bool) -> std.json.Value fails {Failure} {
+    let answer=json_value(raw) ?? fail unsupported()
+    let execution=json_part(answer,"execution")
+    let outer=json_part(execution,"value")
+    if !(json_part(execution,"ok") is .Bool {value:true}) || !(json_part(outer,"ok") is .Bool {value:true}) {
+        if read is .Raw && unavailable_raw(raw) {return .Null}
+        fail unsupported()
+    }
+    let body=json_part(outer,"value")
+    if !body.is_object() {fail unsupported()}
+    if is_rest(read) {return move body}
+    if json_part(body,"isError") is .Bool {value:true} {
+        if read is .Raw && tool_fallback(body) {return .Null}
+        fail unsupported()
+    }
+    let structured=json_part(body,"structuredContent")
+    if !structured.is_object() {
+        if sync {fail unsupported()}
+        return move body
+    }
+    if sync && truth(json_part(structured,"omittedContent")) {fail unsupported()}
+    move structured
+}
+
+service GmailInbox {
+    fn rest() -> bool;
+    fn read(op:GmailRead,input:str) -> std.json.Value fails {Failure,std.Malformed};
+}
+
+layer GmailInbox.Executor(a:Args,b:Binding):GmailInbox needs {std.sys.Process,std.sys.Fs,std.os.Libc} {
+    fn rest() -> bool { b.source=="" }
+    fn read(op:GmailRead,input:str) -> std.json.Value fails {Failure,std.Malformed} {
+        let rest=is_rest(op)
+        require(rest==(b.space=="tools.google.api.gmail.users") && (rest || namespace_ok(b.space)))?
+        let path=std.text.join([b.space.clone(),executor_tool(op)],".")
+        let payload=std.text.join(["{\"accountId\":",std.json.encode(b.account),",\"input\":",input.clone(),"}"],"")
+        let reply=run_external(a,flag(a,"executor","executor"),["call",path.clone(),"--input",payload.clone()],120) ?? fail invalid("executor could not run")
+        if reply.timed_out {fail invalid("executor could not run: TimeoutExpired")}
+        if !successful(reply) {
+            if op is .Raw && (unavailable_raw(reply.stdout) || unavailable_raw(reply.stderr)) {return .Null}
+            let code=if reply.status is .Code {code:n} {std.text.show(n)} else {"signal"}
+            fail invalid(std.text.join(["executor call ",path.clone()," failed with exit ",code.clone()],""))
+        }
+        if reply.stdout.len()>201326592 {fail unsupported()}
+        executor_value(reply.stdout,op,a.cmd!="fetch")?
+    }
+
+}
+
+fn fetch_labels(value:std.json.Value,rest:bool) -> Vec<Label> fails {Failure} {
+    let .List {items}=json_part(value,"labels") else {fail unsupported()}
+    let result=Vec.new<Label>()
+    for i in 0..items.len() {
+        let item=items.get(i)
+        let id=json_text(item,if rest {"id"} else {"labelId"})
+        let name=json_text(item,"name")
+        if id=="" || name=="" {fail unsupported()}
+        let kind=json_text(item,if rest {"type"} else {"labelType"})
+        if !rest {
+            kind=if kind=="SYSTEM" {"system"} else if kind=="USER" {"user"} else {""}
+        }
+        if kind!="system" && kind!="user" {kind=infer_kind(id)}
+        result.push(Label {id:move id,name:move name,kind:move kind})
+    }
+    move result
+}

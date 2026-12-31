@@ -1,0 +1,107 @@
+namespace mailcrawl
+
+@derive(Copy)
+priv struct PstBlockTask { bid:u64, level:u8 }
+
+pub fn pst_subnodes(fd:std.os.Fd,mut c:PstNdbCursor,bid:u64) -> Vec<PstNode> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let w=c.width
+    let nodes=Vec.new<PstNode>()
+    if bid==0 {return nodes}
+    let pending:Vec<PstBlockTask>=[PstBlockTask {bid:bid,level:255}]
+    let visited=0u64
+    let previous=0u64
+    while !pending.is_empty() {
+        let task=pending.pop() ?? fail std.Malformed {at:0}
+        visited+=1
+        pst_ndb_ck(visited<=c.size/64 && pending.len()<=8192 && (task.bid & 2)==2)?
+        let block=pst_ndb_block(fd,mut c,task.bid)?
+        pst_ndb_ck(block.len()>=w && block[0]==2 && block[1]<=8)?
+        let level=block[1]
+        pst_ndb_ck(task.level==255 || task.level==level)?
+        let count=pst_ndb_le(block,2,2)?
+        let stride=if level==0 {3*w} else {2*w}
+        pst_ndb_ck(count>0 && count<=(block.len()-w)/stride && w+count*stride==block.len())?
+        if level==0 {
+            for i in 0..count {
+                let off=w+i*stride
+                let nid=pst_ndb_le(block,off,4)?
+                pst_ndb_ck(nid>previous && nid<=4294967295 && nodes.len()<100000)?
+                previous=nid
+                nodes.push(PstNode {nid:nid,bid:pst_ndb_le(block,off+w,w)?,sub:pst_ndb_le(block,off+2*w,w)?,parent:0})
+            }
+        } else {
+            let last=0u64
+            for i in 0..count {
+                let key=pst_ndb_le(block,w+i*stride,4)?
+                pst_ndb_ck(i==0 || key>last)?
+                last=key
+            }
+            let i=count
+            while i>0 {
+                i-=1
+                pending.push(PstBlockTask {bid:pst_ndb_le(block,w+i*stride+w,w)?,level:level-1})
+            }
+        }
+    }
+    nodes
+}
+
+@derive(Copy)
+priv struct PstDataTask { bid:u64, level:u8, length:u64 }
+priv struct PstDataIter { pending:Vec<PstDataTask>, visited:u64, total:u64, limit:u64 }
+priv fn pst_data_iter(bid:u64,limit:u64) -> PstDataIter {
+    let pending=Vec.new<PstDataTask>()
+    if bid!=0 {pending.push(PstDataTask {bid:bid,level:255,length:0})}
+    PstDataIter {pending:pending,visited:0,total:0,limit:limit}
+}
+priv fn pst_data_next(fd:std.os.Fd,mut c:PstNdbCursor,mut iter:PstDataIter) -> Option<Vec<u8>> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    while !iter.pending.is_empty() {
+        let task=iter.pending.pop() ?? fail std.Malformed {at:0}
+        if task.level==254 {
+            pst_ndb_ck(iter.total>=task.bid && iter.total-task.bid==task.length)?
+            continue
+        }
+        iter.visited+=1
+        pst_ndb_ck(iter.visited<=c.size/64 && iter.pending.len()<=16384/c.width)?
+        let block=pst_ndb_block(fd,mut c,task.bid)?
+        if (task.bid & 2)==0 {
+            pst_ndb_ck(task.level==255 || task.level==0)?
+            pst_ndb_ck(iter.total<=iter.limit && block.len()<=iter.limit-iter.total)?
+            iter.total+=block.len()
+            return .Some(block)
+        }
+        pst_ndb_ck(block.len()>=8 && block[0]==1 && (block[1]==1 || block[1]==2))?
+        let level=block[1]
+        pst_ndb_ck(task.level==255 || task.level==level)?
+        let count=pst_ndb_le(block,2,2)?
+        pst_ndb_ck(count>0 && count<=(block.len()-8)/c.width && 8+count*c.width==block.len())?
+        let length=pst_ndb_le(block,4,4)?
+        pst_ndb_ck(length<=iter.limit)?
+        iter.pending.push(PstDataTask {bid:iter.total,level:254,length:length})
+        let i=count
+        while i>0 {
+            i-=1
+            iter.pending.push(PstDataTask {bid:pst_ndb_le(block,8+i*c.width,c.width)?,level:level-1,length:0})
+        }
+    }
+    .None
+}
+pub fn pst_data(fd:std.os.Fd,mut c:PstNdbCursor,bid:u64,limit:u64) -> Vec<u8> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let iter=pst_data_iter(bid,limit)
+    let bytes=Vec.new<u8>()
+    while true {
+        let .Some(block)=pst_data_next(fd,mut c,mut iter)? else {break}
+        for byte in block {bytes.push(byte)}
+    }
+    bytes
+}
+pub fn pst_write_data(fd:std.os.Fd,mut c:PstNdbCursor,bid:u64,out:std.os.Fd,limit:u64,emit:bool) -> (u64,str) needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let iter=pst_data_iter(bid,limit)
+    let hash=std.crypto.Sha256.new()
+    while true {
+        let .Some(block)=pst_data_next(fd,mut c,mut iter)? else {break}
+        hash.update(block.view_of())
+        if emit {std.sys.Fs.write_all(out,block.view_of())?}
+    }
+    (iter.total,std.enc.hex_32(hash.finish()))
+}

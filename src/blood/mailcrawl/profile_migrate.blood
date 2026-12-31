@@ -1,0 +1,386 @@
+namespace mailcrawl
+
+priv struct ProfilePaths {source:str,stage:str,target:str,mbox:str}
+
+
+priv fn profile_mbox_bytes(ref:str,expected:str,source:str,size:u64) -> std.bytes.Bytes needs {std.sys.Fs,std.os.Libc} fails {std.Malformed,std.sys.IoError} {
+    let pos=0u64
+    for i in 5..ref.len() {if ref.byte(i)==35 {pos=i}}
+    require(pos>5 && size<=67108864)?
+    let name=ref[5..pos].clone()
+    let offset=std.num.parse_u64(ref[pos+1..]) ?? fail std.Malformed {at:0}
+    require(name.starts_with(append_suffix(source,"/")) && std.sys.Fs.resolve(name)?==name)?
+    let st=private_item(name,.File)?
+    let fd=std.sys.Fs.open(name,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    require(offset<st.len && std.sys.Fs.stat_fd(fd)?==st)?
+    let take=std.num.min(st.len-offset,size+8192)
+    while true {
+        let input=std.sys.Fs.read_exact_at(fd,offset,take)?
+        let i=0u64
+        let first=std.bytes.next_line(input,mut i)
+        require(starts(input[..first],"From "))?
+        let data=std.bytes.Bytes.new()
+        let blank=false
+        let done=offset+take==st.len
+        while i<input.len() {
+            let at=i
+            let end=std.bytes.next_line(input,mut i)
+            let line=input[at..end]
+            if blank && starts(line,"From ") {done=true;break}
+            let n=0u64
+            while n<line.len() && line[n]==62 {n+=1}
+            if n>0 && starts(line[n..],"From ") {data.push_bytes(line[1..])} else {data.push_bytes(line)}
+            if i>at && input[i-1]==10 {data.push_str("\r\n")}
+            blank=line.len()==0
+            require(data.len()<=67108866)?
+        }
+        if done {
+            let end=if blank && data.len()>=2 {data.len()-2} else {data.len()}
+            let bytes=profile_mbox_raw(data.view_of()[..end])?
+            require(std.sys.Fs.stat_fd(fd)?==st && std.enc.hex_32(std.crypto.sha256(bytes.view_of()))==expected)?
+            return move bytes
+        }
+        require(take<134217728)?
+        take=std.num.min(st.len-offset,take*2)
+    }
+    fail std.Malformed {at:0}
+}
+
+priv fn profile_mbox_raw(data:[u8]) -> std.bytes.Bytes fails {std.Malformed} {
+    let bytes=std.bytes.Bytes.new()
+    let h=try {head(data,mut bytes)?} catch {_=>fail std.Malformed {at:0}}
+    bytes.push_bytes(data[h.start..])
+    move bytes
+}
+
+priv fn profile_materialize(mut db:Connection,paths:ProfilePaths) needs {SQLite,std.Unsafe,Publish,std.sys.Fs,std.os.Libc} fails {std.Malformed,SqlError,std.sys.IoError} {
+    let source=paths.source
+    let stage=paths.stage
+    let target=paths.target
+    let mbox=paths.mbox
+    profile_tables(mut db)?
+    let cursor=0i64
+    while true {
+        let rows=query(mut db,"SELECT json_object('pk',msg_pk,'hash',raw_sha256,'path',raw_path,'form',raw_form,'len',size_bytes,'mid',gmail_message_id) FROM messages WHERE msg_pk>? ORDER BY msg_pk LIMIT 128",[std.json.encode(cursor)])?
+        if rows.len()==0 {break}
+        for row in rows {
+            let v=json_value(row)?
+            cursor=json_integer(v,"pk",0)
+            require(cursor>0)?
+            let pk=std.json.encode(cursor)
+            let digest=json_text(v,"hash")
+            let path=json_text(v,"path")
+            let mid=json_text(v,"mid")
+            if json_text(v,"form")=="record" {
+                let raw=sql(mut db,"SELECT raw_json FROM messages WHERE msg_pk=?",[pk.clone()])?
+                require(raw!="")?
+                profile_store(mut db,mid,digest,"gmail",raw)?
+            } else if path.starts_with("mbox:") {
+                let size=json_part(v,"len").as_u64() ?? 0
+                let raw=profile_mbox_bytes(path,digest,mbox,size)?
+                profile_store(mut db,mid,digest,"mime",raw.view_of())?
+            } else {
+                require(raw_name(source,db.account,path)==digest && digest.len()==64)?
+                private_dir(folder_of(path)?)?
+                let _=private_item(path,.File)?
+                let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,67108864)?
+                profile_store(mut db,mid,digest,"mime",bytes)?
+                exec(mut db,"UPDATE messages SET raw_path=? WHERE msg_pk=?",[append_suffix("mcr2:",digest),pk.clone()])?
+            }
+        }
+    }
+    let store=Store {home:stage.clone(),max_images:18446744073709551615u64}
+    let files=query(mut db,"SELECT DISTINCT json_object('hash',file_sha256,'path',stored_path) FROM attachments WHERE stored_path IS NOT NULL AND stored_path<>''",[])?
+    for row in files {
+        let v=json_value(row)?
+        let path=json_text(v,"path")
+        let digest=json_text(v,"hash")
+        let dir=if path.starts_with(join_path(source,"images/")) {"images"} else {"attachments"}
+        require(digest.len()==64 && path==join_path(join_path(source,dir),digest))?
+        private_dir(folder_of(path)?)?
+        let _=private_item(path,.File)?
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,33554432)?
+        let _=save_blob(mut store,dir,digest,bytes)?
+        exec(mut db,"UPDATE attachments SET stored_path=? WHERE stored_path=?",[join_path(join_path(target,dir),digest),path.clone()])?
+    }
+    require(sql(mut db,"SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN items i ON i.id=m.raw_sha256 WHERE i.id IS NULL)",[])?=="0")?
+}
+
+priv fn profile_copy(paths:ProfilePaths,alias:str,email:str) needs {SQLite,std.Unsafe,Unicode,Publish,std.sys.Fs,std.os.Libc} fails {std.Malformed,SqlError,std.sys.IoError,Failure} {
+    let original=account_path(paths.source,alias)
+    let _=private_item(original,.File)?
+    guard_files(original,false,false)?
+    let reader=open_database(original,1,5000)?
+    defer close(move reader)
+    options(mut reader,false)?
+    reader.email=email.clone()
+    let stamp=sql(mut reader,"PRAGMA data_version",[])?
+    exec(mut reader,"BEGIN",[])?
+    let version=selected_version(mut reader,alias)?
+    let tmp=account_path(paths.stage,alias)
+    if std.sys.Fs.exists(tmp)? {
+        let _=private_item(tmp,.File)?
+        guard_files(tmp,false,false)?
+        remove_stage(tmp)
+    }
+    snapshot(mut reader,tmp)?
+    errdefer remove_stage(tmp)
+    {
+        let db=open_database(tmp,2,5000)?
+        defer close(move db)
+        options(mut db,true)?
+        db.email=email.clone()
+        db.account=alias.clone()
+        if version<18 {upgrade_live(mut db,tmp,paths.stage,alias)?}
+        verify_account(mut db)?
+        exec(mut db,"BEGIN IMMEDIATE",[])?
+        errdefer rollback(mut db)
+        profile_materialize(mut db,paths)?
+        verify_shape(mut db)?
+        exec(mut db,"COMMIT",[])?
+    }
+    exec(mut reader,"COMMIT",[])?
+    require(sql(mut reader,"PRAGMA data_version",[])?==stamp)?
+    let _=verify_copy(tmp,alias,email)?
+}
+
+priv fn profile_ready(matching:str,total:str) -> bool {
+    matching=="1" && total=="1"
+}
+
+priv fn profile_fill(mut db:Connection,root:str) needs {SQLite,std.Unsafe,Publish,std.sys.Fs,std.os.Libc} fails {std.Malformed,SqlError,std.sys.IoError} {
+    profile_tables(mut db)?
+    let cursor=0i64
+    while true {
+        let rows=query(mut db,"SELECT json_object('pk',m.msg_pk,'hash',m.raw_sha256,'path',m.raw_path,'form',m.raw_form,'len',m.size_bytes,'mid',m.gmail_message_id,'pst',CASE WHEN m.raw_form='record' AND json_valid(m.raw_json) THEN coalesce(m.raw_json->>'pst_record',0) ELSE 0 END) FROM messages m LEFT JOIN items i ON i.id=m.raw_sha256 WHERE m.msg_pk>? AND i.id IS NULL ORDER BY m.msg_pk LIMIT 128",[std.json.encode(cursor)])?
+        if rows.len()==0 {break}
+        for row in rows {
+            let v=json_value(row)?
+            cursor=json_integer(v,"pk",0)
+            require(cursor>0)?
+            let pk=std.json.encode(cursor)
+            let digest=json_text(v,"hash")
+            let source=json_text(v,"path")
+            let mid=json_text(v,"mid")
+            require(digest.len()==64)?
+            if json_text(v,"form")=="record" {
+                let pst=json_integer(v,"pst",0)==1
+                let raw=if pst {pst_restore(mut db,pk)?} else {sql(mut db,"SELECT raw_json FROM messages WHERE msg_pk=?",[pk.clone()])?}
+                require(raw!="")?
+                profile_store(mut db,mid,digest,if pst {"record"} else {"gmail"},std.bytes.of_str(raw))?
+            } else if source.starts_with("mbox:") {
+                let size=json_part(v,"len").as_u64() ?? 0
+                let raw=profile_mbox_bytes(source,digest,root,size)?
+                profile_store(mut db,mid,digest,"mime",raw.view_of())?
+            } else {
+                require(source.starts_with(append_suffix(root,"/")) && std.sys.Fs.resolve(source)?==source)?
+                let _=private_item(source,.File)?
+                let bytes=std.sys.Fs.read_regular_bounded_nofollow(source,67108864)?
+                profile_store(mut db,mid,digest,"mime",bytes)?
+            }
+        }
+    }
+    require(sql(mut db,"SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN items i ON i.id=m.raw_sha256 WHERE i.id IS NULL)",[])?=="0")?
+}
+
+priv fn profile_complete(mut db:Connection) -> bool needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    if !mcr_table(mut db,"mailcrawl_mcr2_ready")? {return false}
+    require(profile_ready(sql(mut db,"SELECT count(*) FROM mailcrawl_mcr2_ready WHERE version=1",[])?,sql(mut db,"SELECT count(*) FROM mailcrawl_mcr2_ready",[])?))?
+    if !mcr_table(mut db,"mailcrawl_mcr2_pending")? {return false}
+    sql(mut db,"SELECT EXISTS(SELECT 1 FROM mailcrawl_mcr2_pending)",[])?=="0"
+}
+
+priv fn profile_watch(mut db:Connection) needs {SQLite} fails {SqlError} {
+    batch(mut db,std.text.join([
+        "CREATE TABLE IF NOT EXISTS mailcrawl_mcr2_ready(version INTEGER PRIMARY KEY CHECK(version=1));",
+        "CREATE TABLE mailcrawl_mcr2_pending(pk INTEGER PRIMARY KEY REFERENCES messages(msg_pk) ON DELETE CASCADE);",
+        "CREATE TRIGGER mailcrawl_pending_insert AFTER INSERT ON messages WHEN NOT EXISTS(SELECT 1 FROM items WHERE id=new.raw_sha256) BEGIN ",
+        "INSERT INTO mailcrawl_mcr2_pending VALUES(new.msg_pk); END;",
+        "CREATE TRIGGER mailcrawl_pending_update AFTER UPDATE OF raw_sha256 ON messages BEGIN ",
+        "DELETE FROM mailcrawl_mcr2_pending WHERE pk=new.msg_pk;",
+        "INSERT INTO mailcrawl_mcr2_pending SELECT new.msg_pk WHERE NOT EXISTS(SELECT 1 FROM items WHERE id=new.raw_sha256); END;",
+        "CREATE TRIGGER mailcrawl_pending_stored AFTER INSERT ON items WHEN EXISTS(SELECT 1 FROM mailcrawl_mcr2_pending) BEGIN ",
+        "DELETE FROM mailcrawl_mcr2_pending WHERE pk IN (SELECT msg_pk FROM messages WHERE raw_sha256=new.id); END;",
+        "INSERT INTO mailcrawl_mcr2_ready SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM mailcrawl_mcr2_ready);"
+    ],""))?
+}
+
+priv fn profile_auto(mut db:Connection,root:str) needs {SQLite,std.Unsafe,Publish,std.sys.Fs,std.os.Libc} fails {std.Malformed,SqlError,std.sys.IoError} {
+    if !root.ends_with("/.mailcrawl-native") || profile_complete(mut db)? {return}
+    if sql(mut db,"SELECT EXISTS(SELECT 1 FROM messages)",[])?=="0" {return}
+    transaction(mut db) {mut tx=>
+        if !profile_complete(mut tx)? {
+            profile_fill(mut tx,root)?
+            if !mcr_table(mut tx,"mailcrawl_mcr2_pending")? {profile_watch(mut tx)?}
+            require(profile_complete(mut tx)?)?
+        }
+    }?
+}
+
+priv fn profile_migrate(args:[str]) -> str needs {SQLite,std.Unsafe,Unicode,Publish,std.sys.Fs,std.os.Libc} fails {std.Malformed,SqlError,std.sys.IoError,Failure} {
+    require(args.len()>=6)?
+    let source=args[1]
+    let config=args[2]
+    let mbox=args[3]
+    let target=args[4]
+    let root=lab_root(target)?
+    require(root.ends_with("/.mailcrawl-native") && folder_of(target)?==root && !std.sys.Fs.exists(target)?)?
+    private_dir(source)?
+    private_dir(mbox)?
+    require(std.sys.Fs.resolve(config)?==config && !source.starts_with(append_suffix(root,"/")) && source!=root)?
+    let _=private_item(config,.File)?
+    let text=std.sys.Fs.read_regular_bounded_nofollow(config,4194304)?
+    let settings=config_document(text.to_str()?)?
+    let .Table {entries}=section(settings,"accounts")? else {fail std.Malformed {at:0}}
+    require(entries.len()==args.len()-5)?
+    let seen=std.Map.new<str,bool>()
+    for i in 5..args.len() {
+        let alias=args[i]
+        require(canonical(alias)?==alias && !seen.contains_str(alias) && simple_address(config_email(settings,alias)?))?
+        seen.insert(alias.clone(),true)
+    }
+    let guard=import_guard(root)?
+    defer std.sys.Fs.close_quiet(move guard)
+    require(!target.ends_with(".building") && !target.ends_with(".rollback") && !std.sys.Fs.exists(append_suffix(target,".rollback"))?)?
+    let stage=append_suffix(target,".building")
+    let marker=join_path(stage,".migration")
+    let fields=Vec.new<str>()
+    for field in args {fields.push(field.clone())}
+    let identity=std.enc.hex_32(std.crypto.sha256(std.json.encode(fields)))
+    let token=std.text.join([target.clone(),identity.clone(),std.enc.hex_32(std.crypto.sha256(text.view_of()))],"\n")
+    if std.sys.Fs.exists(stage)? {
+        private_dir(stage)?
+        let _=private_item(marker,.File)?
+        require(read_local_text(marker,8192)?==token)?
+    } else {
+        std.sys.Fs.create_dir_mode(stage,448)?
+        private_dir(stage)?
+        write_private(marker,token,false)?
+    }
+    let paths=ProfilePaths {stage:stage.clone(),target:target.clone(),source:source.clone(),mbox:mbox.clone()}
+    for i in 5..args.len() {
+        let alias=args[i]
+        profile_copy(paths,alias,config_email(settings,alias)?)?
+    }
+    require(private_hash(config)?==std.enc.hex_32(std.crypto.sha256(text.view_of())))?
+    write_private(join_path(stage,"config.toml"),text.view_of(),true)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(stage))?
+    publish(stage,target)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    "{\"ok\":true,\"accounts\":${args.len()-5}}"
+}
+
+priv fn profile_switch(target:str,resume:bool) -> str needs {Publish,std.sys.Fs,std.os.Libc} fails {std.Malformed,std.sys.IoError} {
+    let root=lab_root(target)?
+    require(root.ends_with("/.mailcrawl-native") && folder_of(target)?==root)?
+    let guard=import_guard(root)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let held=append_suffix(target,".rollback")
+    let from=if resume {held.clone()} else {target.clone()}
+    let to=if resume {target.clone()} else {held.clone()}
+    private_dir(from)?
+    let marker=join_path(from,".migration")
+    let _=private_item(marker,.File)?
+    require(read_local_text(marker,8192)?.starts_with(append_suffix(target,"\n")))?
+    let lock=import_guard(from)?
+    defer std.sys.Fs.close_quiet(move lock)
+    publish(from,to)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    if resume {"{\"ok\":true,\"active\":true}"} else {"{\"ok\":true,\"active\":false}"}
+}
+
+priv fn profile_active(root:str,path:str) fails {std.Malformed} {
+    require(folder_of(path)?==root && !path.ends_with(".rollback") && !path.ends_with(".building"))?
+}
+
+test "Profile migration retains MIME bytes" {
+    verify.property(seed:4485,trials:256) { mut t =>
+        let data=t.bytes(1024)
+        let encoded=mcr2_encode(data.view_of(),76,"\r\n")
+        let canonical="Subject: Test\r\n\r\n$encoded"
+        let tagged="X-GM-THRID: 123\r\n$canonical"
+        let result:Option<std.bytes.Bytes>=try profile_mbox_raw(std.bytes.of_str(tagged))
+        match result {
+            .None=>false,
+            .Some(bytes)=>std.crypto.sha256(bytes.view_of())==std.crypto.sha256(std.bytes.of_str(canonical))
+        }
+    }
+}
+
+test "Profile migration refuses invalid headers" {
+    let bad:Option<std.bytes.Bytes>=try profile_mbox_raw(b" orphan continuation\r\n\r\nbody")
+    assert bad is .None
+}
+
+test "Private profile migration rolls back missing sources and retries once" {
+    provide {Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc} {
+        let temp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let root=temp.join(".mailcrawl-native")?
+        std.sys.Fs.create_dir_mode(root,448)?
+        let home=join_path(root,"archive")
+        std.sys.Fs.create_dir_mode(home,448)?
+        let source=join_path(root,"source.mbox")
+        let path=account_path(home,"personal")
+        create_archive(home,"personal","owner@example.com")?
+        let db=open_database(path,2,5000)?
+        defer close(move db)
+        options(mut db,true)?
+        db.account="personal"
+        db.email="owner@example.com"
+        let raw="Subject: Cedar\r\n\r\nOrchard.\r\n"
+        let hash=std.enc.hex_32(std.crypto.sha256(raw))
+        exec(mut db,"INSERT INTO threads(account_id,gmail_thread_id) VALUES(1,'old')",[])?
+        exec(mut db,"INSERT INTO messages(account_id,gmail_message_id,thread_pk,raw_path,raw_sha256,provenance_hash,imported_at,door,size_bytes) VALUES(1,'old',1,?,?, 'fixture',1,'owner-export',?)",[std.text.join(["mbox:",source.clone(),"#0"],""),hash.clone(),dec(raw.len())])?
+        let refused=try {profile_auto(mut db,root)?;false} catch {std.Malformed {..}=>true,std.sys.IoError {..}=>true,_=>?}
+        assert refused
+        assert !mcr_table(mut db,"mailcrawl_mcr2_ready")? && !mcr_table(mut db,"mailcrawl_mcr2")?
+        write_private(source,std.bytes.of_str(std.text.join(["From 1501@example.com Thu Jan 02 10:00:00 +0000 2020\r\n",raw.clone(),"\r\n"],"")),false)?
+        profile_auto(mut db,root)?
+        assert sql(mut db,"SELECT count(*) FROM mailcrawl_mcr2_ready WHERE version=1",[])?=="1"
+        assert sql(mut db,"SELECT count(*) FROM items WHERE id=?",[hash.clone()])?=="1"
+        let data=mcr2_buffer(mut db,hash)?
+        assert data.to_str()?==raw
+        std.sys.Fs.remove(source)?
+        // The first compact profile stored its MIME and marker before the pending queue existed.
+        batch(mut db,"DROP TRIGGER mailcrawl_pending_insert; DROP TRIGGER mailcrawl_pending_update; DROP TRIGGER mailcrawl_pending_stored; DROP TABLE mailcrawl_mcr2_pending;")?
+        assert !profile_complete(mut db)?
+        profile_auto(mut db,root)?
+        assert profile_complete(mut db)?
+        assert mcr2_buffer(mut db,hash)?.to_str()?==raw
+        assert profile_ready(sql(mut db,"SELECT count(*) FROM mailcrawl_mcr2_ready WHERE version=1",[])?,sql(mut db,"SELECT count(*) FROM mailcrawl_mcr2_ready",[])?)
+        assert sql(mut db,"SELECT count(*) FROM items",[])?=="1"
+        exec(mut db,"UPDATE messages SET raw_sha256='missing'",[])?
+        assert !profile_complete(mut db)?
+        exec(mut db,"UPDATE messages SET raw_sha256=?",[hash.clone()])?
+        assert profile_complete(mut db)?
+    }
+}
+
+test "Private profile migration rejects an empty completion marker" {
+    provide {Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc} {
+        let temp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let root=temp.join(".mailcrawl-native")?
+        std.sys.Fs.create_dir_mode(root,448)?
+        let home=join_path(root,"archive")
+        std.sys.Fs.create_dir_mode(home,448)?
+        let path=account_path(home,"personal")
+        create_archive(home,"personal","owner@example.com")?
+        let db=open_database(path,2,5000)?
+        defer close(move db)
+        exec(mut db,"CREATE TABLE mailcrawl_mcr2_ready(version INTEGER PRIMARY KEY)",[])?
+        assert !profile_ready(sql(mut db,"SELECT count(*) FROM mailcrawl_mcr2_ready WHERE version=1",[])?,sql(mut db,"SELECT count(*) FROM mailcrawl_mcr2_ready",[])?)
+        assert !mcr_table(mut db,"mailcrawl_mcr2")?
+    }
+}
+
+
+test "Private profile completion requires exactly one valid marker" {
+    verify.property(seed:4486,trials:256) { mut t =>
+        let match_count=if t.bool() {"1"} else {"0"}
+        let total=if t.bool() {"1"} else {"2"}
+        profile_ready(match_count,total)==(match_count=="1" && total=="1")
+    }
+}

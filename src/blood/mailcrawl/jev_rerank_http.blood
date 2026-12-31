@@ -1,0 +1,92 @@
+namespace mailcrawl
+fn jev_search_send(cfg:JevHttp,state:str,questions:str) -> JevHttpRaw needs {http.Client} fails {Failure} {
+ if cfg.port<1025 || cfg.port>65535 || cfg.token!="synthetic-test-token" {fail invalid("Jev lab client requires a synthetic credential and loopback port")}
+ if state.len()>1048576 {fail invalid("Jev context exceeds byte budget")}
+ let url=std.text.join(["http://127.0.0.1:",std.text.show(cfg.port),"/v1/systemone"],"")
+ let payload=std.text.join(["{\"model\":",std.json.encode(JEV_MODEL),",\"state\":",std.json.encode(state),",\"questions\":",questions.clone(),"}"],"")
+ if payload.len()>2097152 {fail invalid("Jev request exceeds byte budget")}
+ let req=http.ClientRequest.post(url).with_json_body(payload)
+ req.timeout=http.ClientTimeout {connect_ms:30000,headers_ms:30000,total_ms:30000,idle_ms:30000}
+ req.max_response_bytes=2097152
+ try {req.headers.set("Authorization","Bearer synthetic-test-token")?;req.headers.set("Content-Type","application/json")?} catch {_=>fail invalid("Jev request headers are invalid")}
+ let opened=try {http.Client.open(req)?} catch {_=>fail invalid("Jev request failed")}
+ let (status,headers,body)=http.OpenedResponse.into_parts(move opened)
+ defer http.Client.close_body_quiet(move body)
+ let out=std.bytes.Bytes.new()
+ loop {
+  let remain=2097152-out.len()
+  let part=try {http.Client.read_body(mut body,if remain<65536 {remain+1} else {65536})?} catch {_=>fail invalid("Jev response could not be read")}
+  if part.data.len()>remain {fail invalid("Jev response exceeds byte budget")}
+  out.push_bytes(part.data)
+  if part.done {break}
+  if part.data.len()==0 {fail invalid("Jev response ended unexpectedly")}
+ }
+ let raw=try {out.to_str()?} catch {_=>fail invalid("Jev response is not UTF-8")}
+ let delay=std.num.parse_u64((headers.get("Retry-After") ?? "").trim()) ?? 0
+ JevHttpRaw {status,raw:raw.clone(),delay:if delay>60 {60} else {delay}}
+}
+fn jev_rerank_http(mut db:Connection,result:str,cfg:JevHttp) -> str needs {SQLite,std.Unsafe,http.Client,std.sys.Clock} fails {SqlError,std.Malformed,Failure} {
+ let doc=try {std.json.Value.parse(result)?} catch {_=>fail std.Malformed {at:0}}
+ let query_text=json_text(doc,"query")
+ let .List {items}=json_part(doc,"hits") else {return result.clone()}
+ let total=items.len()
+ let expected=if total<20 {total} else {20u64}
+ if expected==0 {return result.clone()}
+ let hits=jev_search_hits(mut db,result,query_text)?
+ if hits.len()!=expected {return result.clone()}
+ let scores=jev_cached_scores(hits)
+ if scores.is_empty() {
+  let size=query_text.len()+7
+  for hit in hits {size=size+10+dec(hit.thread).len()+hit.body.len()}
+  if size>1048576 {return result.clone()}
+  let context=std.bytes.Bytes.new()
+  context.push_str("query: ");context.push_str(query_text)
+  let questions=std.bytes.Bytes.new()
+  questions.push_str("{")
+  let requested=Map<u64,bool>.new()
+  for hit in hits {
+   context.push_str("\nthread ");context.push_str(dec(hit.thread));context.push_str(": ");context.push_str(hit.body)
+   if !requested.contains(hit.thread) {
+    let key=std.text.join(["pair-",dec(hit.thread)],"")
+    questions.push_str(std.json.encode(key));questions.push_str(":{\"type\":\"noul\",\"instructions\":\"Does this thread answer the query?\"},")
+    requested.insert(hit.thread,true)
+   }
+  }
+  questions.push_str("\"any-answers\":{\"type\":\"noul\",\"instructions\":\"Does any row answer the query?\"}}")
+  let response=jev_search_send(cfg,context.to_str()?,questions.to_str()?)?
+  if response.raw.contains("max_tokens_exceeded") {return result.clone()}
+  if response.status==429 {
+   std.sys.Clock.sleep(std.time.Duration {ns:(response.delay * 1000000000).to_i64()})
+   response=jev_search_send(cfg,context.to_str()?,questions.to_str()?)?
+  }
+  if response.raw.contains("max_tokens_exceeded") || response.status==429 {return result.clone()}
+  if response.status<200 || response.status>=300 {fail invalid("Jev request failed")}
+  let doc=try {std.json.Value.parse(response.raw)?} catch {_=>fail invalid("Jev response is not valid JSON")}
+  if json_text(doc,"model")!=JEV_MODEL {fail invalid("jev model is not pinned")}
+  let answers=json_part(doc,"answers")
+  for hit in hits {
+   let key=std.text.join(["pair-",dec(hit.thread)],"")
+   let value=json_part(json_part(answers,key),"noul").as_f64() ?? fail invalid("jev response missed a noul answer")
+   if !value.is_finite() {fail invalid("jev response has non-finite values")}
+   scores.insert(hit.thread,value)
+  }
+  if json_part(json_part(answers,"any-answers"),"noul").as_f64() is .None {fail invalid("jev response missed any-answers")}
+
+  if !jev_store_scores(mut db,hits,query_text,scores)? {return result.clone()}
+ }
+ let indices=Vec<u64>.new()
+ let selected=Map<u64,bool>.new()
+ for _ in 0..hits.len() {
+  let best=0u64
+  let bestscore=0.0f64
+  let found=false
+  for hit in hits {
+   let score=scores.get(hit.thread) ?? 0.0
+   if !selected.contains(hit.idx) && (!found || score>bestscore) {best=hit.idx;bestscore=score;found=true}
+  }
+  require(found)?
+  indices.push(best);selected.insert(best,true)
+ }
+ for i in 20..total {indices.push(i)}
+ jev_order(mut db,result,indices)?
+}

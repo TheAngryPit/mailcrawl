@@ -1,0 +1,46 @@
+namespace mailcrawl
+
+fn syntax_failure(args:[str]) -> ArgumentError fails {std.Malformed} {
+    try {let _=arguments(args)?;fail std.Malformed {at:0}} catch {ArgumentError {message,usage}=>ArgumentError {message:message.clone(),usage},_=>?}
+}
+
+test "all command levels render help without touching files or initializing a model" {
+    let count=0u64
+    let root=cli_help(arguments(["--help"])?)
+    assert root.starts_with("usage: mailcrawl [-h] [--json] [--home HOME] [--config CONFIG]\n")
+    assert root.contains("  --home, --db HOME\n") && root.contains("connect one local archive to CrawlBar")
+    for command in std.text.split_whitespace(commands(Args {})) {
+        let a=arguments([command.clone(),"-h"])?
+        assert cli_help(a).contains("show this help message and exit")
+        count=count+1
+        for action in std.text.split_whitespace(commands(a)) {
+            let b=arguments([command.clone(),action.clone(),"--help"])?
+            assert cli_help(b).starts_with(std.text.join(["usage: mailcrawl",command.clone(),action.clone(),"[-h]"]," "))
+            count=count+1
+        }
+    }
+    assert count==36
+}
+
+test "invalid syntax prints the relevant usage and keeps operational errors separate" {
+    let missing=syntax_failure(["--json","import","mbox"])?
+    assert !missing.usage && missing.message.ends_with("mailcrawl import mbox: error: the following arguments are required: file, --account/--alias")
+    assert syntax_failure(["--home"])?.message.ends_with("argument --home/--db: expected one argument")
+    assert syntax_failure(["review","run","--now","later"])?.message.ends_with("argument --as-of/--now: invalid int value: 'later'")
+    let conflicting=syntax_failure(["upgrade","--account","personal","--check","--list-backups"])?
+    assert conflicting.message.ends_with("argument --list-backups: not allowed with argument --check")
+    let empty=syntax_failure(["--json","init"])?
+    assert empty.usage && empty.message=="init needs --account or --accounts"
+    let bad=syntax_failure(["--json","stats","--account","other\nunsafe"])?
+    assert bad.usage && bad.message.contains("other\\nunsafe") && !bad.message.contains("\n")
+}
+
+test "flags support literal values and aliases without merging different archive locations" {
+    let a=arguments(["--home=/lab","--json","search","--account=Personal","--label","a","--label=b","--","--dash"])?
+    assert a.json && a.value=="--dash" && a.label=="b"
+    let conflicting=syntax_failure(["--home","/lab","--db","/other","stats","--account","a"])?
+    assert conflicting.usage && conflicting.message.contains("conflicting")
+    assert syntax_failure(["--home=/lab","from-me","--account","team","--app"])?.message.contains("unrecognized arguments")
+    let literal=arguments(["--db","/lab","dry-run","--account","personal","--seed","-19"])?
+    assert get(literal,"seed")=="-19"
+}

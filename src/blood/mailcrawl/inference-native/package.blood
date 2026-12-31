@@ -1,0 +1,8 @@
+Package {
+ name: "inference-native"
+ version: "0.1.0"
+ ffi: Ffi {
+  symbols: ["mlx_*", "open", "mkdir", "flock", "close", "getpid", "getppid", "proc_pid_rusage", "sysctlbyname", "strcmp", "CF*", "CG*", "inference_error_handler", "inference_forward", "malloc", "free", "poll"]
+  macos: Link { libs: ["mlx", "c++"], frameworks: ["CoreFoundation", "CoreGraphics", "ImageIO", "Metal", "Foundation", "Accelerate", "QuartzCore"] }
+ }
+}

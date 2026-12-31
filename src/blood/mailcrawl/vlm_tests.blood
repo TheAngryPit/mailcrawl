@@ -1,0 +1,64 @@
+namespace mailcrawl
+test "MLX-VLM rejects malformed, truncated, nonfinite and unnormalized replies" {
+ let out=std.bytes.Bytes.new()
+ out.push_byte(0)
+ out.push_u32_be(6144)
+ for _ in 0..768 {out.push_u64_le(0)}
+ assert !vlm_valid(out)
+ out.put_u64_le(5,1.0f64.to_bits())
+ assert vlm_valid(out)
+ verify.property(seed:7001,trials:128) {mut t=>
+  !vlm_valid(out.view_of()[..t.bytes(6148).len()])
+ }
+ out.put_u64_le(13,0x7ff8000000000001)
+ assert !vlm_valid(out)
+}
+test "MLX-VLM separates model identities and refusal codes" {
+ verify.property(seed:7101,trials:64) {mut t=>
+  let n=t.bytes(50).len()+1
+  embedding_id("mlx-vlm",n)!=embedding_id("mlx",n) && embedding_id("mlx-vlm",n)!=embedding_id("mlx-vlm",n+1)
+ }
+ for i in 10..27 {assert vlm_error(VLM_BASE+i)!=""}
+ assert vlm_error(0)==""
+ assert vlm_error(VLM_BASE+27)==""
+}
+test "MLX-VLM archive media uses canonical digests only" {
+ verify.property(seed:7201,trials:128) {mut t=>
+  let digest=std.enc.hex_32(std.crypto.sha256(t.bytes(1024)))
+  vlm_digest_valid(digest) && !vlm_digest_valid(append_suffix(digest,"/"))
+ }
+ assert !vlm_digest_valid("../data")
+ assert !vlm_digest_valid("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff/")
+ assert embedding_id("mlx-vlm",2048).contains("segments-v4")
+}
+test "segment tails retain the last PCM samples without accepting partial frames" {
+ verify.property(seed:7301,trials:64) {mut t=>
+  let n=t.bytes(150).len()+1
+  let data=Vec.filled(n*2,1u8)
+  let packet=try {segment_packet(2,data)?} catch {std.Malformed {..}=>std.bytes.Bytes.new()}
+  packet.len()==330 && packet.view_of()[7+n*2]==1 && packet.view_of()[8+n*2]==0
+ }
+ assert try {let _=segment_packet(2,[1u8])?;false} catch {std.Malformed {..}=>true}
+ assert try {let _=segment_packet(3,[1u8,2u8])?;false} catch {std.Malformed {..}=>true}
+}
+test "MLX-VLM image mean cannot replace the audio and video ranking signal" {
+ let av=Vec.filled(768,0.0f64)
+ let image=Vec.filled(768,0.0f64)
+ av[0]=1.0
+ image[1]=1.0
+ let combined=vlm_mix_image(av,image)?
+ assert combined[0]>0.70 && combined[1]>0.70 && combined[2]==0.0
+ image[1]=0.0
+ image[0]=-1.0
+ assert try {let _=vlm_mix_image(av,image)?;false} catch {std.Malformed {..}=>true}
+}
+
+test "segment timestamps include offsets and clip partial tails" {
+ let (a,b)=segment_window(MediaClock {offset:500,duration:132000},3,6,3*442368)?
+ assert a==120500 && b==132500
+ verify.property(seed:7401,trials:100) {mut t=>
+  let n=t.bytes(300).len()
+  let (x,y)=try {segment_window(MediaClock {offset:250,duration:20000},2,1,2*(n+1))?} catch {std.Malformed {..}=>(0u64,0u64)}
+  x==10250 && y==10250+(n+16)/16
+ }
+}

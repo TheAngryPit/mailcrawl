@@ -1,0 +1,192 @@
+namespace mailcrawl
+
+fn pinned_knowledge_contract(root:str,scripts:str) needs {std.sys.Fs,std.os.Libc} fails {Failure,std.Malformed,std.sys.IoError} {
+    require(lab_root(scripts)?==root)?
+    let scripts_hash=std.enc.hex_32(std.crypto.sha256(read_local_text(join_path(scripts,"gmail-normalize.mjs"),65536)?))
+    if scripts_hash!="328689666afd699f628057cda6a824fe11f7d1979b385b1aefb8b8c4f79ecc42" {fail invalid("unrecognized Knowledge normalizer")}
+    let manifest_hash=std.enc.hex_32(std.crypto.sha256(read_local_text(join_path(scripts,"source-manifest.mjs"),65536)?))
+    if manifest_hash!="6c4dd2ca5b90cdd442ba4134dc41c6530714d6324f785cd2d51fde7a5de6e630" {fail invalid("unrecognized Knowledge manifest")}
+}
+
+fn discard_knowledge_stage(path:str,opened:std.sys.Stat) needs {std.sys.Stdio,std.sys.Fs} {
+    let meta=std.sys.Fs.lstat(path) ?? return
+    if meta.file_id()!=opened.file_id() {return}
+    let result=if meta.kind==.Dir {try std.sys.Fs.remove_tree(path)} else {try std.sys.Fs.remove(path)}
+    if result.is_err() {std.sys.Stdio.eprintln("mailcrawl: could not remove private Knowledge staging output")}
+}
+
+struct PublishedUnsynced {destination:str}
+
+fn publication_notice(destination:str,prepare:bool) -> str {
+    let doc=std.json.object()
+    doc.push("ok",.Bool {value:false})
+    doc.push("stage",.Str {value:"published"})
+    doc.push("published",.Bool {value:true})
+    doc.push("destination",.Str {value:destination.clone()})
+    doc.push("durability",.Str {value:"unknown"})
+    doc.push("detail",.Str {value:"Output published but the parent directory sync failed. Check the destination before retrying."})
+    if prepare {doc.push("error",.Str {value:"mail preparation failed"})}
+    else {doc.push("problem",.Str {value:"mailcrawl-error"})}
+    doc.finish().encode()
+}
+
+fn sync_knowledge_dir(parent:str) -> bool needs {std.sys.Fs} {
+    (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))) is .Ok(_)
+}
+
+fn publish_knowledge(temp:str,destination:str,opened:std.sys.Stat,sync:(str) -> bool from {sync})
+    needs {Publish,std.sys.Fs,std.os.Libc} fails {std.Malformed,std.sys.IoError,PublishedUnsynced} {
+    let parent=folder_of(destination)?
+    require(private_item(temp,opened.kind)?.file_id()==opened.file_id())?
+    publish(temp,destination)?
+    if !sync(parent) {fail PublishedUnsynced {destination:destination.clone()}}
+}
+
+priv fn normalize_selected(selected:KnowledgeSelection,address:str,items:[ReadMail]) -> KnowledgeNormalized
+    needs {Unicode} fails {Failure,std.Malformed} {
+    let account=kn_lower(kn_trim(address))?
+    if !account.contains("@") {fail invalid("invalid account address")}
+    let parsed=Vec.new<KNMessage>()
+    let re=read_patterns()?
+    let addr_re=kn_address_pattern()?
+    for msg in items {
+        let normalized=kn_read(msg,re,addr_re)?
+        if !included(msg.labels,"DRAFT") {parsed.push(move normalized)}
+    }
+    knowledge_normalized(selected.id,selected.historyId,account,parsed)?
+}
+
+fn publish_selection(mut db:Connection,req:KnowledgeRequest,address:str,mut stage:str)
+    needs {std.sys.Stdio,Unicode,SQLite,std.Unsafe,Publish,std.sys.Fs,std.os.Libc}
+    fails {SqlError,Failure,std.Malformed,std.sys.IoError,PublishedUnsynced} {
+    let temp=staging_name(req.target)
+    std.sys.Fs.create_dir_mode(temp,448)?
+    let opened=private_item(temp,.Dir)?
+    errdefer discard_knowledge_stage(temp,opened)
+    let batch=KnowledgeBatch {account:address.clone()}
+    for id in req.ids {
+        stage="reader"
+        let (history,items)=load_thread(mut db,id,req.strict)?
+        if req.strict {
+            let selected=checked_selection(id,history,items)?
+            if req.command=="prepare" {
+                stage="triage"
+                let rows=normalize_selected(selected,address,items)?
+                stage="snapshot"
+                let key=dec(batch.threads.len()+1)
+                knowledge_snapshot(mut db,items,address,selected,join_path(temp,key),join_path(req.target,key),rows.triage,rows.messages)?
+            }
+            batch.threads.push(move selected)
+        }
+        if req.command!="prepare" {
+            let view=thread_view(id,"gmail",address,history,items)?
+            if view.older>0 {std.sys.Stdio.eprintln(older_text(view.older,id))}
+            write_private(join_path(temp,append_suffix(id,".json")),append_suffix(view.data,"\n"),false)?
+        }
+    }
+    stage="completion"
+    if req.strict {write_private(join_path(temp,"batch.json"),std.json.encode(batch),false)?}
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(temp))?
+    publish_knowledge(temp,req.target,opened,sync_knowledge_dir)?
+}
+
+fn knowledge_read(mut req:KnowledgeRequest,mut stage:str) -> str
+    needs {std.sys.Stdio,Unicode,SQLite,std.Unsafe,Publish,std.sys.Fs,std.os.Libc}
+    fails {SqlError,Failure,std.Malformed,std.sys.IoError,PublishedUnsynced} {
+    let root=archive_root(mut req.archive)?
+    let (_,config)=anchored_lab_path(req.archive.config)?
+    require(lab_root(config)?==root)?
+    req.archive.config=move config
+    if req.command!="check" {
+        stage="destination"
+        let (_,target)=anchored_lab_path(req.target)?
+        guard_output(req.archive,target)?
+        req.target=move target
+    }
+    stage="reader"
+    let path=account_path(req.archive.home,req.archive.account)
+    if !std.sys.Fs.exists(path)? {fail Failure {status:2,name:"not-initialized",detail:"account is not initialized"}}
+    private_dir(req.archive.home)?
+    read_settings(mut req.archive)?
+    guard_files(path,false,false)?
+    let db=open_current(req.archive,path,req.archive.home)?
+    defer close(move db)
+    let address=lower(req.archive.email)
+    if address=="" {fail Failure {status:2,name:"no-address",detail:append_suffix("the mailcrawl config has no email for account ",req.archive.account)}}
+    if req.command=="check" {return std.text.join(["{\"ok\":true,\"account\":",std.json.encode(address),"}"],"")}
+    stage="destination"
+    let parent=folder_of(req.target)?
+    private_dir(parent)?
+    require(!lower(req.target).starts_with(append_suffix(lower(req.archive.home),"/")))?
+    require(private_item(parent,.Dir)?.file_id()!=private_item(req.archive.home,.Dir)?.file_id())?
+    if (try std.os.lstat(req.target)) is .Ok(_) {fail invalid("output already exists")}
+    if req.command=="list" {
+        let temp=staging_name(req.target)
+        let file=create_private(temp)?
+        defer std.sys.Fs.close_quiet(move file)
+        let opened=std.sys.Fs.stat_fd(file)?
+        errdefer discard_knowledge_stage(temp,opened)
+        let count=knowledge_listing(db,req.after,address,file)?
+        std.sys.Fs.sync(file,.Ordered)?
+        publish_knowledge(temp,req.target,opened,sync_knowledge_dir)?
+        return std.json.encode(KnowledgeResult {threads:count})
+    }
+    if req.command=="prepare" {
+        stage="triage"
+        if req.scripts!="" {
+            let (_,scripts)=anchored_lab_path(req.scripts)?
+            pinned_knowledge_contract(root,scripts)?
+        }
+    }
+    publish_selection(mut db,req,address,mut stage)?
+    std.json.encode(KnowledgeResult {threads:req.ids.len()})
+}
+
+fn knowledge_usage(action:str) -> str {
+    let flags=" [--account ALIAS] [--home DIR] [--config PATH] [--json]"
+    let list=" --after SECONDS [--sent] --output NEW_FILE"
+    let threads=" [--strict] --id THREAD_ID ... --output-dir NEW_DIR"
+    let prepare=" --id THREAD_ID ... --output-dir NEW_DIR [--scripts PINNED_DIR]"
+    let tail=match action {
+        "check"=>"",
+        "list"=>list.clone(),
+        "threads"=>threads.clone(),
+        "prepare"=>prepare.clone(),
+        _=>return std.text.join(["Usage: mailcrawl knowledge check|list|threads|prepare",flags,"\n  list",list,"\n  threads",threads,"\n  prepare",prepare],"")
+    }
+    std.text.join(["Usage: mailcrawl knowledge ",action.clone(),flags,tail],"")
+}
+
+fn knowledge_main(args:[str],home:str) -> u8
+    needs {std.sys.Env,std.sys.Stdio,Unicode,SQLite,std.Unsafe,Publish,std.sys.Fs,std.os.Libc}
+    fails {std.sys.IoError} {
+    if args.len()==1 && (args[0]=="--help" || args[0]=="-h") {
+        output_line(knowledge_usage(""))?
+        return 0
+    }
+    let stage="arguments"
+    let code=0u8
+    let failure=invalid("invalid archive or arguments")
+    let result=try {
+        let req=knowledge_args(args,home,std.sys.Env.var_non_empty("MAILCRAWL_HOME") ?? "",std.sys.Env.var_non_empty("MAILCRAWL_CONFIG") ?? "")?
+        if req.archive.help {output_line(knowledge_usage(req.command))?;return 0}
+        knowledge_read(mut req,mut stage)?
+    } catch {
+        PublishedUnsynced {destination}=>{
+            output_line(publication_notice(destination,!args.is_empty() && args[0]=="prepare"))?
+            return 2
+        },
+        Failure {status,name,detail}=>{code=2;failure=Failure {status,name:name.clone(),detail:detail.clone()};""},
+        SqlError {..}=>{code=2;failure=invalid("archive read failed");""},
+        std.sys.IoError {..}=>{code=2;failure=invalid("files unavailable");""},
+        std.Malformed {..}=>{code=2;""}
+    }
+    if code==0 {output_line(result)?;return 0}
+    if !args.is_empty() && args[0]=="prepare" {
+        output_line(std.text.join(["{\"ok\":false,\"error\":\"mail preparation failed\",\"stage\":",std.json.encode(stage),"}"],""))?
+    } else {
+        let problem=if contains_word("not-initialized no-address",failure.name) {failure.name.clone()} else {"mailcrawl-error"}
+        output_line(std.text.join(["{\"ok\":false,\"problem\":",std.json.encode(problem),",\"detail\":",std.json.encode(failure.detail),"}"],""))?
+    }
+    2
+}

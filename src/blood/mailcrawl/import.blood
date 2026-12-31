@@ -1,0 +1,222 @@
+namespace mailcrawl
+priv fn provenance(a0:str,a1:str,a2:str,a3:str) -> str {
+    let payload=std.text.join(["gog",a0.clone(),a1.clone(),a2.clone(),a3.clone()],"\n")
+    std.enc.hex_32(std.crypto.sha256(payload))
+}
+priv fn dec(x:u64) -> str {
+    let v=std.bytes.Bytes.new()
+    v.push_u64(x)
+    v.to_str() ?? ""
+}
+priv struct Source {
+    intake:Intake,save:bool=false,path:str,max_records:u64,start:u64=0,active:bool=false,
+    skip:bool=false,blank:bool=true,sep:str="",msg:std.bytes.Bytes,count:u64=0
+}
+
+priv fn emit(mut db:Connection,mut store:Store,mut s:Source) needs {std.sys.Process,Unicode,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,std.sys.IoError,std.Malformed} {
+    if !s.active {return}
+    if s.skip {refuse(mut s.intake.counts,s.start,"input_limit");return}
+    let end=if s.blank && s.msg.len()>=2 {s.msg.len()-2} else {s.msg.len()}
+    let limits=Limits {save:s.save,payload:std.bytes.Bytes.new()}
+    let m=try {parse(s.msg.view_of()[..end],s.sep,mut limits)?}
+        catch {
+            Refusal {reason} => {refuse(mut s.intake.counts,s.start,reason);return},
+            std.Malformed {..} => {refuse(mut s.intake.counts,s.start,"unparseable");return}
+        }
+    try {prepare_files(mut store,mut m,limits.payload)?} catch {
+        Refusal {reason}=>{refuse(mut s.intake.counts,s.start,reason);return},
+        _=>?
+    }
+    let ids=mbox_ids(mut db,mut s.intake.labels,m.envelope.labels)?
+    let receipt=mbox_receipt(mut db,s.sep,m.envelope.date,s.intake.now)?
+    let path=std.text.join(["mbox:",s.path.clone(),"#",dec(s.start)],"")
+    write_mail(mut db,mut store,mut s.intake,m,Origin {path:move path,receipt:move receipt,ids:move ids},limits.payload)?
+    if store.home.contains("/.mailcrawl-native/") {
+        let bytes=profile_mbox_raw(s.msg.view_of()[..end])?
+        profile_store(mut db,m.mid,m.raw,"mime",bytes.view_of())?
+    }
+}
+
+priv fn feed(mut db:Connection,mut store:Store,input:[u8],eol:bool,offset:u64,mut s:Source) needs {std.sys.Process,Unicode,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,std.sys.IoError,std.Malformed} {
+    let end=input.len()
+    if eol {while end>0 && input[end-1]==13 {end=end-1}}
+    let line=input[..end]
+    if input.len()+(if eol {1} else {0})>1048576 {s.skip=true;s.msg.clear()}
+    else if s.blank && starts(line,"From ") {
+        emit(mut db,mut store,mut s)?
+        s.start=offset
+        s.count=s.count+1
+        require(s.count<=s.max_records)?
+        s.active=true
+        s.skip=false
+        s.sep=std.text.from_utf8_lossy(line)
+        s.msg.clear()
+    } else if !s.active {require(end==0)?}
+    else if !s.skip {
+        if s.msg.len()+end+(if eol {2} else {0})>67108864 {s.skip=true;s.msg.clear()}
+        else {
+            let n:u64=0
+            while n<end && line[n]==62 {n=n+1}
+            if n>0 && starts(line[n..],"From ") {s.msg.push_bytes(line[1..])}
+            else {s.msg.push_bytes(line)}
+            if eol {s.msg.push_str("\r\n")}
+        }
+    }
+    s.blank=end==0 && eol
+}
+
+@derive(std.Json)
+struct ImportCost {policy:str="",charged:u64=0,images:u64=0}
+
+@derive(std.Json)
+struct Prefix {bytes:u64=0,records:u64=0,digest:str="",cost:ImportCost=ImportCost {}}
+
+fn trusted_prefix(mut db:Connection,path:str,previous:str,policy:str) -> Prefix needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    batch(mut db,"CREATE TABLE IF NOT EXISTS p4_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),bytes INTEGER NOT NULL,digest TEXT NOT NULL,records INTEGER NOT NULL,path TEXT NOT NULL,last_hash TEXT NOT NULL); CREATE TABLE IF NOT EXISTS blood_input(id INTEGER PRIMARY KEY CHECK(id=1),policy TEXT NOT NULL,extendible INTEGER NOT NULL);")?
+    let row=sql(mut db,"SELECT json_object('path',p.path,'hash',p.last_hash,'bytes',p.bytes,'records',p.records,'digest',p.digest,'cost',json(CASE WHEN i.extendible=1 AND json_valid(i.policy) THEN i.policy END)) FROM p4_checkpoint AS p LEFT JOIN blood_input AS i USING(id) JOIN import_runs AS r ON r.run_id=(SELECT max(run_id) FROM import_runs WHERE source='mbox') WHERE p.id=1 AND p.bytes>0 AND p.records>0 AND p.digest=(SELECT value FROM cursors WHERE account_id=1 AND stream='mbox') AND p.digest=r.source_manifest_sha256 AND p.last_hash=(SELECT row_hash FROM ledger ORDER BY seq DESC LIMIT 1) AND p.records=r.n_seen",[])?
+    if previous!="" {
+        require(previous.len()==64 && row!="")?
+        let latest=json_value(row)?
+        require(json_text(latest,"path")!=path && json_text(latest,"hash")==previous)?
+        return Prefix {}
+    }
+    if row=="" {return Prefix {}}
+    let info=json_value(row)?
+    if json_text(info,"path")!=path {return Prefix {}}
+    let budget=json_part(info,"cost")
+    if json_text(budget,"policy")!=policy {return Prefix {}}
+    let charged=json_part(budget,"charged").as_u64() ?? return Prefix {}
+    let images=json_part(budget,"images").as_u64() ?? return Prefix {}
+    Prefix {bytes:json_part(info,"bytes").as_u64() ?? 0,records:json_part(info,"records").as_u64() ?? 0,
+        digest:json_text(info,"digest"),cost:ImportCost {policy:policy.clone(),charged,images}}
+}
+
+priv fn limit_mib(s:str) -> u64 fails {std.Malformed} {
+    let n=std.num.parse_u64(s) ?? 0
+    require(n>=1 && n<=65536)?
+    n
+}
+@derive(std.Json)
+priv struct Report {bytes:u64,verified:u64,parsed:u64,seen:u64,added:u64,digest:str,counts:Counts,unmapped:Vec<str>}
+fn ingest_mbox(mut db:Connection,move intake:Intake, path:str, max_mib:u64, previous:str, home:str, export:bool) -> Report needs {std.sys.Process,Unicode,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,std.sys.IoError,std.Malformed,std.Overflow} {
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let initial=std.sys.Fs.stat_fd(fd)?
+    require(initial.kind==.File && initial.len<=max_mib*1048576 && initial==private_item(path,.File)?)?
+    std.sys.Fs.lock(fd,.SharedNonBlocking)?
+    let guard=import_guard(home)?
+    defer std.sys.Fs.close_quiet(move guard)
+    exec(mut db,"BEGIN IMMEDIATE",[])?
+    errdefer rollback(mut db)
+    let store=Store {home:home.clone(),export}
+    errdefer cleanup(store)
+    verify_account(mut db)?
+    let started=sql(mut db,"SELECT unixepoch()",[])?
+    require(sql(mut db,"PRAGMA journal_mode",[])?=="wal" && sql(mut db,"PRAGMA foreign_keys",[])?=="1")?
+    let empty=sql(mut db,"SELECT 1 FROM messages LIMIT 1",[])?==""
+    watch_changes(mut db)?
+    read_labels(mut db,mut intake.labels)?
+    for seed in intake.seed {upsert_label(mut db,mut intake.labels,seed)?}
+    let map_hash=mapping_digest(intake.labels.overrides)
+    let policy=std.enc.hex_32(std.crypto.sha256(std.text.join([map_hash.clone(),bool_param(export),std.json.encode(intake.aliases.names),std.json.encode(intake.seed),dec(max_mib)],"\n")))
+    let base=trusted_prefix(mut db,path,previous,policy)?
+    if base.bytes>initial.len || base.bytes==0 || base.records==0 || intake.labels.catalogue.len()!=0 {base=Prefix {}}
+    if base.bytes>0 && base.bytes<initial.len {
+        if initial.len-base.bytes<5 || !starts(std.sys.Fs.read_exact_at(fd,base.bytes,5)?,"From ") {base=Prefix {}}
+    }
+    let prefix=base.bytes
+    let count=base.records
+    let expected=base.digest
+    intake.images=base.cost.images
+    store.charged=base.cost.charged
+    intake.now=std.num.parse_u64(started)?
+    intake.counts.n_seen=count
+    intake.counts.n_dup=count
+    intake.max_images=max_mib*524288
+    store.max_images=intake.max_images
+    store.max_extract=max_mib*131072
+    require(intake.images<=intake.max_images && store.charged<=store.max_extract)?
+    let discarding=false
+    let manifest=std.crypto.Sha256.new()
+    let data=std.bytes.Bytes.with_capacity(262144)
+    let s=Source {intake:move intake,save:store.export,path:path.clone(),max_records:max_mib*100000/512,msg:std.bytes.Bytes.new()}
+    let carry=std.bytes.Bytes.new()
+    let total:u64=0
+    let offset:u64=prefix
+    let checked=prefix==0
+    require(count<=s.max_records)?
+    while true {
+        data.clear()
+        if std.sys.Fs.read_some(fd,mut data)?==0 {break}
+        let d=data.view_of()
+        require(total+d.len()<=max_mib*1048576)?
+        let pos:u64=0
+        if !checked {
+            pos=if prefix-total<d.len() {prefix-total} else {d.len()}
+            manifest.update(d[..pos])
+            if total+pos==prefix {
+                let sum=[0u8;32]
+                manifest.finish_into(mut sum)
+                checked=true
+                if std.enc.hex_32(sum)!=expected {
+                    require((fd.lseek(0,0) ?? 1)==0)?
+                    prefix=0
+                    count=0
+                    s.intake.images=0
+                    store.charged=0
+                    s.intake.counts.n_seen=0
+                    s.intake.counts.n_dup=0
+                    total=0
+                    offset=0
+                    manifest=std.crypto.Sha256.new()
+                    continue
+                }
+            }
+        }
+        manifest.update(d[pos..])
+        while pos<d.len() {
+            let end=std.bytes.find_byte(d,pos,d.len(),10)
+            if discarding || carry.len()+end-pos>1048576 {
+                discarding=end==d.len()
+                s.skip=true
+                s.blank=false
+                s.msg.clear()
+                carry.clear()
+            } else if end==d.len() {carry.push_bytes(d[pos..end])}
+            else if carry.is_empty() {feed(mut db,mut store,d[pos..end],true,offset,mut s)?}
+            else {
+                carry.push_bytes(d[pos..end])
+                feed(mut db,mut store,carry,true,offset,mut s)?
+                carry.clear()
+            }
+            if end<d.len() {offset=total+end+1}
+            pos=end+1
+        }
+        total=total+d.len()
+    }
+    if !carry.is_empty() {feed(mut db,mut store,carry,false,offset,mut s)?}
+    require(checked && count+s.count<=s.max_records && (s.active || total==prefix && count>0))?
+    emit(mut db,mut store,mut s)?
+    let digest=std.enc.hex_32(manifest.finish())
+    require(count+s.count==s.intake.counts.n_seen)?
+    let unmapped=repair_labels(mut db,lab_root(path) ?? "",s.intake.labels.overrides,s.intake.aliases,false,empty)?
+    let hash=finish_intake(mut db,s.intake.counts,started,digest,"")?
+    let extendible=s.intake.labels.catalogue.len()==0 && s.blank && s.intake.counts.n_error==0 && s.intake.counts.n_refused==0 && s.intake.counts.n_reconciled==0
+    exec(mut db,"INSERT OR REPLACE INTO p4_checkpoint VALUES(1,?,?,?,?,?)",[dec(total),digest.clone(),dec(count+s.count),path.clone(),hash.clone()])?
+    let cost=ImportCost {policy:policy.clone(),charged:store.charged,images:s.intake.images}
+    exec(mut db,"INSERT OR REPLACE INTO blood_input VALUES(1,?,?)",[std.json.encode(cost),bool_param(extendible)])?
+    require(total==initial.len && std.sys.Fs.stat_fd(fd)?==initial && private_item(path,.File)?==initial)?
+    exec(mut db,"COMMIT",[])?
+    retire_raw(mut db,home,s.intake.stale)
+    let report=Report {bytes:total,verified:prefix,parsed:s.count,seen:count+s.count,added:s.intake.counts.n_new,digest:digest.clone(),counts:s.intake.counts.clone(),unmapped:move unmapped}
+    report
+}
+
+fn import_guard(home:str) -> std.os.Fd needs {std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed} {
+    let lock_path=std.text.join([home.clone(),".import.lock"],"/")
+    let guard=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path),.ReadWriteCreateNoFollow,384)?
+    errdefer std.sys.Fs.close_quiet(move guard)
+    require(std.sys.Fs.stat_fd(guard)?==private_item(lock_path,.File)?)?
+    std.sys.Fs.lock(guard,.ExclusiveNonBlocking)?
+    move guard
+}

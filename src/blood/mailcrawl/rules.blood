@@ -1,0 +1,109 @@
+namespace mailcrawl
+
+struct RuleBatch {after:str,inputs:Vec<RuleInput>}
+
+priv fn decision_page(mut db:Connection,after:str,now:i64,apply:bool) -> RuleBatch needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let stmt=std.text.join([
+        "SELECT json_object('current',",decision_columns(),",",
+        "'outbound',EXISTS(SELECT 1 FROM messages m WHERE m.thread_pk=t.thread_pk AND m.is_from_me=1),",
+        "'muted',EXISTS(SELECT 1 FROM thread_mutes tm WHERE tm.thread_pk=t.thread_pk AND (tm.until IS NULL OR tm.until>=cast(?2 AS INTEGER)))) ",
+        "FROM threads t LEFT JOIN decisions d ON d.thread_pk=t.thread_pk AND d.superseded_by IS NULL WHERE t.thread_pk>cast(?1 AS INTEGER) ",
+        if apply {"AND (d.decision_id IS NULL OR (d.origin<>'human' AND (d.next_state IN ('waiting','read_later') OR d.rule_id='harness'))) "} else {""},
+        "ORDER BY t.thread_pk LIMIT 256"
+    ],"")
+    let next=""
+    let inputs=Vec.new<RuleInput>()
+    for raw in query(mut db,stmt,[after.clone(),std.text.show(now)])? {
+        let v=json_value(raw)?
+        let prior=json_part(v,"current")
+        let row=DecisionRow {pk:json_text(prior,"pk"),tid:json_text(prior,"tid"),current:read_decision(prior)}
+        next=row.pk.clone()
+        if apply && row.current.id!=0 {
+            if revive_holds(mut db,row)? {continue}
+            if !contains_word("waiting read_later",row.current.next_state) && revive_kind(row.current)=="" {continue}
+        }
+        inputs.push(RuleInput {row:move row,outbound:json_integer(v,"outbound",0)==1,muted:json_integer(v,"muted",0)==1})
+    }
+    RuleBatch {after:move next,inputs:move inputs}
+}
+
+priv fn classify_single(mut seen:Observations,input:RuleInput,cfg:RuleConfig,now:i64,policy:TimePolicy,apply:bool,dates:bool)
+    -> Option<Decision> needs {Unicode} fails {std.Malformed} {
+    seen.signals.muted=input.muted
+    finish_signals(mut seen.signals,cfg)
+    let current=input.row.current
+    let d=if !apply || current.id==0 || current.rule_id=="harness" && revive_kind(current)!="" {
+        classify(seen.signals,cfg,now)?
+    } else {next_rule(current,seen.signals,now,cfg) ?? return .None}
+    if dates {
+        let scan=std.mem.replace(mut seen.time,TimeScan {})
+        seen.facts=finish_time(move scan,now)
+        let _=apply_time(mut d,seen.facts,now,policy)?
+    }
+    .Some(move d)
+}
+
+priv fn rule_page(mut db:Connection,page:RuleBatch,cfg:RuleConfig,taxonomy:Taxonomy,now:i64,policy:TimePolicy,mode:str,mut report:Breakdown)
+    needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed,Failure} {
+    if page.inputs.is_empty() {return}
+    let apply=mode=="rules"
+    let dates=mode!="stats"
+    let keys=Vec.new<str>()
+    for input in page.inputs {keys.push(input.row.pk.clone())}
+    let ids=std.json.encode(keys)
+    let q=mailcrawl.rows.open(db,message_signals_sql())?
+    defer mailcrawl.rows.Cursor.close(move q)
+    q.bind(1,ids)?
+    let more=q.next()?
+    let current=if more {q.text(0)?} else {""}
+    let changes=Vec.new<(u64,Decision)>()
+    for i in 0..page.inputs.len() {
+        let input=page.inputs[i]
+        let seen=Observations {}
+        while more && current==input.row.pk {
+            signal_step(mut seen,cfg,taxonomy,q,now,input.outbound,mut report)?
+            more=q.next()?
+            if more {current=q.text(0)?}
+        }
+        let d=classify_single(mut seen,input,cfg,now,policy,apply,dates)? ?? continue
+        if apply {changes.push((i,move d))}
+        else {report_thread(mut report,mut seen.summary,input.row,d,seen.facts)}
+    }
+    if more {fail SqlError {code:100}}
+    for change in changes {
+        let (index,decision)=change
+        let _=store_decision(mut db,page.inputs[index].row,decision,now)?
+    }
+}
+
+fn evaluate_rules(mut db:Connection,cfg:RuleConfig,taxonomy:Taxonomy,now:i64,policy:TimePolicy,mode:str,mut report:Breakdown)
+    needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed,Failure} {
+    let after="0"
+    while true {
+        let page=decision_page(mut db,after,now,mode=="rules")?
+        if page.after=="" {break}
+        rule_page(mut db,page,cfg,taxonomy,now,policy,mode,mut report)?
+        after=page.after.clone()
+    }
+}
+
+fn rules_coverage(mut db:Connection) -> str needs {SQLite,std.Unsafe} fails {SqlError} {
+    sql(mut db,std.text.join([
+        "WITH active AS (SELECT next_state,coalesce(rule_id,'None') AS rid FROM decisions WHERE superseded_by IS NULL) ",
+        "SELECT json_object('by_rule',json((SELECT json_group_object(rid,n) FROM (SELECT rid,count(*) AS n FROM active GROUP BY rid))),",
+        "'by_state',json((SELECT json_group_object(next_state,n) FROM (SELECT next_state,count(*) AS n FROM active GROUP BY next_state))),",
+        "'ok',json('true'),'rules_version','rules-v4','threads',(SELECT count(*) FROM threads),'covered',(SELECT count(*) FROM active))"
+    ],""),[])?
+}
+
+fn apply_rules(mut db:Connection,cfg:RuleConfig,now:i64,policy:TimePolicy) -> str
+    needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed,Failure} {
+    exec(mut db,"BEGIN IMMEDIATE",[])?
+    errdefer rollback(mut db)
+    let taxonomy=empty_taxonomy()
+    let unused=new_report("rules",taxonomy)
+    evaluate_rules(mut db,cfg,taxonomy,now,policy,"rules",mut unused)?
+    let result=rules_coverage(mut db)?
+    exec(mut db,"COMMIT",[])?
+    move result
+}

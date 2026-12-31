@@ -1,0 +1,169 @@
+--- a/libpff/libpff_record_entry.h
++++ b/libpff/libpff_record_entry.h
+@@ -50,6 +50,9 @@
+ 	 */
+ 	uint8_t *value_data;
+ 
++	libfdata_stream_t *value_stream;
++	libbfio_handle_t *value_file_io_handle;
++
+ 	/* The value data size
+ 	 */
+ 	size_t value_data_size;
+@@ -129,8 +132,8 @@
+ int libpff_record_entry_set_value_data_from_list(
+      libpff_record_entry_t *record_entry,
+      libbfio_handle_t *file_io_handle,
+-     libfdata_list_t *value_data_list,
+-     libfcache_cache_t *value_data_cache,
++     libfdata_list_t **value_data_list,
++     libfcache_cache_t **value_data_cache,
+      libcerror_error_t **error );
+ 
+ int libpff_record_entry_set_value_data_from_stream(
+--- a/libpff/libpff_record_entry.c
++++ b/libpff/libpff_record_entry.c
+@@ -160,6 +160,15 @@
+ 	}
+ 	if( *internal_record_entry != NULL )
+ 	{
++		if( ( *internal_record_entry )->value_stream != NULL )
++		{
++			if( libfdata_stream_free( &( ( *internal_record_entry )->value_stream ), error ) != 1 )
++			{
++				memory_free( *internal_record_entry );
++				*internal_record_entry = NULL;
++				return( -1 );
++			}
++		}
+ 		if( ( *internal_record_entry )->value_data != NULL )
+ 		{
+ 			memory_free(
+@@ -214,6 +223,12 @@
+ 		return( 1 );
+ 	}
+ 	internal_source_record_entry = (libpff_internal_record_entry_t *) source_record_entry;
++	if( internal_source_record_entry->value_stream != NULL )
++	{
++		libcerror_error_set( error, LIBCERROR_ERROR_DOMAIN_RUNTIME, LIBCERROR_RUNTIME_ERROR_UNSUPPORTED_VALUE,
++		 "%s: cloning a streamed record entry is unsupported.", function );
++		return( -1 );
++	}
+ 
+ 	if( libpff_record_entry_initialize(
+ 	     (libpff_record_entry_t **) &internal_destination_record_entry,
+@@ -526,6 +541,12 @@
+ 
+ 		return( -1 );
+ 	}
++	if( internal_record_entry->value_stream != NULL )
++	{
++		libcerror_error_set( error, LIBCERROR_ERROR_DOMAIN_RUNTIME, LIBCERROR_RUNTIME_ERROR_UNSUPPORTED_VALUE,
++		 "%s: streamed value has no contiguous data.", function );
++		return( -1 );
++	}
+ 	*value_data      = internal_record_entry->value_data;
+ 	*value_data_size = internal_record_entry->value_data_size;
+ 
+@@ -645,17 +666,19 @@
+ int libpff_record_entry_set_value_data_from_list(
+      libpff_record_entry_t *record_entry,
+      libbfio_handle_t *file_io_handle,
+-     libfdata_list_t *value_data_list,
+-     libfcache_cache_t *value_data_cache,
++     libfdata_list_t **value_data_list,
++     libfcache_cache_t **value_data_cache,
+      libcerror_error_t **error )
+ {
+ 	libfdata_stream_t *value_data_stream = NULL;
+-	static char *function                = "libpff_record_entry_set_value_data_from_list";
++	libpff_internal_record_entry_t *entry = (libpff_internal_record_entry_t *) record_entry;
++	size64_t stream_size = 0;
++	static char *function = "libpff_record_entry_set_value_data_from_list";
+ 
+ 	if( libpff_descriptor_data_stream_initialize(
+ 	     &value_data_stream,
+-	     value_data_list,
+-	     value_data_cache,
++	     *value_data_list,
++	     *value_data_cache,
+ 	     LIBPFF_DESCRIPTOR_DATA_STREAM_DATA_HANDLE_FLAG_NON_MANAGED,
+ 	     error ) != 1 )
+ 	{
+@@ -668,6 +691,29 @@
+ 
+ 		goto on_error;
+ 	}
++	if( entry != NULL && entry->identifier.entry_type == LIBPFF_ENTRY_TYPE_ATTACHMENT_DATA_OBJECT
++	 && entry->identifier.value_type == LIBPFF_VALUE_TYPE_BINARY_DATA )
++	{
++		if( libfdata_stream_get_size( value_data_stream, &stream_size, error ) != 1 ) goto on_error;
++		if( stream_size > (size64_t) MEMORY_MAXIMUM_ALLOCATION_SIZE )
++		{
++			if( stream_size > (size64_t) SSIZE_MAX || entry->value_data != NULL || entry->value_stream != NULL )
++			{
++				libcerror_error_set( error, LIBCERROR_ERROR_DOMAIN_RUNTIME, LIBCERROR_RUNTIME_ERROR_VALUE_OUT_OF_BOUNDS,
++				 "%s: invalid streamed value size or state.", function );
++				goto on_error;
++			}
++			if( libfdata_stream_free( &value_data_stream, error ) != 1 ) goto on_error;
++			if( libpff_descriptor_data_stream_initialize( &value_data_stream, *value_data_list, *value_data_cache,
++			     LIBPFF_DESCRIPTOR_DATA_STREAM_DATA_HANDLE_FLAG_MANAGED, error ) != 1 ) goto on_error;
++			*value_data_list = NULL;
++			*value_data_cache = NULL;
++			entry->value_stream = value_data_stream;
++			entry->value_file_io_handle = file_io_handle;
++			entry->value_data_size = (size_t) stream_size;
++			return( 1 );
++		}
++	}
+ 	if( libpff_record_entry_set_value_data_from_stream(
+ 	     record_entry,
+ 	     file_io_handle,
+@@ -2960,6 +3006,25 @@
+ 
+ 		return( -1 );
+ 	}
++	if( internal_record_entry->value_stream != NULL )
++	{
++		ssize_t count;
++		if( internal_record_entry->value_data_offset >= (off64_t) internal_record_entry->value_data_size ) return( 0 );
++		if( buffer_size > internal_record_entry->value_data_size - (size_t) internal_record_entry->value_data_offset )
++			buffer_size = internal_record_entry->value_data_size - (size_t) internal_record_entry->value_data_offset;
++		if( buffer_size == 0 ) return( 0 );
++		count = libfdata_stream_read_buffer_at_offset( internal_record_entry->value_stream,
++		 (intptr_t *) internal_record_entry->value_file_io_handle, buffer, buffer_size,
++		 internal_record_entry->value_data_offset, 0, error );
++		if( count != (ssize_t) buffer_size )
++		{
++			libcerror_error_set( error, LIBCERROR_ERROR_DOMAIN_IO, LIBCERROR_IO_ERROR_READ_FAILED,
++			 "%s: unable to read complete streamed value.", function );
++			return( -1 );
++		}
++		internal_record_entry->value_data_offset += count;
++		return( count );
++	}
+ 	if( ( internal_record_entry->value_data == NULL )
+ 	 || ( internal_record_entry->value_data_offset >= (off64_t) internal_record_entry->value_data_size ) )
+ 	{
+--- a/libpff/libpff_table.c
++++ b/libpff/libpff_table.c
+@@ -9873,15 +9873,15 @@
+ 		}
+ 	}
+ /* TODO is this check necessary do entry values get read more than once ? */
+-	if( record_entry->value_data == NULL )
++	if( ( record_entry->value_data == NULL ) && ( record_entry->value_stream == NULL ) )
+ 	{
+ 		if( value_data_list != NULL )
+ 		{
+ 			result = libpff_record_entry_set_value_data_from_list(
+ 			          (libpff_record_entry_t *) record_entry,
+ 			          file_io_handle,
+-			          value_data_list,
+-			          value_data_cache,
++			          &value_data_list,
++			          &value_data_cache,
+ 			          error );
+ 		}
+ 		else

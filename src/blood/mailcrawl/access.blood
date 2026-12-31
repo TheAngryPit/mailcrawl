@@ -1,0 +1,101 @@
+namespace mailcrawl
+fn folder_of(path:str) -> str fails {std.Malformed} {
+    std.path.parent(path) ?? fail std.Malformed {at:0}
+}
+
+fn guard_output(a:Args,path:str) needs {std.sys.Fs,std.os.Libc} fails {Failure,std.sys.IoError,std.Malformed} {
+    if path=="" {fail invalid("missing output destination")}
+    let root=lab_root(path)?
+    let target=lower(path)
+    if root!=lab_root(a.home)? || target==lower(a.config) || target==lower(get(a,"rules")) || target==lower(get(a,"taxonomy")) {
+        fail invalid("output conflicts with an input")
+    }
+    guard_storage(a.home,path,root)?
+}
+
+fn guard_storage(home:str,path:str,root:str) fails {Failure} {
+    let target=lower(path)
+    let prefix=append_suffix(lower(home),"/")
+    let under=target.starts_with(prefix)
+    let offset=if under {prefix.len()} else {root.len()+1}
+    if offset>=target.len() {fail invalid("missing output destination")}
+    let first=true
+    for part in target[offset..].clone().split("/") {
+        let blobs=under && first && (part=="images" || part=="attachments")
+        if part.ends_with(".db") || part.ends_with(".db-wal") || part.ends_with(".db-shm") || part.ends_with(".db-journal") ||
+           part.ends_with(".raw") || part==".mailcrawl-backups" || blobs {
+            fail invalid("output conflicts with archive storage")
+        }
+        first=false
+    }
+}
+
+fn touch_private(path:str,secure:bool) needs {std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed} {
+    let st=try {std.os.lstat(path)?} catch {_=>fail std.Malformed {at:0}}
+    let uid=std.os.current_euid() ?? fail std.Malformed {at:0}
+    let meta=std.sys.stat_meta(st)
+    require(std.sys.stat_uid(st)==uid && std.sys.stat_nlink(st)==1 && meta.kind==.File)?
+    if secure && (meta.mode & 511)!=384 {
+        let f=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move f)
+        require(std.sys.Fs.stat_fd(f)?==meta)?
+        std.sys.set_file_mode(f,384)?
+        let _=private_item(path,.File)?
+    }
+}
+
+fn guard_files(path:str,fresh:bool,secure:bool) needs {std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed} {
+    if !fresh {touch_private(path,secure)?}
+    for s in ["-wal","-shm","-journal"] {
+        let side=append_suffix(path,s)
+        if (try std.os.lstat(side)) is .Ok(_) {
+            require(!fresh)?
+            touch_private(side,secure)?
+        }
+    }
+}
+
+fn purge_expired(mut db:Connection) needs {SQLite,std.Unsafe} fails {SqlError} {
+    let expiring="SELECT thread_pk FROM threads WHERE derived_expires_at_ms<=cast(unixepoch('subsec')*1000 as integer)"
+    if sql(mut db,append_suffix(append_suffix("SELECT EXISTS(",expiring),")"),[])?!="1" {return}
+    transaction(mut db) {mut tx=>
+        if mcr_table(mut tx,"blood_media_segments")? {
+            exec(mut tx,std.text.join(["DELETE FROM blood_media_segments WHERE thread_pk IN (",expiring.clone(),")"],""),[])?
+        }
+        for t in ["jev_answers","jev_rerank"] {
+            exec(mut tx,std.text.join(["DELETE FROM ",t.clone()," WHERE thread_pk IN (",expiring.clone(),")"],""),[])?
+        }
+    }?
+}
+
+fn readonly_action(a:Args) -> bool {
+    a.cmd=="knowledge" || a.cmd=="metadata" || a.cmd=="bench" || a.cmd=="rules" && has(a,"reevaluate") && !has(a,"apply") || a.cmd=="forget" && !has(a,"yes") || a.cmd=="from-me" && !has(a,"apply") || a.cmd=="upgrade" && has(a,"check") || a.cmd=="crawlbar" && a.action!="refresh" || a.cmd=="dry-run" || a.cmd=="review" && a.action=="queue"
+}
+
+fn open_current(a:Args,path:str,home:str) -> Connection needs {Unicode,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    let write=!readonly_action(a)
+    let db=open_database(path,if write {2} else {1},5000)?
+    errdefer close(move db)
+    options(mut db,write)?
+    db.account=a.account.clone()
+    db.email=a.email.clone()
+    if !write {exec(mut db,"BEGIN",[])?}
+    let before=selected_version(mut db,a.account)?
+    if write {guard_files(path,false,true)?}
+    if before<18 {
+        if !write {fail unsupported()}
+        upgrade_live(mut db,path,home,a.account)?
+    }
+    verify_account(mut db)?
+    if write && a.email!="" && !contains_word("stats forget",a.cmd) {
+        try {profile_auto(mut db,lab_root(home)?)?} catch {
+            std.Malformed {..} | std.sys.IoError {..} => fail damaged("MCR2 migration failed. Check the original files and private profile permissions, then retry."),
+            _=>?
+        }
+    }
+    if write {
+        require(sql(mut db,"PRAGMA journal_mode=WAL",[])?=="wal")?
+        purge_expired(mut db)?
+    }
+    move db
+}

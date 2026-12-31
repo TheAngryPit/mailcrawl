@@ -1,0 +1,53 @@
+namespace mailcrawl
+
+fn derived_unexpired(mut db:Connection,pk:str) -> bool needs {SQLite,std.Unsafe} fails {SqlError} {
+ sql(mut db,"SELECT EXISTS(SELECT 1 FROM threads WHERE thread_pk=cast(? AS integer) AND (derived_expires_at_ms IS NULL OR derived_expires_at_ms>cast(unixepoch('subsec')*1000 AS integer)))",[pk.clone()])?=="1"
+}
+fn jev_review() -> JevBattery {
+ JevBattery {reply:0.5,deadline:0.05,receipt:0.05,bulk:0.05,category_conf:0.9,urgency_conf:0.9}
+}
+fn jev_context(mut db:Connection,pk:str) -> Option<str> needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+ let rows=query(mut db,"SELECT coalesce(substr(body_text,1,1048577),'') FROM messages WHERE thread_pk=cast(? AS integer) ORDER BY internal_date,msg_pk",[pk.clone()])?
+ let out=std.bytes.Bytes.new()
+ let first=true
+ for row in rows {
+  if !first {out.push_byte(10)}
+  first=false
+  out.push_str(row)
+  if out.len()>1048576 {return .None}
+ }
+ .Some(out.to_str()?)
+}
+fn jev_cache(mut db:Connection,pk:str) -> Option<JevBattery> needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+ let count=std.num.parse_u64(sql(mut db,"SELECT count(*) FROM jev_answers WHERE thread_pk=cast(? AS integer) AND battery_version=? AND model_id=?",[pk.clone(),JEV_BATTERY,JEV_MODEL])?) ?? 0
+ if count==0 {return .None}
+ if count!=6 {return .Some(jev_review())}
+ if sql(mut db,"SELECT count(*) FROM jev_answers WHERE thread_pk=cast(?1 AS integer) AND battery_version=?2 AND model_id=?3 AND question_id IN ('asks-reply','asks-deadline','is-receipt','is-bulk','category','urgency')",[pk.clone(),JEV_BATTERY,JEV_MODEL])?!="6" {return .Some(jev_review())}
+ let raw=sql(mut db,"SELECT json_object('model',?2,'answers',json_group_object(question_id,json(answer_json))) FROM jev_answers WHERE thread_pk=cast(?1 AS integer) AND battery_version=?3 AND model_id=?2",[pk.clone(),JEV_MODEL,JEV_BATTERY])?
+ let doc=try {std.json.Value.parse(raw)?} catch {_=>fail std.Malformed {at:0}}
+ .Some(jev_response(doc)?)
+}
+fn jev_store_fake(mut db:Connection,pk:str,state:str,b:JevBattery) needs {SQLite,std.Unsafe} fails {SqlError} {
+ let own=SQLite.autocommit(db.db)!=0
+ if own {exec(mut db,"BEGIN IMMEDIATE",[])?}
+ errdefer {if own {rollback(mut db)}}
+ let vals=[b.reply,b.deadline,b.receipt,b.bulk]
+ let keys=["asks-reply","asks-deadline","is-receipt","is-bulk"]
+ for i in 0..4 {
+  exec(mut db,"INSERT INTO jev_answers VALUES(cast(?1 AS integer),?2,?3,?4,'noul',json_object('type','noul','noul',cast(?5 AS real)))",[pk.clone(),keys[i].clone(),JEV_BATTERY,JEV_MODEL,std.text.show(vals[i])])?
+ }
+ let choice=if state.contains("bulk marketing") {"CATEGORY_PROMOTIONS"} else if state.contains("please reply") {"CATEGORY_PERSONAL"} else {"other"}
+ let probs=if choice=="other" {"{\"other\":0.1}"} else {sql(mut db,"SELECT json_object(?1,0.9,'other',0.1)",[choice.clone()])?}
+ exec(mut db,"INSERT INTO jev_answers VALUES(cast(?1 AS integer),'category',?2,?3,'choice',json_object('type','choice','choice',?4,'confidence',0.9,'probabilities',json(?5)))",[pk.clone(),JEV_BATTERY,JEV_MODEL,choice,probs])?
+ let urgent=state.contains("stated deadline")
+ exec(mut db,"INSERT INTO jev_answers VALUES(cast(?1 AS integer),'urgency',?2,?3,'score',json_object('type','score','score',cast(?4 AS integer),'confidence',0.9,'probabilities',json(?5)))",[pk.clone(),JEV_BATTERY,JEV_MODEL,if urgent {"2"} else {"0"},if urgent {"{\"high\":0.9}"} else {"{\"none\":0.9}"}])?
+ if own {exec(mut db,"COMMIT",[])?}
+}
+fn jev_produce_fake(mut db:Connection,pk:str) -> JevBattery needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+ let keep=derived_unexpired(mut db,pk.clone())?
+ if keep {if jev_cache(mut db,pk.clone())? is .Some(saved) {return saved}}
+ let state=jev_context(mut db,pk.clone())? ?? return jev_review()
+ let battery=jev_fake(state.clone())
+ if keep && derived_unexpired(mut db,pk.clone())? {jev_store_fake(mut db,pk.clone(),state,battery)?}
+ battery
+}

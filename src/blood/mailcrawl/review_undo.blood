@@ -1,0 +1,42 @@
+namespace mailcrawl
+
+fn undo_target(d:Decision) -> bool {
+    if d.source_detail=="time" && contains_word(REVIEW_SOURCES,d.origin) {return true}
+    d.origin=="knn" || d.origin=="model" && d.rule_id=="harness"
+}
+
+fn review_undo(mut db:Connection,a:Args) -> str needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+    let now=decision_time(mut db,a)?
+    let tid=trim_spaces(get(a,"thread"))
+    let source=trim_spaces(get(a,"source-detail"))
+    if (tid=="")==(source=="") {fail invalid("undo needs one thread or one source_detail")}
+    let out=ReviewResults {}
+    transaction(mut db) {mut tx=>
+        let clause=if tid!="" {"t.gmail_thread_id=?"} else {"d.source_detail=?"}
+        let where=std.text.join(["WHERE d.decision_id IS NOT NULL AND ",clause," ORDER BY t.thread_pk"],"")
+        let rows=query(mut tx,append_suffix(decisions_select(),where),[if tid!="" {tid.clone()} else {source.clone()}])?
+        if rows.is_empty() {fail invalid("nothing to undo")}
+        for raw in rows {
+            let row=read_decision_row(raw)?
+            let d=row.current
+            if !undo_target(d) {fail invalid("undo restores a harness decision")}
+            let id=std.text.show(d.id)
+            let previous=sql(mut tx,"SELECT origin FROM decisions WHERE superseded_by=? AND thread_pk=? AND decision_id<>superseded_by",[id.clone(),row.pk.clone()])?
+            if previous=="" {fail invalid("undo needs a previous row")}
+            if previous=="human" {fail invalid("a human decision stays")}
+            let held=sql(mut tx,"UPDATE decisions SET superseded_by=decision_id WHERE decision_id=? AND thread_pk=? AND superseded_by IS NULL AND origin<>'human' RETURNING decision_id",[id.clone(),row.pk.clone()])?
+            if held!=id {fail invalid("the decision changed")}
+            let copy=sql(mut tx,std.text.join([
+                "INSERT INTO decisions(thread_pk,next_state,priority,review_date,lane,muted,source,origin,source_detail,rule_id,rules_version,evidence,created_at)",
+                " SELECT thread_pk,next_state,priority,review_date,lane,muted,source,origin,source_detail,rule_id,rules_version,evidence,?1",
+                " FROM decisions WHERE superseded_by=?2 AND thread_pk=?3 AND decision_id<>superseded_by AND origin<>'human' RETURNING decision_id"
+            ],""),[std.text.show(now),id.clone(),row.pk.clone()])?
+            if copy=="" {fail invalid("decision was not stored")}
+            let linked=sql(mut tx,"UPDATE decisions SET superseded_by=? WHERE decision_id=? AND superseded_by=decision_id RETURNING decision_id",[copy,id.clone()])?
+            if linked!=id {fail invalid("the decision changed")}
+            let restored=lookup_decision(mut tx,row.tid)?
+            out.decisions.push(review_document(row.tid,restored.current,true))
+        }
+    }?
+    std.json.encode(out)
+}

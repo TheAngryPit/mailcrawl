@@ -1,0 +1,307 @@
+namespace mailcrawl
+
+pub struct PstNdbMessage { pub folder_id:u32, pub message_id:u32, pub subject:str, pub body:str }
+@derive(Copy)
+priv struct PstPageRef { bid:u64, offset:u64 }
+pub struct PstNdbCursor {
+    map:RawMap, size:u64, width:u64, crypt:u8, bbt:PstPageRef, pending:Vec<PstPageRef>, pst_ndb_page:Vec<u8>, index:u64,
+    pub folder_count:u64, seen_pages:u64, last_nid:u64,
+    cache:Vec<u8>, cache_low:u64, cache_high:u64, window:Vec<u8>, window_start:u64
+}
+priv fn pst_ndb_ck(x:bool) fails {std.Malformed} { if !x {fail std.Malformed {at:0}} }
+fn pst_ndb_le(d:[u8], at:u64, n:u64) -> u64 fails {std.Malformed} {
+    pst_ndb_ck(n<=8 && at<=d.len() && n<=d.len()-at)?
+    let x=0u64
+    for i in 0..n { x |= d[at+i].to_u64() << (8*i) }
+    x
+}
+priv fn pst_ndb_raw_crc(d:[u8]) -> u32 {
+    let c=0u32
+    for b in d {
+        c ^= b.to_u32()
+        for _ in 0..8 { c = if (c & 1)==1 {(c >> 1) ^ 3988292384u32} else {c >> 1} }
+    }
+    c
+}
+priv fn pst_ndb_read(fd:std.os.Fd,size:u64,off:u64,n:u64) -> Vec<u8> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    pst_ndb_ck(off<=size && n<=size-off)?
+    std.sys.Fs.read_exact_at(fd,off,n)?
+}
+priv fn pst_bref(d:[u8],at:u64,w:u64) -> PstPageRef fails {std.Malformed} {
+    PstPageRef {bid:pst_ndb_le(d,at,w)?,offset:pst_ndb_le(d,at+w,w)?}
+}
+priv fn pst_check_trailer(d:[u8],at:u64,length:u64,w:u64,r:PstPageRef) fails {std.Malformed} {
+    let sig=(r.offset ^ r.bid) & 4294967295
+    let crc_at=if w==4 {at+8} else {at+4}
+    pst_ndb_ck(pst_ndb_le(d,at+2,2)?==((sig ^ (sig >> 16)) & 65535))?
+    pst_ndb_ck(pst_ndb_le(d,at+w,w)?==r.bid && pst_ndb_le(d,crc_at,4)?==pst_ndb_raw_crc(d[..length]).to_u64())?
+}
+priv fn pst_page_meta(w:u64) -> u64 {if w==4 {496} else {488}}
+priv fn pst_ndb_page(fd:std.os.Fd,map:RawMap,size:u64,r:PstPageRef,kind:u8,w:u64) -> Vec<u8> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let p=if map.folder=="" {pst_ndb_read(fd,size,r.offset,512)?} else {raw_range(map,size,r.offset,512)?}
+    let t=504-w
+    pst_ndb_ck(p[t]==kind && p[t+1]==kind)?
+    pst_check_trailer(p,t,t,w,r)?
+    let m=pst_page_meta(w)
+    let n=p[m].to_u64()
+    let level=p[m+3]
+    let step=if kind==129 && level==0 {4*w} else {3*w}
+    pst_ndb_ck(n>0 && n<=m/step && p[m+1].to_u64()==m/step && p[m+2].to_u64()==step && level<=7)?
+    p
+}
+priv fn pst_payload_limit(size:u64,stream:bool) -> u64 {
+    if !stream {return 40000000}
+    if size<=1073741824 {return 1073741824}
+    if size<=4294967296 {return 4294967296}
+    17179869184
+}
+
+priv fn pst_archive_size(size:u64) -> bool {size>=564 && size<=17179869184}
+
+pub fn pst_ndb_open(fd:std.os.Fd,size:u64) -> PstNdbCursor needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    pst_mapped_open(fd,size,RawMap {})?
+}
+
+fn pst_mapped_open(fd:std.os.Fd,size:u64,map:RawMap) -> PstNdbCursor needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    pst_ndb_ck(pst_archive_size(size))?
+    let h=if map.folder=="" {pst_ndb_read(fd,size,0,564)?} else {raw_range(map,size,0,564)?}
+    pst_ndb_ck(h[0]==33 && h[1]==66 && h[2]==68 && h[3]==78 && pst_ndb_le(h,8,2)?==19795)?
+    pst_ndb_ck(pst_ndb_le(h,4,4)?==pst_ndb_raw_crc(h[8..479]).to_u64())?
+    let version=pst_ndb_le(h,10,2)?
+    let ansi=version==14 || version==15
+    pst_ndb_ck(ansi || version==23)?
+    let w=if ansi {4u64} else {8u64}
+    let eof=if ansi {168u64} else {184u64}
+    let crypt=if ansi {h[461]} else {h[513]}
+    pst_ndb_ck(pst_ndb_le(h,eof,w)?==size && (crypt==0 || (!ansi && crypt==1)))?
+    if !ansi {pst_ndb_ck(pst_ndb_le(h,524,4)?==pst_ndb_raw_crc(h[8..524]).to_u64())?}
+    let n=pst_bref(h,eof+4*w,w)?
+    let b=pst_bref(h,eof+6*w,w)?
+    PstNdbCursor {map:RawMap {folder:map.folder.clone(),hashes:map.hashes.clone()},size:size,width:w,crypt:crypt,bbt:b,pending:[n],pst_ndb_page:[],index:0,folder_count:0,seen_pages:0,last_nid:0,cache:[],cache_low:0,cache_high:0,window:[],window_start:0}
+}
+// MS-PST 2.2.2.2 reserves bit zero on block references, not on page IDs.
+priv fn pst_block_id(reference:u64) -> u64 {reference-(reference & 1)}
+
+priv fn pst_ndb_block(fd:std.os.Fd,mut c:PstNdbCursor,reference:u64) -> Vec<u8> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let bid=pst_block_id(reference)
+    pst_ndb_ck(bid!=0)?
+    let w=c.width
+    let m=pst_page_meta(w)
+    let step=3*w
+    let p:Vec<u8>=[]
+    if c.cache.len()>0 && bid>=c.cache_low && bid<=c.cache_high { p=c.cache.clone() } else {
+        let r=c.bbt
+        let level=0u64
+        while true {
+            pst_ndb_ck(level<8)?
+            p=pst_ndb_page(fd,c.map,c.size,r,128,w)?
+            let count=p[m].to_u64()
+            let chosen=0u64
+            let prev=0u64
+            for i in 0..count {
+                let k=pst_ndb_le(p,i*step,w)?
+                pst_ndb_ck(i==0 || k>prev)?
+                prev=k
+                if k<=bid {chosen=i}
+            }
+            pst_ndb_ck(bid>=pst_ndb_le(p,0,w)?)?
+            if p[m+3]==0 {
+                c.cache_low=pst_ndb_le(p,0,w)?
+                c.cache_high=pst_ndb_le(p,(count-1)*step,w)?
+                c.cache=p.clone()
+                break
+            }
+            r=pst_bref(p,chosen*step+w,w)?
+            level+=1
+        }
+    }
+    let count=p[m].to_u64()
+    let idx=0u64
+    while idx<count && pst_ndb_le(p,idx*step,w)?<bid {idx+=1}
+    pst_ndb_ck(idx<count && pst_ndb_le(p,idx*step,w)?==bid)?
+    let off=pst_ndb_le(p,idx*step+w,w)?
+    let len=pst_ndb_le(p,idx*step+2*w,2)?
+    pst_ndb_ck(len<=8184-w)?
+    let slot=((len+8+w+63)/64)*64
+    pst_ndb_ck(off<=c.size && slot<=c.size-off)?
+    if !(off>=c.window_start && off-c.window_start<=c.window.len() && slot<=c.window.len()-(off-c.window_start)) {
+        let n=if c.size-off>262144 {262144u64} else {c.size-off}
+        c.window=if c.map.folder=="" {pst_ndb_read(fd,c.size,off,n)?} else {raw_range(c.map,c.size,off,n)?}
+        c.window_start=off
+    }
+    let b=c.window.slice(off-c.window_start,off-c.window_start+slot)
+    let t=slot-8-w
+    pst_ndb_ck(pst_ndb_le(b,t,2)?==len)?
+    pst_check_trailer(b,t,len,w,PstPageRef {bid:bid,offset:off})?
+    let data=b.slice(0,len)
+    if c.crypt==1 && (bid & 2)==0 {
+        // MS-PST 5.1, mpbbI maps each encoded byte to its plain value.
+        let table:[u8;256]=[
+            71u8,241u8,180u8,230u8,11u8,106u8,114u8,72u8,133u8,78u8,158u8,235u8,226u8,248u8,148u8,83u8,
+            224u8,187u8,160u8,2u8,232u8,90u8,9u8,171u8,219u8,227u8,186u8,198u8,124u8,195u8,16u8,221u8,
+            57u8,5u8,150u8,48u8,245u8,55u8,96u8,130u8,140u8,201u8,19u8,74u8,107u8,29u8,243u8,251u8,
+            143u8,38u8,151u8,202u8,145u8,23u8,1u8,196u8,50u8,45u8,110u8,49u8,149u8,255u8,217u8,35u8,
+            209u8,0u8,94u8,121u8,220u8,68u8,59u8,26u8,40u8,197u8,97u8,87u8,32u8,144u8,61u8,131u8,
+            185u8,67u8,190u8,103u8,210u8,70u8,66u8,118u8,192u8,109u8,91u8,126u8,178u8,15u8,22u8,41u8,
+            60u8,169u8,3u8,84u8,13u8,218u8,93u8,223u8,246u8,183u8,199u8,98u8,205u8,141u8,6u8,211u8,
+            105u8,92u8,134u8,214u8,20u8,247u8,165u8,102u8,117u8,172u8,177u8,233u8,69u8,33u8,112u8,12u8,
+            135u8,159u8,116u8,164u8,34u8,76u8,111u8,191u8,31u8,86u8,170u8,46u8,179u8,120u8,51u8,80u8,
+            176u8,163u8,146u8,188u8,207u8,25u8,28u8,167u8,99u8,203u8,30u8,77u8,62u8,75u8,27u8,155u8,
+            79u8,231u8,240u8,238u8,173u8,58u8,181u8,89u8,4u8,234u8,64u8,85u8,37u8,81u8,229u8,122u8,
+            137u8,56u8,104u8,82u8,123u8,252u8,39u8,174u8,215u8,189u8,250u8,7u8,244u8,204u8,142u8,95u8,
+            239u8,53u8,156u8,132u8,43u8,21u8,213u8,119u8,52u8,73u8,182u8,18u8,10u8,127u8,113u8,136u8,
+            253u8,157u8,24u8,65u8,125u8,147u8,216u8,88u8,44u8,206u8,254u8,36u8,175u8,222u8,184u8,54u8,
+            200u8,161u8,128u8,166u8,153u8,152u8,168u8,47u8,14u8,129u8,101u8,115u8,228u8,194u8,162u8,138u8,
+            212u8,225u8,17u8,208u8,8u8,139u8,42u8,242u8,237u8,154u8,100u8,63u8,193u8,108u8,249u8,236u8,
+        ]
+        for i in 0..data.len() {data[i]=table[data[i].to_u64()]}
+    }
+    data
+}
+fn pst_ndb_heap(d:[u8],hid:u64) -> Vec<u8> fails {std.Malformed} {
+    pst_ndb_ck((hid & 31)==0 && (hid >> 16)==0)?
+    let i=(hid >> 5) & 2047
+    let map=pst_ndb_le(d,0,2)?
+    pst_ndb_ck(i>0 && map<=d.len() && d.len()-map>=4)?
+    let count=pst_ndb_le(d,map,2)?
+    pst_ndb_ck(i<=count && count<=2047 && map+4+2*(count+1)<=d.len())?
+    let start=pst_ndb_le(d,map+4+2*(i-1),2)?
+    let end=pst_ndb_le(d,map+4+2*i,2)?
+    pst_ndb_ck(start>=12 && start<=end && end<=map)?
+    let out=Vec.new<u8>()
+    for x in d[start..end] {out.push(x)}
+    out
+}
+priv fn pst_cp1252(c:u64) -> u16 fails {std.Malformed} {
+    if c<128 || c>=160 {return c.to_u16()}
+    let table:[u16;32]=[8364,0,8218,402,8222,8230,8224,8225,710,8240,352,8249,338,0,381,0,0,8216,8217,8220,8221,8226,8211,8212,732,8482,353,8250,339,0,382,376]
+    let v=table[c-128]
+    if v==0 {fail std.Malformed {at:0}}
+    v
+}
+
+priv fn pst_charset(codepage:u64) -> str fails {std.Malformed} {
+    if codepage==65001 {return "utf-8"}
+    if (codepage>=1250 && codepage<=1258) || codepage==874 || codepage==932 || codepage==936 || codepage==949 || codepage==950 {
+        return "windows-$codepage"
+    }
+    fail std.Malformed {at:codepage}
+}
+
+priv fn pst_decode_bytes(bytes:[u8],codepage:u64) -> str needs {Unicode} fails {std.Malformed} {
+    if codepage==1252 {
+        let units=Vec.new<u16>()
+        for b in bytes {units.push(pst_cp1252(b.to_u64())?)}
+        return std.utf16.utf16_to_utf8_strict(units)?
+    }
+    if codepage==65001 {return std.bytes.to_str(bytes)?}
+    pst_legacy_roundtrip(bytes,pst_charset(codepage)?)?
+}
+
+priv fn pst_legacy_roundtrip(bytes:[u8],name:str) -> str needs {Unicode} fails {std.Malformed} {
+    if bytes.len()==0 {return ""}
+    let text=decode_legacy(bytes,name)?
+    require(!text.contains("�"))?
+    let encoding=std.bytes.of_str(name)
+    encoding.push(0)
+    let err=[0i32;1]
+    let back=Vec.filled<u8>(bytes.len()+1,0)
+    let used=Unicode.convert(encoding,"UTF-8\0",mut back,(bytes.len()+1).to_i32(),text,text.len().to_i32(),mut err)
+    require(err[0]<=0 && used==bytes.len().to_i32() && back[..bytes.len()]==bytes)?
+    return text
+}
+
+priv fn pst_string8(bytes:[u8],codepage:u64) -> str needs {Unicode} fails {std.Malformed} {
+    let n=bytes.len()
+    let end=if n>0 && bytes[n-1]==0 {n-1} else {n}
+    let value=pst_decode_bytes(bytes[..end],codepage)?
+    pst_ndb_ck(!value.contains("\0"))?
+    value
+}
+
+priv fn pst_unicode_property(bytes:[u8]) -> str fails {std.Malformed} {
+    let n=bytes.len()
+    let end=if n>=2 && bytes[n-2]==0 && bytes[n-1]==0 {n-2} else {n}
+    let value=pst_ndb_text16(bytes[..end])?
+    pst_ndb_ck(!value.contains("\0"))?
+    value
+}
+
+fn pst_ndb_text16(d:[u8]) -> str fails {std.Malformed} {
+    pst_ndb_ck(d.len()%2==0)?
+    let units=Vec.new<u16>()
+    let i=0u64
+    while i<d.len() {units.push(pst_ndb_le(d,i,2)?.to_u16()); i+=2}
+    std.utf16.utf16_to_utf8_strict(units)?
+}
+priv fn pst_ndb_message(fd:std.os.Fd,mut c:PstNdbCursor,nid:u64,parent:u64,bid:u64,sub:u64) -> PstNdbMessage needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    pst_ndb_ck(nid<=4294967295 && parent<=4294967295 && (parent & 31)==2 && sub==0)?
+    let d=pst_ndb_block(fd,mut c,bid)?
+    pst_ndb_ck(d.len()>=12 && d[2]==236 && d[3]==188)?
+    let head=pst_ndb_heap(d,pst_ndb_le(d,4,4)?)?
+    pst_ndb_ck(head.len()==8 && head[0]==181 && head[1]==2 && head[2]==6 && head[3]==0)?
+    let rows=pst_ndb_heap(d,pst_ndb_le(head,4,4)?)?
+    pst_ndb_ck(rows.len()%8==0)?
+    let subject=""
+    let body=""
+    let found=0u8
+    let prev=0u64
+    for i in 0..(rows.len()/8) {
+        let off=i*8
+        let prop=pst_ndb_le(rows,off,2)?
+        pst_ndb_ck(i==0 || prop>prev)?
+        prev=prop
+        if prop==55 || prop==4096 {
+            pst_ndb_ck(pst_ndb_le(rows,off+2,2)?==31)?
+            let s=pst_ndb_text16(pst_ndb_heap(d,pst_ndb_le(rows,off+4,4)?)?)?
+            if prop==55 {subject=s; found |= 1} else {body=s; found |= 2}
+        }
+    }
+    pst_ndb_ck(found==3)?
+    PstNdbMessage {folder_id:parent.to_u32(),message_id:nid.to_u32(),subject:subject,body:body}
+}
+@derive(Copy)
+pub struct PstNode { pub nid:u64, pub parent:u64, pub bid:u64, pub sub:u64 }
+
+pub fn pst_node_next(fd:std.os.Fd,mut c:PstNdbCursor) -> Option<PstNode> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let w=c.width
+    let m=pst_page_meta(w)
+    while true {
+        if c.index<c.pst_ndb_page.len()/(4*w) {
+            let off=c.index*4*w
+            c.index+=1
+            let nid=pst_ndb_le(c.pst_ndb_page,off,w)?
+            pst_ndb_ck(nid>c.last_nid && nid<=4294967295)?
+            c.last_nid=nid
+            if (nid & 31)==2 {c.folder_count+=1}
+            return .Some(PstNode {nid:nid,bid:pst_ndb_le(c.pst_ndb_page,off+w,w)?,sub:pst_ndb_le(c.pst_ndb_page,off+2*w,w)?,parent:pst_ndb_le(c.pst_ndb_page,off+3*w,4)?})
+        }
+        if c.pending.is_empty() {return .None}
+        let r=c.pending.pop() ?? fail std.Malformed {at:0}
+        c.seen_pages+=1
+        pst_ndb_ck(c.seen_pages<=c.size/512 && c.pending.len()<128)?
+        let p=pst_ndb_page(fd,c.map,c.size,r,129,w)?
+        let count=p[m].to_u64()
+        if p[m+3]==0 {
+            c.pst_ndb_page=p.slice(0,count*4*w)
+            c.index=0
+        } else {
+            let previous=0u64
+            for i in 0..count {
+                let key=pst_ndb_le(p,i*3*w,w)?
+                pst_ndb_ck(i==0 || key>previous)?
+                previous=key
+            }
+            let i=count
+            while i>0 {i-=1; c.pending.push(pst_bref(p,i*3*w+w,w)?)}
+        }
+    }
+    .None
+}
+pub fn pst_ndb_next(fd:std.os.Fd,mut c:PstNdbCursor) -> Option<PstNdbMessage> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    while true {
+        let .Some(n)=pst_node_next(fd,mut c)? else {return .None}
+        if (n.nid & 31)==4 {return .Some(pst_ndb_message(fd,mut c,n.nid,n.parent,n.bid,n.sub)?)}
+    }
+    .None
+}

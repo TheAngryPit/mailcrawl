@@ -1,0 +1,79 @@
+namespace mailcrawl
+
+test "forget commits the database before unlink, rolls back a late failure and retries safely" {
+    provide {VecExtension,Unicode,Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc} {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let home=dir.join("archive")?
+        let path=dir.join("demo.mbox")?
+        std.sys.Fs.create_dir_mode(home,448)?
+        create_archive(home,"personal","owner@example.com")?
+        let db=connect(account_path(home,"personal"),false,0)?
+        defer close(move db)
+        options(mut db,true)?
+        db.account="personal"
+        let content=fixture("101","zephyrquill")
+        write_sample(path,content)?
+        let _=run(mut db,path,1,"",home,false)?
+        let hash=std.enc.hex_32(std.crypto.sha256(content))
+        let store=Store {home:home.clone()}
+        let file=save_raw(mut store,"personal",hash,std.bytes.of_str(content))?
+        exec(mut db,"UPDATE messages SET door='agent-fetch',raw_path=?",[file.clone()])?
+        exec(mut db,"INSERT INTO cursors VALUES(1,'gmail-mcp-sync','receipt',10)",[])?
+        semantic_register(mut db)?
+        semantic_prepare_dim(mut db,FAKE_FINGERPRINT,false,768)?
+        let to_index=pending_fixture(mut db)?
+        assert to_index.len()==1
+        let vec=fake_embedding("synthetic")
+        semantic_put(mut db,to_index[0],vec,vec,"text",0)?
+        let id=sql(mut db,"SELECT gmail_message_id FROM messages",[])?
+        let detail=std.text.join(["{\"conflicts\":[",std.json.encode(id),",\"remains\"]}"],"")
+        let before=add_ledger(mut db,"import","batch",detail,"123")?
+        batch(mut db,"CREATE TRIGGER stop_commit BEFORE DELETE ON cursors WHEN OLD.stream='gmail-mcp-sync' BEGIN SELECT RAISE(ABORT,'late refusal'); END;")?
+        let preview=json_value(forget(mut db,Args {cmd:"forget"},home)?)?
+        assert json_integer(preview,"raw_files",-1)==1 && json_integer(preview,"ledger_entries",-1)==1
+        let yes=Args {cmd:"forget",flags:[Flag {key:"yes",value:"1"}]}
+        assert try {let _=forget(mut db,yes,home)?;false} catch {SqlError {..}=>true,_=>?}
+        assert SQLite.autocommit(db.db)!=0 && std.sys.Fs.exists(file)?
+        assert sql(mut db,"SELECT count(*) FROM vec_search",[])?=="1"
+        assert sql(mut db,"SELECT count(*) FROM blood_vector_freshness",[])?=="1"
+        assert sql(mut db,"SELECT count(*) FROM msg_trigram WHERE msg_trigram MATCH 'zephyrquill'",[])?=="1"
+        assert sql(mut db,"SELECT row_hash FROM ledger ORDER BY seq DESC LIMIT 1",[])?==before
+        assert sql(mut db,"SELECT value FROM cursors WHERE stream='gmail-mcp-sync'",[])?=="receipt"
+        assert try {exec(mut db,"UPDATE ledger SET ref='bypass'",[])?;false} catch {SqlError {..}=>true}
+        exec(mut db,"DROP TRIGGER stop_commit",[])?
+        let done=json_value(forget(mut db,yes,home)?)?
+        assert json_integer(done,"threads_emptied",-1)==1 && json_integer(done,"raw_files",-1)==1
+        assert !std.sys.Fs.exists(file)?
+        assert sql(mut db,"SELECT count(*) FROM messages",[])?=="0"
+        assert sql(mut db,"SELECT count(*) FROM vec_search",[])?=="0"
+        assert sql(mut db,"SELECT count(*) FROM vec_classification",[])?=="0"
+        assert sql(mut db,"SELECT count(*) FROM blood_vector_freshness",[])?=="0"
+        assert sql(mut db,"SELECT count(*) FROM cursors WHERE stream='gmail-mcp-sync'",[])?=="0"
+        assert sql(mut db,"SELECT count(*) FROM msg_fts WHERE msg_fts MATCH 'zephyrquill'",[])?=="0"
+        assert sql(mut db,"SELECT detail_json FROM ledger WHERE ref='batch'",[])?=="{\"conflicts\":[\"remains\"]}"
+        assert json_integer(json_value(forget(mut db,yes,home)?)?,"messages",-1)==0
+        assert sql(mut db,"SELECT count(*) FROM ledger WHERE action='forget'",[])?=="1"
+        assert try {exec(mut db,"UPDATE ledger SET ref='bypass'",[])?;false} catch {SqlError {..}=>true}
+        assert sql(mut db,"PRAGMA integrity_check",[])?=="ok"
+    }
+}
+
+test "forget only owns verified bytes under a private account directory" {
+    provide {Publish,std.sys.Host,std.os.Libc} {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let home=dir.join("archive")?
+        std.sys.Fs.create_dir_mode(home,448)?
+        let store=Store {home:home.clone()}
+        let body=std.bytes.of_str("synthetic")
+        let hash=std.enc.hex_32(std.crypto.sha256(body))
+        let file=save_raw(mut store,"personal",hash,body)?
+        assert owned_data(home,"personal",file) is .Some(_)
+        assert owned_data(home,"work",file) is .None
+        let wrong=join_path(join_path(home,"personal.raw"),append_suffix(std.enc.hex_32(std.crypto.sha256("other")),".eml"))
+        write_sample(wrong,"synthetic")?
+        assert owned_data(home,"personal",wrong) is .None
+        assert owned_data(home,"personal",join_path(home,"images/../outside")) is .None
+    }
+}

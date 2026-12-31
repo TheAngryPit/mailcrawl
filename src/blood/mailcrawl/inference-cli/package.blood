@@ -1,0 +1,7 @@
+Package {
+ name: "inference-cli"
+ version: "0.1.0"
+ ffi: Ffi { symbols: ["write"] }
+ entry: "inference_cli.main"
+ deps: [Dep { name: "inference-native", source: .Path { path: "../inference-native" }, allow_ffi: true }]
+}

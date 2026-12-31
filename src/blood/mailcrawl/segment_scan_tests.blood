@@ -1,0 +1,27 @@
+namespace mailcrawl
+
+test "bounded media mapping preserves explicit connection settings" {
+ verify.property(seed:7501,trials:128) {mut t=>
+  let current=t.bytes(1024).len()*4096
+  let n=segment_map_limit(current)
+  (current==0 && n==1536*1024*1024) || (current!=0 && n==current)
+ }
+ provide {SQLite,std.Unsafe,std.sys.Host} {
+  let dir=std.r#test.TempDir.new()?
+  defer std.r#test.TempDir.close(move dir)?
+  let path=dir.join("media.db")?
+  let db=connect(path,true,0)?
+  defer close(move db)
+  exec(mut db,"CREATE TABLE sample(id INTEGER PRIMARY KEY)",[])?
+  let _=sql(mut db,"PRAGMA main.mmap_size=0",[])?
+  exec(mut db,"BEGIN",[])?
+  let _=sql(mut db,"SELECT count(*) FROM sample",[])?
+  segment_map(mut db)?
+  let actual=sql(mut db,"PRAGMA main.mmap_size",[])?
+  assert actual=="1610612736" || actual=="0" || actual==""
+  exec(mut db,"COMMIT",[])?
+  let before=sql(mut db,"PRAGMA main.mmap_size=1048576",[])?
+  segment_map(mut db)?
+  assert sql(mut db,"PRAGMA main.mmap_size",[])?==before
+ }
+}

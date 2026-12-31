@@ -1,0 +1,121 @@
+namespace mailcrawl
+
+struct CalendarDay {year:u64=2000,month:u64=1,day:u64=1}
+struct TimePolicy {stale:i64=90,old:i64=90,review:bool=false}
+
+fn decision_time(mut db:Connection,a:Args) -> i64 needs {SQLite,std.Unsafe} fails {Failure,SqlError} {
+    let now:i64=0
+    if a.settings.get("as_of") is .Some(_) {
+        now=a.settings.get_int("as_of") ?? fail invalid("as_of needs a time")
+        if now<946684800 || now>4102444800 {fail invalid("as_of is out of range")}
+    }
+    if has(a,"as-of") {now=std.num.parse_i64(get(a,"as-of")) ?? 0}
+    else if now==0 {now=clock_seconds(mut db)?}
+    if now<946684800 || now>4102444800 {fail invalid("as_of is out of range")}
+    now
+}
+
+fn positive_setting(block:toml.Value,name:str,fallback:i64) -> i64 fails {Failure} {
+    if block.get(name) is .None {return fallback}
+    let n=block.get_int(name) ?? 0
+    if n<1 {fail invalid(append_suffix(name," needs a positive count"))}
+    n
+}
+
+fn boolean_setting(block:toml.Value,name:str,fallback:bool) -> bool fails {Failure} {
+    if block.get(name) is .None {return fallback}
+    block.get_bool(name) ?? fail invalid(append_suffix(name," is a boolean"))
+}
+
+fn time_policy(a:Args) -> TimePolicy fails {Failure} {
+    let block=section(a.settings,"time")?
+    TimePolicy {
+        stale:positive_setting(block,"stale_days",90)?,
+        old:positive_setting(block,"old_days",90)?,
+        review:boolean_setting(section(a.settings,"review")?,"llm_review",false)?
+    }
+}
+
+priv fn month_days(year:u64,month:u64) -> u64 {
+    if month==2 {return if year%4==0 && (year%100!=0 || year%400==0) {29} else {28}}
+    if month==4 || month==6 || month==9 || month==11 {return 30}
+    31
+}
+
+priv fn year_start(year:u64) -> u64 {
+    let y=year-1
+    365*y+y/4-y/100+y/400-719162
+}
+
+fn day_stamp(d:CalendarDay) -> i64 {
+    if d.year<1990 || d.year>2100 || d.month<1 || d.month>12 || d.day<1 || d.day>month_days(d.year,d.month) {return 0}
+    let days=year_start(d.year)+d.day-1
+    for m in 1..d.month {days=days+month_days(d.year,m)}
+    (days*86400).to_i64()
+}
+
+fn date_hint(stamp:i64,now:i64) -> CalendarDay {
+    let epoch=if stamp<946684800 || stamp>4102444800 {now} else {stamp}
+    if epoch<946684800 || epoch>4102444800 {return CalendarDay {}}
+    let days=epoch.to_u64()/86400
+    let y:u64=2000
+    let hi:u64=2101
+    while y+1<hi {
+        let middle=(y+hi)/2
+        if year_start(middle)<=days {y=middle} else {hi=middle}
+    }
+    let remain=days-year_start(y)
+    let month:u64=1
+    while remain>=month_days(y,month) {remain=remain-month_days(y,month);month=month+1}
+    CalendarDay {year:y,month:month,day:remain+1}
+}
+fn text_prefix(text:str,chars:u64) -> str {
+    if text.len()<=chars {return text.clone()}
+    let end:u64=0
+    for _i in 0..chars {
+        if end>=text.len() {break}
+        end=end+std.text.scalar_len(text.byte(end))
+    }
+    text[..end].clone()
+}
+
+priv fn char_before(text:str,end:u64) -> u64 {
+    if end==0 {return 0}
+    let at=end-1
+    while at>0 && !text.is_char_boundary(at) {at=at-1}
+    at
+}
+
+priv fn ascii_word(c:u8) -> bool {
+    std.text.is_ascii_digit(c) || c>=65 && c<=90 || c>=97 && c<=122 || c==95
+}
+
+priv fn cue_word(text:str,at:u64,ascii:bool) -> bool needs {Unicode} {
+    if at>=text.len() {return false}
+    if text.byte(at)<128 || ascii {return ascii_word(text.byte(at))}
+    Unicode.alphanumeric(std.text.scalar_at(text,at).to_i32())!=0
+}
+
+priv fn cues_in(window:str,deadline:bool) -> bool needs {Unicode} {
+    for kind in 0..3 {
+        for token in date_cues(deadline,kind.to_u8()) {
+            let from:u64=0
+            while from<window.len() {
+                let start=std.text.find_from(window,token,from) ?? break
+                if kind==2 || ((start==0 || !cue_word(window,char_before(window,start),kind==0)) &&
+                   !cue_word(window,start+token.len(),kind==0)) {return true}
+                from=start+std.text.scalar_len(window.byte(start))
+            }
+        }
+    }
+    false
+}
+
+priv fn date_kind(text:str,at:u64) -> str needs {Unicode} {
+    let start=at
+    for _i in 0..40 {if start==0 {break};start=char_before(text,start)}
+    let sample=text[start..at]
+    if cues_in(sample,true) {return "deadline"}
+    if cues_in(sample,false) {return "meeting"}
+    "date"
+}

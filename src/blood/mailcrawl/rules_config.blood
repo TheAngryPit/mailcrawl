@@ -1,0 +1,114 @@
+namespace mailcrawl
+
+struct RuleConfig {
+    expiry:i64,review:i64,unrecognized:i64,
+    keys:std.Map<str,str>,phrases:std.Map<str,Vec<str>>,
+    owners:Vec<str>,domains:Vec<str>,security:Vec<str>,testers:Vec<str>,
+    files:regex.Matcher,tags:regex.Matcher,scanner:TimeScanner
+}
+
+fn content_roles() -> str {
+    "newsletter job_alert notification invoice_receipt purchase_delivery account_security contract correspondence"
+}
+
+priv fn identity_setting(row:toml.Value,name:str) -> Vec<str> fails {Failure} {
+    let labels=Vec.new<str>()
+    let values=row.get_array(name) ?? return move labels
+    for v in values {
+        if v is .Str {v:value} {
+            if value.trim()=="" {continue}
+            if value.contains("\"") || value.contains("\n") {fail invalid("owner address contains a character the config file cannot store")}
+            labels.push(std.text.lower(value.trim()))
+        }
+    }
+    move labels
+}
+
+priv fn rule_phrases(mut phrases:Vec<str>,v:std.json.Value) fails {Failure} {
+    let .List {items}=v else {fail invalid("rules file needs a phrase list")}
+    if items.len()==0 {fail invalid("rules file needs a phrase list")}
+    for n in 0..items.len() {
+        let item=items.get(n).as_str() ?? ""
+        if item.trim()=="" {fail invalid("rules phrase must be text")}
+        let part=std.text.lower(item.trim())
+        if !included(phrases,part) {phrases.push(move part)}
+    }
+}
+
+priv fn day_delay(doc:std.json.Value,key:str) -> i64 fails {Failure} {
+    let v=json_part(doc,key)
+    let days=v.as_i64() ?? (std.num.parse_i64(v.as_str() ?? "") ?? -1)
+    if days<0 || days>106751991100000 {fail invalid(append_suffix("invalid rule interval ",key))}
+    days*86400
+}
+
+fn rule_config(a:Args,raw:str) -> RuleConfig fails {Failure,std.Malformed} {
+    let doc=json_value(raw) ?? fail invalid("rules file is not valid JSON")
+    let version=json_text(doc,"rules_version")
+    if version!="rules-v4" {fail invalid(append_suffix("rules_version ",version))}
+    let keys=std.Map.new<str,str>()
+    let roles=json_part(doc,"keys")
+    for role in std.text.split_whitespace(append_suffix(content_roles()," human automated")) {
+        let name=json_text(roles,role)
+        if name=="" {fail invalid("rules file needs keys")}
+        keys.insert(role.clone(),move name)
+    }
+    let locales=json_part(doc,"phrases")
+    if !locales.is_object() || json_part(locales,"en").is_null() || json_part(locales,"pt").is_null() {
+        fail invalid("rules file needs en and pt phrase lists")
+    }
+    let list=Vec.new<str>()
+    if locales is .Object {keys:ids,..} {
+        for i in 0..ids.len() {list.push(ids.get(i).clone())}
+    }
+    std.sort.sort_by_key(mut list) {key=>key.clone()}
+    let phrases=std.Map.new<str,Vec<str>>()
+    for name in std.text.split_whitespace("question task closing machine_local transfer_notice receipt_words calendar_response automated_reference billing_action sales security_wording auto_reply_subject read_tracking transfer_local stale_meeting security_notice file_handoff access_request") {
+        let entries=Vec.new<str>()
+        let aliases:Vec<str>=if name=="automated_reference" {[name.clone(),"out_of_office"]} else {[name.clone()]}
+        for key in aliases {
+            let top=json_part(doc,key)
+            if top.is_array() {rule_phrases(mut entries,top)?}
+            for locale in list {
+                let block=json_part(locales,locale)
+                if !block.is_object() {fail invalid("phrase locale must be an object")}
+                let extra=json_part(block,key)
+                if !extra.is_null() {rule_phrases(mut entries,extra)?}
+            }
+        }
+        if entries.len()==0 {fail invalid(append_suffix("rules file needs ",name))}
+        phrases.insert(name.clone(),move entries)
+    }
+    let row=account_table(a.settings,a.account)?
+    RuleConfig {
+        expiry:day_delay(doc,"read_later_expiry_days")?,review:day_delay(doc,"review_days")?,
+        unrecognized:day_delay(doc,"unrecognized_days")?,keys:move keys,phrases:move phrases,
+        owners:identity_setting(row,"owners")?,domains:identity_setting(row,"domains")?,
+        security:identity_setting(row,"security_senders")?,testers:identity_setting(row,"test_recipients")?,
+        files:pattern("files \\([0-9]+\\) (?:from|to)|arquivos \\([0-9]+\\) (?:para|de)")?,
+        tags:pattern("</?[a-zA-Z][^>]*>")?,scanner:time_scanner()?
+    }
+}
+
+fn read_rules(a:Args) -> RuleConfig needs {std.sys.Fs,std.os.Libc} fails {Failure,std.sys.IoError,std.Malformed} {
+    if a.cmd=="stats" {return rule_config(a,bundled_rules())?}
+    let path=get(a,"rules")
+    let configured=path==""
+    if configured {
+        if a.settings.get_str("rules") is .Some(s) {path=s.clone()}
+        else {
+            let table=section(a.settings,"rules")?
+            if table.get("path") is .None {fail invalid("rules needs --rules or a rules path in config")}
+            path=table.get_str("path") ?? fail invalid("rules is not a path")
+        }
+        if path.trim()=="" {fail invalid("rules is not a path")}
+        if path.contains("\"") || path.contains("\n") {fail invalid("rules contains a character the config file cannot store")}
+        path=path.trim().clone()
+    }
+    if path.starts_with("~/") {path=join_path(a.user_home,path[2..].clone())}
+    else if configured && !path.starts_with("/") {path=join_path(folder_of(a.config)?,path)}
+    if lab_root(path)?!=lab_root(a.home)? || !std.sys.Fs.exists(path)? {
+        fail invalid(if configured {"rules file from config is missing"} else {"rules file from --rules is missing"})
+    }
+    rule_config(a,read_local_text(path,4194304)?)?
+}

@@ -1,0 +1,90 @@
+namespace mailcrawl
+
+fn archive_identity(mut db:Connection) -> str needs {SQLite,std.Unsafe} fails {SqlError} {
+    let digest=if db.email=="" {""} else {std.enc.hex_32(std.crypto.sha256(lower(db.email.trim())))}
+    let check="SELECT CASE WHEN (?1='' OR email_hash=?1) AND NOT EXISTS(SELECT 1 FROM threads WHERE account_id<a.account_id) AND NOT EXISTS(SELECT 1 FROM threads WHERE account_id>a.account_id) AND NOT EXISTS(SELECT 1 FROM messages WHERE account_id<a.account_id) AND NOT EXISTS(SELECT 1 FROM messages WHERE account_id>a.account_id) THEN a.alias ELSE '' END FROM accounts a LIMIT 2"
+    let found=query(mut db,check,[digest.clone()])?
+    if found.len()==1 {found[0].clone()} else {""}
+}
+
+fn verify_account(mut db:Connection) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    require(sql(mut db,"PRAGMA user_version",[])?=="18")?
+    let alias=archive_identity(mut db)?
+    require(canonical(alias)?==alias && (db.account=="" || alias==db.account))?
+    db.account=alias.clone()
+    require(sql(mut db,columns_check(),[])?=="1")?
+}
+
+fn initialize(mut db:Connection,alias:str,email:str) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    require(sql(mut db,"PRAGMA journal_mode=WAL",[])?=="wal")?
+    require(sql(mut db,"PRAGMA user_version",[])?=="0")?
+    require(sql(mut db,"SELECT count(*) FROM sqlite_schema",[])?=="0")?
+    transaction(mut db) {mut tx =>
+        batch(mut tx,schema_v18())?
+        exec(mut tx,"PRAGMA user_version=18",[])?
+        exec(mut tx,"INSERT INTO accounts(alias,email_hash,created_at) VALUES(?,?,unixepoch())",[alias.clone(),std.enc.hex_32(std.crypto.sha256(lower(email.trim())))])?
+        verify_account(mut tx)?
+        require(sql(mut tx,"PRAGMA integrity_check",[])?=="ok")?
+    }?
+}
+
+fn options(mut db:Connection, write:bool) needs {SQLite,std.Unsafe} fails {SqlError} {
+    exec(mut db,"PRAGMA trusted_schema=OFF",[])?
+    exec(mut db,"PRAGMA foreign_keys=ON",[])?
+    if write {exec(mut db,"PRAGMA synchronous=FULL",[])?}
+    else {exec(mut db,"PRAGMA query_only=ON",[])?}
+}
+
+fn initialize_file(path:str,alias:str,email:str) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let db=connect(path,false,5000)?
+    defer close(move db)
+    options(mut db,true)?
+    initialize(mut db,alias,email)?
+    require(sql(mut db,"PRAGMA wal_checkpoint(TRUNCATE)",[])?=="0")?
+}
+
+fn unlink_owned(path:str) needs {std.sys.Fs} {
+    let _=try std.sys.Fs.remove(path)
+}
+
+fn staging_name(path:str) -> str needs {std.sys.Fs} {
+    let (pid,nonce)=std.sys.Fs.temp_seed(path)
+    std.text.join([path.clone(),".new.",std.text.show(pid),".",dec(nonce)],"")
+}
+
+fn create_archive(home:str,alias:str,email:str) needs {Publish,SQLite,std.Unsafe,std.sys.Fs} fails {SqlError,std.sys.IoError,std.Malformed} {
+    require(alias==canonical(alias)? && simple_address(email))?
+    let path=account_path(home,alias)
+    let tmp=staging_name(path)
+    let fd=create_private(tmp)?
+    errdefer unlink_owned(tmp)
+    std.sys.Fs.close(move fd)?
+    initialize_file(tmp,alias,email)?
+    let wal=std.text.join([tmp.clone(),"-wal"],"")
+    if std.sys.Fs.exists(wal)? {
+        require(std.sys.Fs.lstat(wal)?.len==0)?
+        std.sys.Fs.remove(wal)?
+    }
+    let shm=std.text.join([tmp.clone(),"-shm"],"")
+    if std.sys.Fs.exists(shm)? {std.sys.Fs.remove(shm)?}
+    publish(tmp,path)?
+    let db=connect(path,false,5000)?
+    defer close(move db)
+    options(mut db,true)?
+    db.account=alias.clone()
+    db.email=email.clone()
+    verify_account(mut db)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(home))?
+}
+
+fn backfill(mut db:Connection) -> str needs {SQLite,std.Unsafe} fails {SqlError} {
+    exec(mut db,"UPDATE labels SET catalogue_key=gmail_label_id,axis='gmail',in_catalogue=1 WHERE gmail_label_id IN ('INBOX','SENT','STARRED','IMPORTANT','UNREAD','DRAFT','SPAM','TRASH','CHAT','CATEGORY_PERSONAL','CATEGORY_SOCIAL','CATEGORY_PROMOTIONS','CATEGORY_UPDATES','CATEGORY_FORUMS') AND coalesce(catalogue_key,'')=''",[])?
+    sql(mut db,"SELECT json_object('account',(SELECT alias FROM accounts),'ok',json('true'),'updated',changes())",[])?
+}
+
+test "bot addresses include labelled senders and subaddresses" {
+    let re=read_patterns()?
+    assert is_bot(re.bot,first_address(re.address,"Alerts <Do-Not-Reply+tag@example.com>").email)
+    assert is_bot(re.bot,"no_reply@example.com")
+    assert !is_bot(re.bot,"person@example.com")
+}

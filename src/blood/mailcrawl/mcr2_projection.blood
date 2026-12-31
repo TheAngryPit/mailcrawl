@@ -1,0 +1,65 @@
+namespace mailcrawl
+
+priv struct Mcr2Text {subject:str, sender:str, body:str}
+
+priv fn mcr2_text(kind:str,data:[u8]) -> Mcr2Text needs {Unicode} fails {std.Malformed} {
+    if kind=="mime" {
+        let limits=Limits {projection:true,payload:std.bytes.Bytes.new()}
+        let mail=try {read_mime(data,"",false,mut limits)?} catch {_=>fail std.Malformed {at:0}}
+        return Mcr2Text {subject:mail.subject.clone(),sender:mail.envelope.sender.clone(),body:mail.body.clone()}
+    }
+    require(kind=="record")?
+    let row=json_value(std.text.from_utf8_slice(data)?)?
+    require(row.is_object())?
+    require(has_field(row,"subject") && (has_field(row,"body") || has_field(row,"html_base64") || has_field(row,"rtf_base64")))?
+    for field in ["subject","sender_name","sender_email","body","html_base64","rtf_base64"] {
+        let value=json_part(row,field)
+        require(value is .Null || value is .Str {..})?
+    }
+    let cp=json_part(row,"html_codepage")
+    if !(cp is .Null) {require((cp.as_i64() ?? -1)>=0)?}
+    let name=json_text(row,"sender_name")
+    let email=json_text(row,"sender_email")
+    let sender=if email=="" {name.clone()} else if name=="" {email.clone()} else {std.text.join([name.clone()," <",email.clone(),">"],"")}
+    let (body,_)=pst_original_body(row)?
+    Mcr2Text {subject:mcr_pst_subject(json_text(row,"subject")),sender:move sender,body:move body}
+}
+
+test "MCR2 projects MIME and PST text with visible subject" {
+    provide {Unicode} {
+        let mime="From: Reader <reader@example.com>\r\nSubject: Hello\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nA plain body."
+        let mail=mcr2_text("mime",std.bytes.of_str(mime))?
+        assert mail.subject=="Hello" && mail.sender=="Reader <reader@example.com>" && mail.body=="A plain body."
+        let record="{\"subject\":\"\\u0001\\u0001Hello\",\"sender_name\":\"Reader\",\"sender_email\":\"reader@example.com\",\"body\":\"A plain body.\"}"
+        let pst=mcr2_text("record",std.bytes.of_str(record))?
+        assert pst.subject==mail.subject && pst.sender==mail.sender && pst.body==mail.body
+        let html="{\"subject\":\"Title\",\"html_base64\":\"PHA+SGVsbG88L3A+\"}"
+        assert mcr2_text("record",std.bytes.of_str(html))?.body=="Hello"
+    }
+}
+
+test "MCR2 rejects unsupported and malformed projections" {
+    provide {Unicode} {
+        let a:Option<Mcr2Text>=try mcr2_text("other",b"hello")
+        let b:Option<Mcr2Text>=try mcr2_text("record",b"[]")
+        let c:Option<Mcr2Text>=try mcr2_text("record",b"{\"subject\":\"A\",\"body\":17}")
+        let d:Option<Mcr2Text>=try mcr2_text("record",b"{\"subject\":\"A\",\"body\":null,\"html_codepage\":-1}")
+        let e:Option<Mcr2Text>=try mcr2_text("mime",b"Content-Type: message/partial\r\n\r\nbody")
+        assert a is .None && b is .None && c is .None && d is .None && e is .None
+    }
+}
+
+test "MCR2 text stays independent of binary payloads" {
+    verify.property(seed: 4483, trials: 1024) { mut t =>
+        let data=t.bytes(1024)
+        let encoded=mcr2_encode(data.view_of(),76,"\r\n")
+        let raw="Subject: Test\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\nContent-Type: text/plain\r\n\r\nVisible\r\n--X\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment\r\nContent-Transfer-Encoding: base64\r\n\r\n$encoded\r\n--X--\r\n"
+        provide {Unicode} {
+            let result:Option<Mcr2Text>=try mcr2_text("mime",std.bytes.of_str(raw))
+            match result {
+                .None=>false,
+                .Some(mail)=>mail.subject=="Test" && mail.body=="Visible"
+            }
+        }
+    }
+}

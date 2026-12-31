@@ -1,0 +1,313 @@
+namespace mailcrawl
+extern service VecExtension {
+ fn init(db:u64,error:u64,api:u64) -> i32 = "sqlite3_vec_init"
+}
+const CLASSIFY_PREFIX:str="task: classification | query: "
+const QUERY_PREFIX:str="task: search result | query: "
+const SEARCH_PREFIX:str="title: "
+const NATIVE_FINGERPRINT:str="blood-native-mlx8-v1@6b7e97f9687ad422ab3625a1cdf6002892187d7dd04d01b2a09253fa1e5d4cfd"
+const FAKE_FINGERPRINT:str="fake-embedder-v2"
+fn semantic_register(mut db:Connection) needs {SQLite,VecExtension} fails {SqlError} {if !db.vectors {ok(VecExtension.init(db.db,0,0))?;db.vectors=true}}
+fn fake_embedding(text:str) -> Vec<f64> {
+ let seed=std.crypto.sha256(text)
+ let result=Vec<f64>.new()
+ let norm=0.0f64
+ for i in 0..96 {
+  let input=std.bytes.Bytes.new()
+  input.push_bytes(seed)
+  input.push_u32_be(i.to_u32())
+  let hash=std.crypto.sha256(input)
+  for j in 0..8 {
+   let x=hash[j*4].to_u64()*16777216+hash[j*4+1].to_u64()*65536+hash[j*4+2].to_u64()*256+hash[j*4+3].to_u64()
+   let v=x.to_f64()/2147483648.0-1.0
+   result.push(v)
+   norm=norm+v*v
+  }
+ }
+ let norm=norm.sqrt()
+ for i in 0..768 {result[i]=result[i]/norm}
+ result
+}
+fn semantic_flags(a:Args) -> (bool,bool,str) fails {Failure} {
+ let cfg=section(a.settings,"inference")?
+ let enabled=boolean_setting(cfg,"embeddings",false)?
+ let search=boolean_setting(cfg,"search-embedding",false)?
+ let needed=if a.cmd=="search" {search} else {enabled}
+ let selected=if has(a,"embedder") {get(a,"embedder")} else if cfg.get("embedder") is .Some(_) {
+  cfg.get_str("embedder") ?? fail invalid("embedder is not a string")
+ } else {"gemma"}
+ let chosen=trim_spaces(selected)
+ if needed {
+  if chosen=="mlx-vlm" && !has(a,"embedder") {fail invalid("MLX-VLM requires explicit --embedder mlx-vlm")}
+  if chosen=="api" && !has(a,"embedder") {fail invalid("local engine requires explicit --embedder api")}
+  if !contains_word("fake scripted mlx gemma api mlx-vlm",chosen) {fail invalid(append_suffix("unknown embedder ",chosen))}
+  let _=positive_setting(cfg,"batch_size",1)?
+  let device=if cfg.get("device") is .Some(_) {cfg.get_str("device") ?? fail invalid("device is auto, mps, cuda, or cpu")} else {"auto"}
+  if !contains_word("auto mps cuda cpu",device) {fail invalid("device is auto, mps, cuda, or cpu")}
+  if chosen=="mlx-vlm" || chosen=="gemma" || chosen=="mlx" {
+   if embedding_tokens(a)?>8192 {fail invalid("native model supports at most 8192 tokens")}
+   if device!="auto" && device!="mps" {fail invalid("native model requires Apple GPU")}
+  }
+ }
+ (enabled,search,chosen)
+}
+fn embedding_tokens(a:Args) -> u64 fails {Failure} {
+ let n=positive_setting(section(a.settings,"inference")?,"max_tokens",2048)?.to_u64()
+ if n>1048576 {1048576} else {n}
+}
+fn embedding_id(name:str,tokens:u64) -> str {
+ if name=="mlx-vlm" {return std.text.join(["mlx-vlm-eg2-8bit-segments-v4@6b7e97f9687ad422ab3625a1cdf6002892187d7dd04d01b2a09253fa1e5d4cfd/max_tokens=",dec(tokens)],"")}
+ let base=if name=="fake" {FAKE_FINGERPRINT} else if name=="scripted" {"scripted-embedder-v1"} else if name=="gemma" {GEMMA_FINGERPRINT} else {NATIVE_FINGERPRINT}
+ let version=if name=="mlx" || name=="gemma" {"4"} else {"3"}
+ std.text.join([base,"/preprocess=",version,"/max_tokens=",dec(tokens)],"")
+}
+fn computed_embedding(name:str,text:str) -> Vec<f64> {
+ if name=="scripted" {bench_scripted(text)} else {fake_embedding(text)}
+}
+
+fn semantic_create_dim(mut db:Connection,dim:u64) needs {SQLite,std.Unsafe} fails {SqlError} {
+ for table in ["classification","search","image"] {
+  let extra=if table=="image" {",+att_pk integer"} else {""}
+  let q=std.text.join(["CREATE VIRTUAL TABLE IF NOT EXISTS vec_",table.clone()," USING vec0(embedding float[",dec(dim),"] distance_metric=cosine,+thread_pk integer",extra.clone(),",+prefix text,+dim integer)"],"")
+  exec(mut db,q,[])?
+ }
+ exec(mut db,"CREATE TABLE IF NOT EXISTS blood_vector_identity(id INTEGER PRIMARY KEY CHECK(id=1),fingerprint TEXT NOT NULL)",[])?
+ exec(mut db,"CREATE TABLE IF NOT EXISTS blood_vector_freshness(thread_pk INTEGER PRIMARY KEY,change_seq INTEGER,image_only INTEGER NOT NULL,attachment_signature TEXT NOT NULL,image_count INTEGER NOT NULL)",[])?
+}
+fn semantic_has_vectors(mut db:Connection) -> bool needs {SQLite,std.Unsafe} fails {SqlError} {
+ for table in ["vec_classification","vec_search","vec_image"] {
+  if sql(mut db,"SELECT count(*) FROM sqlite_schema WHERE name=?",[table.clone()])?!="0" {
+   if sql(mut db,std.text.join(["SELECT count(*) FROM ",table.clone()],""),[])?!="0" {return true}
+  }
+ }
+ false
+}
+fn semantic_check_identity(mut db:Connection,fingerprint:str,rebuild:bool) needs {SQLite,std.Unsafe} fails {SqlError,Failure} {
+ let exists=sql(mut db,"SELECT count(*) FROM sqlite_schema WHERE name='blood_vector_identity'",[])?=="1"
+ if !rebuild {
+  if !exists && semantic_has_vectors(mut db)? {fail invalid("existing vectors require an explicit rebuild")}
+  if exists {
+   let saved=sql(mut db,"SELECT fingerprint FROM blood_vector_identity WHERE id=1",[])?
+   if saved!=fingerprint && (saved!="" || semantic_has_vectors(mut db)?) {fail invalid("vector model mismatch; rebuild required")}
+  }
+ }
+}
+fn semantic_blob(v:Vec<f64>) -> Vec<u8> fails {std.Malformed} {
+ semantic_blob_dim(v,768)?
+}
+fn semantic_blob_dim(v:Vec<f64>,dim:u64) -> Vec<u8> fails {std.Malformed} {
+ require(crawlkit.embedding.valid_dimension(dim) && v.len()==dim)?
+ let values=Vec.new<f32>()
+ let norm=0.0f64
+ let stored=0.0f64
+ for x in v {
+  require(x.is_finite())?
+  let narrow=x.to_f32()
+  require(narrow.is_finite())?
+  values.push(narrow)
+  norm=norm+x*x
+  stored=stored+narrow.to_f64()*narrow.to_f64()
+ }
+ require(norm.is_finite() && norm>0.0 && stored>0.0 && stored.is_finite())?
+ crawlkit.vector.encode_float32(values)
+}
+fn semantic_put(mut db:Connection,item:SemanticThread,classify:Vec<f64>,search:Vec<f64>,prefix:str,image_count:u64) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+ let dim=classify.len()
+ let a=semantic_blob_dim(classify,dim)?
+ let b=semantic_blob_dim(search,dim)?
+ let pk=dec(item.pk)
+ let _=blob_query(mut db,"INSERT INTO vec_classification(embedding,thread_pk,prefix,dim) VALUES(?,cast(? as integer),?,cast(? as integer))",a,[pk.clone(),if prefix=="" {""} else {CLASSIFY_PREFIX},dec(dim)])?
+ let _=blob_query(mut db,"INSERT INTO vec_search(embedding,thread_pk,prefix,dim) VALUES(?,cast(? as integer),?,cast(? as integer))",b,[pk.clone(),if prefix=="" {""} else {SEARCH_PREFIX},dec(dim)])?
+ exec(mut db,"INSERT INTO blood_vector_freshness(thread_pk,change_seq,image_only,attachment_signature,image_count) VALUES(?1,?2,?3,coalesce((SELECT fingerprint FROM blood_vector_identity WHERE id=1),'')||'|'||?4,?5) ON CONFLICT(thread_pk) DO UPDATE SET change_seq=excluded.change_seq,image_only=excluded.image_only,attachment_signature=excluded.attachment_signature,image_count=excluded.image_count",[pk,dec(item.seq),if item.image_only {"1"} else {"0"},item.signature.clone(),dec(image_count)])?
+}
+fn semantic_texts(item:SemanticThread) -> (str,str) {
+ let title=if item.title.trim()=="" {"none"} else {item.title.trim().clone()}
+ let body=item.body.trim()
+ (std.text.join([CLASSIFY_PREFIX,body.clone()],""),std.text.join([SEARCH_PREFIX,title," | text: ",body.clone()],""))
+}
+
+fn semantic_prepare_dim(mut db:Connection,fingerprint:str,rebuild:bool,dim:u64) needs {SQLite,std.Unsafe} fails {SqlError,Failure} {
+ if !crawlkit.embedding.valid_dimension(dim) {fail invalid("invalid vector dimensions")}
+ semantic_check_identity(mut db,fingerprint,rebuild)?
+ if rebuild {
+  for table in ["vec_classification","vec_search","vec_image"] {
+   exec(mut db,std.text.join(["DROP TABLE IF EXISTS ",table.clone()],""),[])?
+  }
+ }
+ semantic_create_dim(mut db,dim)?
+ if fingerprint.starts_with("mlx-vlm-eg2-8bit-segments-v4@") {
+  if rebuild && mcr_table(mut db,"blood_media_segments")? && sql(mut db,"SELECT count(*) FROM pragma_table_info('blood_media_segments') WHERE name='start_ms'",[])?=="0" {
+   exec(mut db,"ALTER TABLE blood_media_segments ADD COLUMN start_ms INTEGER NOT NULL DEFAULT 0",[])?
+   exec(mut db,"ALTER TABLE blood_media_segments ADD COLUMN end_ms INTEGER NOT NULL DEFAULT 0",[])?
+  }
+  exec(mut db,"CREATE TABLE IF NOT EXISTS blood_media_segments(thread_pk INTEGER NOT NULL,digest TEXT NOT NULL,kind INTEGER NOT NULL,ordinal INTEGER NOT NULL,start_ms INTEGER NOT NULL,end_ms INTEGER NOT NULL,embedding BLOB NOT NULL CHECK(length(embedding)=3072),PRIMARY KEY(thread_pk,digest,kind,ordinal)) WITHOUT ROWID",[])?
+ }
+ if rebuild && mcr_table(mut db,"blood_media_segments")? {exec(mut db,"DELETE FROM blood_media_segments",[])?}
+ exec(mut db,"CREATE TEMP TABLE IF NOT EXISTS mc_vector_written(pk INTEGER PRIMARY KEY) WITHOUT ROWID",[])?
+ exec(mut db,"DELETE FROM mc_vector_written",[])?
+ if rebuild {
+  for table in ["vec_classification","vec_search","vec_image","blood_vector_freshness","blood_vector_identity"] {
+   exec(mut db,std.text.join(["DELETE FROM ",table.clone()],""),[])?
+  }
+ }
+ exec(mut db,"INSERT OR IGNORE INTO blood_vector_identity(id,fingerprint) VALUES(1,?)",[fingerprint.clone()])?
+ let _=semantic_purge_expired(mut db)?
+}
+fn semantic_purge_expired(mut db:Connection) -> u64 needs {SQLite,std.Unsafe} fails {SqlError} {
+ let cutoff=sql(mut db,"SELECT cast(unixepoch('subsec')*1000 AS integer)",[])?
+ semantic_purge_at(mut db,cutoff)?
+}
+fn semantic_purge_at(mut db:Connection,cutoff:str) -> u64 needs {SQLite,std.Unsafe} fails {SqlError} {
+ let expired=std.num.parse_u64(sql(mut db,"SELECT count(*) FROM mc_vector_written w JOIN threads t ON t.thread_pk=w.pk WHERE t.derived_expires_at_ms<=cast(? AS integer)",[cutoff.clone()])?) ?? 0
+ if sql(mut db,"SELECT EXISTS(SELECT 1 FROM threads WHERE derived_expires_at_ms<=cast(? AS integer))",[cutoff.clone()])?=="1" {
+  for table in ["vec_classification","vec_search","vec_image"] {
+   exec(mut db,std.text.join(["DELETE FROM ",table.clone()," WHERE thread_pk IN (SELECT thread_pk FROM threads WHERE derived_expires_at_ms<=cast(? AS integer))"],""),[cutoff.clone()])?
+  }
+ }
+ if mcr_table(mut db,"blood_media_segments")? {
+  exec(mut db,"DELETE FROM blood_media_segments WHERE thread_pk NOT IN (SELECT thread_pk FROM threads WHERE derived_expires_at_ms IS NULL OR derived_expires_at_ms>cast(? AS integer))",[cutoff.clone()])?
+ }
+ exec(mut db,"DELETE FROM blood_vector_freshness WHERE thread_pk NOT IN (SELECT thread_pk FROM threads WHERE derived_expires_at_ms IS NULL OR derived_expires_at_ms>cast(? AS integer))",[cutoff.clone()])?
+ expired
+}
+fn semantic_embed(mut db:Connection,a:Args,models:ModelPaths) -> str needs {std.sys.Env,http.Client,SQLite,VecExtension,std.sys.Clock,std.Unsafe,std.sys.Process,std.sys.Fs,std.os.Libc} fails {SqlError,std.Malformed,std.sys.IoError,Failure} {
+ let (enabled,_,name)=semantic_flags(a)?
+ if !enabled && has(a,"rebuild-vectors") {fail invalid("vector rebuild requires enabled embeddings")}
+ if !enabled {return sql(mut db,"SELECT json_object('account',?,'embedded',0,'ok',json('true'))",[a.account.clone()])?}
+ semantic_register(mut db)?
+ let tokens=embedding_tokens(a)?
+ let paired=paired_vectors(a)?
+ let fingerprint=engine_identity(name,models,tokens,paired)?
+ let rebuild=has(a,"rebuild-vectors")
+ if !rebuild && sql(mut db,"SELECT EXISTS(SELECT 1 FROM messages LIMIT 1)",[])?=="0" {return sql(mut db,"SELECT json_object('account',?,'embedded',0,'ok',json('true'))",[a.account.clone()])?}
+ exec(mut db,"BEGIN IMMEDIATE",[])?
+ errdefer rollback(mut db)
+ let dim=if name=="api" {models.api_dim} else {768u64}
+ semantic_prepare_dim(mut db,fingerprint,rebuild,dim)?
+ semantic_catalog_dim(mut db,dim)?
+ let stream=semantic_stream(db,a.cmd=="knn",get(a,"thread"))?
+ defer PendingVectors.close(move stream)
+ let count=0u64
+ while !stream.done || stream.deferred is .Some(_) {
+  let pending=pending_vectors(mut stream)?
+  if pending.len()==0 {continue}
+  if name=="mlx-vlm" {count=count+vlm_batch(mut db,pending,a.home,tokens)?} else if name=="api" {
+   count=count+engine_batch(mut db,pending,tokens,models)?
+  } else if name=="fake" || name=="scripted" {
+   let provider=LocalFixture {name:name.clone()}
+   let done=vector_batch(mut db,pending,a.home,tokens,name,paired,mut provider)?
+   count=count+done
+  } else {
+   let started=std.sys.Clock.now()
+   let client=inference.Client.open_mode(model_location(models,name),tokens,semantic_mode(name))?
+   {
+    errdefer inference.Client.abort(move client)
+    loop {
+     let done=vector_batch(mut db,pending,a.home,tokens,name,paired,mut client)?
+     count=count+done
+     if stream.done && stream.deferred is .None || std.sys.Clock.now()-started>=60000000000 {break}
+     pending=pending_vectors(mut stream)?
+     if pending.is_empty() {break}
+    }
+   }
+   inference.Client.finish(move client)?
+  }
+ }
+ let expired=semantic_purge_expired(mut db)?
+ require(count>=expired)?
+ count=count-expired
+ exec(mut db,"COMMIT",[])?
+ sql(mut db,"SELECT json_object('account',?,'embedded',cast(? AS integer),'ok',json('true'))",[a.account.clone(),dec(count)])?
+}
+@derive(std.Json)
+struct SemanticAttachment {id:u64, mime:str, inline:bool, size:u64, path:str, hash:str}
+struct SemanticImage {id:u64, bytes:std.bytes.Bytes, soft_tokens:u64=0}
+@derive(Copy)
+struct ImageBudget {count:u64=0,bytes:u64=0}
+fn semantic_images(mut db:Connection,item:SemanticThread,home:str,mut budget:ImageBudget) -> Vec<SemanticImage> needs {SQLite,std.Unsafe,std.sys.Fs,std.os.Libc,std.sys.Process} fails {SqlError,std.sys.IoError,std.Malformed,Failure} {
+ let rows=query(mut db,"SELECT json_object('id',a.att_pk,'mime',coalesce(a.mime_type,''),'inline',json(iif(a.is_inline=1,'true','false')),'size',max(coalesce(a.size_bytes,0),0),'path',coalesce(a.stored_path,''),'hash',coalesce(a.file_sha256,'')) FROM attachments a JOIN messages m USING(msg_pk) WHERE m.thread_pk=? ORDER BY a.att_pk",[dec(item.pk)])?
+ let out=Vec<SemanticImage>.new()
+ for row in rows {
+  let image=try {std.json.decode<SemanticAttachment>(row)?} catch {_=>fail std.Malformed {at:0}}
+  if image.path=="" || !lower(image.mime).starts_with("image/") || image.inline && image.size<20480 {continue}
+  let parts=std.text.split(lower(image.mime),";")
+  let mime=parts[0].trim()
+  if !contains_word("image/png image/jpeg image/jpg image/gif image/webp image/tiff",mime) {continue}
+  require(image.size>0 && image.size<=8388608 && image.hash.len()==64 && image.path==join_path(join_path(home,"images"),image.hash))?
+  let info=private_item(image.path,.File)?
+  require(info.len==image.size)?
+  let bytes=std.sys.Fs.read_regular_bounded_nofollow(image.path,8388608)?
+  require(bytes.len()==image.size && std.enc.hex_32(std.crypto.sha256(bytes))==image.hash)?
+  let info=if inference.probe_image(bytes)? is .Some(value) {value} else {continue}
+  let (tw,th)=inference.target_size(info.width,info.height)
+  let soft_tokens=(tw/48)*(th/48)
+  budget.count=budget.count+1
+  budget.bytes=budget.bytes+bytes.len()
+  if budget.count>128 || budget.bytes>33554432 {fail invalid("images exceed batch budget")}
+  out.push(SemanticImage {id:image.id,bytes:move bytes,soft_tokens})
+ }
+ out
+}
+fn image_fake(bytes:[u8]) -> Vec<f64> fails {std.Malformed} {
+ let text=std.bytes.Bytes.with_capacity(bytes.len()*2)
+ for b in bytes {text.push_hex(b.to_u64(),2,.Lower)}
+ fake_embedding(text.to_str()?)
+}
+fn semantic_image_put(mut db:Connection,thread:u64,images:Vec<u64>,vectors:Vec<Vec<f64>>) -> Vec<f64> needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+ require(images.len()==vectors.len())?
+ let pk=dec(thread)
+ if images.len()==0 {return []}
+ let sum=Vec.filled(768,0.0f64)
+ for i in 0..images.len() {
+  let values=vectors[i]
+  let blob=semantic_blob(values)?
+  let _=blob_query(mut db,"INSERT INTO vec_image(embedding,thread_pk,att_pk,prefix,dim) VALUES(?,cast(? as integer),cast(? as integer),'',768)",blob,[pk.clone(),dec(images[i])])?
+  for j in 0..768 {sum[j]=sum[j]+values[j]}
+ }
+ let norm=0.0f64
+ for x in sum {norm=norm+x*x}
+ require(norm.is_finite() && norm>0.0)?
+ norm=norm.sqrt()
+ for i in 0..768 {sum[i]=sum[i]/norm}
+ sum
+}
+
+fn semantic_image_allowed(name:str,tokens:u64,soft_tokens:u64) -> bool {
+ name!="gemma" || tokens>=soft_tokens+3
+}
+
+fn vector_batch<P:VectorProvider + ?Discard>(mut db:Connection,pending:Vec<SemanticThread>,home:str,tokens:u64,name:str,paired:bool,mut provider:P) -> u64
+ needs {SQLite,std.Unsafe,std.sys.Process,std.sys.Fs,std.os.Libc} fails {SqlError,std.sys.IoError,std.Malformed,Failure} {
+ let count=0u64
+ for item in pending {
+  let (one,two)=semantic_texts(item)
+  let pair=encode_pair(mut provider,bench_truncate(one,tokens),bench_truncate(two,tokens),paired)?
+  let budget=ImageBudget {}
+  let candidates=if item.signature.starts_with("[]|messages=") {Vec.new<SemanticImage>()} else {semantic_images(mut db,item,home,mut budget)?}
+  let imgs=Vec<u64>.new()
+  let vectors=Vec<Vec<f64>>.new()
+  for image in move candidates {
+   if !semantic_image_allowed(name,tokens,image.soft_tokens) {continue}
+   if provider.image_row(image.bytes)? is .Some(vector) {
+    vectors.push(move vector)
+    imgs.push(image.id)
+   }
+  }
+  count=count+store_vectors(mut db,item,pair,imgs,vectors)?
+ }
+ count
+}
+
+fn store_vectors(mut db:Connection,item:SemanticThread,pair:ThreadVectors,imgs:Vec<u64>,vectors:Vec<Vec<f64>>) -> u64 needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+  remove_vector_slots(mut db,item)?
+  if !derived_unexpired(mut db,dec(item.pk))? {
+   exec(mut db,"DELETE FROM blood_vector_freshness WHERE thread_pk=cast(? AS integer)",[dec(item.pk)])?
+   return 0
+  }
+  let mean=semantic_image_put(mut db,item.pk,imgs,vectors)?
+  if pair.has_av && mean.len()>0 {semantic_put(mut db,item,pair.classification,vlm_mix_image(pair.search,mean)?,"text",imgs.len())?}
+  else if item.image_only && mean.len()>0 {semantic_put(mut db,item,mean,mean,"",imgs.len())?}
+  else {semantic_put(mut db,item,pair.classification,pair.search,"text",imgs.len())?}
+  exec(mut db,"INSERT INTO mc_vector_written(pk) VALUES(cast(? AS integer))",[dec(item.pk)])?
+  1
+}

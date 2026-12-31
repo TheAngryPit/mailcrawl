@@ -1,0 +1,105 @@
+namespace inference
+
+pub const TEXT_BATCH:u8=3
+pub const MAX_PACKET:u64=4+2*(4+MAX_TEXT)
+
+pub fn valid_request(kind:u8,size:u64) -> bool {
+ if size==0 {return false}
+ (kind==0 && size<=MAX_TEXT) || (kind==1 && size<=MAX_IMAGE) || (kind==TEXT_BATCH && size<=MAX_PACKET)
+}
+
+pub fn pack_texts(texts:[str]) -> std.bytes.Bytes fails {std.Malformed} {
+ require(texts.len()>0 && texts.len()<=MAX_ROWS)?
+ let size=4u64
+ for text in texts {
+  require(valid_request(0,text.len()))?
+  size=size+4+text.len()
+ }
+ require(size<=MAX_PACKET)?
+ let payload=std.bytes.Bytes.with_capacity(size)
+ payload.push_u32_be(texts.len().to_u32())
+ for text in texts {
+  payload.push_u32_be(text.len().to_u32())
+  payload.push_str(text)
+ }
+ move payload
+}
+
+pub fn unpack_texts(payload:[u8]) -> Vec<str> fails {std.Malformed} {
+ require(valid_request(TEXT_BATCH,payload.len()))?
+ let reader=std.bytes.Reader.new(payload)
+ let count=reader.u32_be() ?? fail std.Malformed {at:0}
+ require(count>0 && count.to_u64()<=MAX_ROWS)?
+ let texts=Vec<str>.with_capacity(count.to_u64())
+ for _ in 0..count.to_u64() {
+  let size=reader.u32_be() ?? fail std.Malformed {at:reader.pos()}
+  require(valid_request(0,size.to_u64()))?
+  let text=reader.take(size.to_u64()) ?? fail std.Malformed {at:reader.pos()}
+  texts.push(std.bytes.to_str(text)?)
+ }
+ require(reader.is_empty())?
+ move texts
+}
+
+fn decode_vectors(payload:[u8],rows:u64) -> Vec<Vec<f64>> fails {std.Malformed} {
+ require(rows>0 && rows<=MAX_ROWS && payload.len()==rows*FRAME_RESPONSE)?
+ let reader=std.bytes.Reader.new(payload)
+ let vectors=Vec<Vec<f64>>.with_capacity(rows)
+ for _ in 0..rows {
+  let result=Vec<f64>.with_capacity(768)
+  let norm=0.0f64
+  for _ in 0..768 {
+   let bits=reader.u64_le() ?? fail std.Malformed {at:reader.pos()}
+   let x=std.f64.from_bits(bits)
+   require(x.is_finite())?
+   result.push(x)
+   norm=norm+x*x
+  }
+  require((norm-1.0).abs()<0.00001)?
+  vectors.push(move result)
+ }
+ move vectors
+}
+
+pub fn exchange(mut child:std.sys.IoChild,kind:u8,payload:[u8],rows:u64) -> Option<Vec<Vec<f64>>> fails {std.Malformed,std.sys.IoError} {
+ require(valid_request(kind,payload.len()) && rows>0 && rows<=MAX_ROWS && (rows==1 || kind==TEXT_BATCH))?
+ let header=std.bytes.Bytes.with_capacity(5)
+ header.push_byte(kind)
+ header.push_u32_be(payload.len().to_u32())
+ child.write_all(header)?
+ child.write_all(payload)?
+ let expected=rows*FRAME_RESPONSE
+ let response=std.bytes.Bytes.with_capacity(expected+5)
+ while response.len()<5 {require(child.read_stdout_within(mut response,120000000000)?>0)?}
+ let head=response.view_of()
+ if head.len()==5 && frame_size(head)==0 {
+  if head[0]==3 {fail std.Malformed {at:BUSY}}
+  if head[0]==4 {fail std.Malformed {at:PAUSED}}
+ }
+ if skipped_image(kind,head) {return .None}
+ require(head[0]==0 && frame_size(head)==expected && response.len()<=expected+5)?
+ while response.len()<expected+5 {
+  require(child.read_stdout_within(mut response,120000000000)?>0 && response.len()<=expected+5)?
+ }
+ .Some(decode_vectors(response.view_range(5,response.len()),rows)?)
+}
+
+pub fn Client.texts(mut c:Client,texts:[str]) -> Vec<Vec<f64>> fails {std.Malformed,std.sys.IoError} {
+ require(!c.failed)?
+ let payload=pack_texts(texts)?
+ errdefer {c.failed=true}
+ exchange(mut c.child,TEXT_BATCH,payload,texts.len())? ?? fail std.Malformed {at:0}
+}
+
+pub fn child_vectors(rows:Vec<Vec<f64>>) needs {std.sys.Stdio} fails {std.Malformed,std.sys.IoError} {
+ require(rows.len()>0 && rows.len()<=MAX_ROWS)?
+ let size=rows.len()*FRAME_RESPONSE
+ let buf=std.bytes.Bytes.with_capacity(size+5)
+ buf.push_byte(0)
+ buf.push_u32_be(size.to_u32())
+ for row in rows {
+  require(row.len()==768)?
+  for x in row {buf.push_u64_le(x.to_bits())}
+ }
+ std.sys.Stdio.write_out(buf)?
+}

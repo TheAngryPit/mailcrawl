@@ -1,0 +1,72 @@
+namespace mailcrawl
+
+fn seed_decisions(mut db:Connection) needs {SQLite,std.Unsafe} fails {SqlError} {
+    batch(mut db,schema_v18())?
+    exec(mut db,"INSERT INTO accounts(account_id,alias,email_hash,created_at) VALUES(1,'personal','x',1)",[])?
+    for v in ["1","2","3","4"] {
+        exec(mut db,"INSERT INTO threads(thread_pk,account_id,gmail_thread_id) VALUES(?,1,?)",[v.clone(),v.clone()])?
+        exec(mut db,"INSERT INTO messages(msg_pk,account_id,gmail_message_id,thread_pk,subject,body_text,raw_sha256,provenance_hash,imported_at,door,internal_date,from_hdr) VALUES(?,1,?,?,'Fixture','Can you reply?', 'h','h',1,'owner-export',1736035200,'Jo <jo@example.com>')",[v.clone(),v.clone(),v.clone()])?
+    }
+}
+
+test "model decisions respect human ownership and roll back failed supersession" {
+    provide {SQLite,std.Unsafe,Unicode} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        seed_decisions(mut db)?
+        let initial=Decision {origin:"rule",rule_id:"8",next_state:"needs_review",lane:"imbox"}
+        let draft=json_value("{\"origin\":\"model\",\"lane\":\"imbox\",\"next_state\":\"reply\",\"rule_id\":\"jev\",\"rules_version\":\"battery-v1\",\"source_detail\":\"jev-1.13.0\",\"evidence\":[{\"grey\":false}]}")?
+        let first=lookup_decision(mut db,"1")?
+        let second=lookup_decision(mut db,"2")?
+        transaction(mut db) {mut tx=>
+            let _=store_decision(mut tx,first,initial,1736035200)?
+            let human=Decision {origin:"human",rule_id:"human",next_state:"action",lane:"imbox"}
+            let _=store_decision(mut tx,second,human,1736035200)?
+        }?
+        assert (jev_ready_pk(mut db,"1")? is .Some(_))
+        assert !(jev_ready_pk(mut db,"2")? is .Some(_))
+        batch(mut db,"CREATE TRIGGER reject_insert BEFORE INSERT ON decisions WHEN NEW.origin='model' BEGIN SELECT raise(abort,'simulated'); END")?
+        let rolled_back=try {
+            transaction(mut db) {mut tx=>
+                let _=jev_decide(mut tx,"1",draft,1736121600,TimePolicy {})?
+            }?
+            false
+        } catch {SqlError {..}=>true,_=>?}
+        assert rolled_back
+        assert lookup_decision(mut db,"1")?.current.id==1
+        batch(mut db,"DROP TRIGGER reject_insert")?
+        transaction(mut db) {mut tx=>
+            require(jev_decide(mut tx,"1",draft,1736121600,TimePolicy {})?)?
+            require(!jev_decide(mut tx,"2",draft,1736121600,TimePolicy {})?)?
+        }?
+        assert sql(mut db,"SELECT superseded_by FROM decisions WHERE decision_id=1",[])?=="3"
+        assert sql(mut db,"SELECT evidence FROM decisions WHERE decision_id=3",[])?=="[{\"grey\":false}]"
+        assert lookup_decision(mut db,"1")?.current.next_state=="reply"
+        assert lookup_decision(mut db,"2")?.current.origin=="human"
+        assert !(jev_ready_pk(mut db,"1")? is .Some(_))
+        assert sql(mut db,"SELECT count(*) FROM pragma_foreign_key_check",[])?=="0"
+    }
+}
+
+test "model decisions with old messages keep structured review evidence" {
+    provide {SQLite,std.Unsafe,Unicode} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        seed_decisions(mut db)?
+        let decision=json_value("{\"thread_pk\":3,\"lane\":\"imbox\",\"next_state\":\"reply\",\"priority\":2,\"rule_id\":\"harness\",\"rules_version\":\"v1\",\"evidence\":\"[]\"}")?
+        let now=1767225600i64
+        transaction(mut db) {mut tx=>
+            require(knn_decide(mut tx,"1",decision,0.125,"fake",now,TimePolicy {})?)?
+            require(knn_decide(mut tx,"2",decision,0.25,"fake",now,TimePolicy {review:true})?)?
+        }?
+        let a=lookup_decision(mut db,"1")?.current
+        let b=lookup_decision(mut db,"2")?.current
+        assert a.origin=="knn" && a.next_state=="needs_review" && a.lane=="imbox" && a.rule_id=="knn"
+        assert b.origin=="knn" && b.next_state=="reference" && b.lane=="paper_trail"
+        assert carries_closure(a) && carries_closure(b)
+        assert a.evidence.len()==2 && b.evidence.len()==2
+        assert json_integer(json_part(a.evidence[1],"time"),"age_days",-1)==361
+        assert a.priority is .Some(_)
+        assert json_integer(a.evidence[0],"neighbour_thread_pk",0)==3
+    }
+}

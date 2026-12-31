@@ -1,0 +1,20 @@
+namespace mailcrawl
+priv fn jev_draft(b:JevBattery) -> std.json.Value fails {std.Malformed} {jev_draft_source(b,false)?}
+test "fake Jev composes ordered signals and treats uncertainty as review" {
+ assert json_text(jev_draft(jev_fake("bulk marketing and stated deadline and please reply"))?,"next_state")=="noise"
+ assert json_text(jev_draft(jev_fake("stated deadline and please reply"))?,"next_state")=="action"
+ assert json_text(jev_draft(jev_fake("please reply"))?,"next_state")=="reply"
+ assert json_text(jev_draft(jev_fake("invoice receipt"))?,"next_state")=="reference"
+ assert json_text(jev_draft(jev_fake("verify your password and please reply"))?,"next_state")=="needs_review"
+ let edge=JevBattery {reply:0.4,deadline:0.6,receipt:0.05,bulk:0.05,category_conf:0.6,urgency_conf:0.6}
+ assert !jev_grey(edge)
+ assert json_text(jev_draft(edge)?,"next_state")=="action"
+}
+test "Jev document requires a pinned model and complete answers" {
+ let invalid_doc=std.json.Value.parse("{\"model\":\"jev-latest\",\"answers\":{}}")?
+ let refused=try {let _=jev_response(invalid_doc)?;false} catch {Failure {..}=>true}
+ assert refused
+ let missing=std.json.Value.parse("{\"model\":\"jev-1.13.0\",\"answers\":{}}")?
+ let refused=try {let _=jev_response(missing)?;false} catch {Failure {..}=>true}
+ assert refused
+}

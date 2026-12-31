@@ -1,0 +1,44 @@
+namespace mailcrawl
+test "Jev cache saves six fake answers, reuses them, and marks partial as review" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  exec(mut db,"UPDATE messages SET body_text='please reply' WHERE thread_pk=1",[])?
+  let b=jev_produce_fake(mut db,"1")?
+  assert b.reply==0.95
+  assert sql(mut db,"SELECT count(*) FROM jev_answers WHERE thread_pk=1",[])?=="6"
+  exec(mut db,"UPDATE messages SET body_text='bulk marketing' WHERE thread_pk=1",[])?
+  assert jev_produce_fake(mut db,"1")?.reply==0.95
+  exec(mut db,"DELETE FROM jev_answers WHERE thread_pk=1 AND question_id='category'",[])?
+  assert jev_grey(jev_produce_fake(mut db,"1")?)
+  assert sql(mut db,"SELECT count(*) FROM jev_answers WHERE thread_pk=1",[])?=="5"
+ }
+}
+test "expired threads and oversize contexts do not retain Jev answers" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  exec(mut db,"UPDATE threads SET derived_expires_at_ms=1 WHERE thread_pk=1",[])?
+  exec(mut db,"UPDATE messages SET body_text='please reply' WHERE thread_pk=1",[])?
+  assert jev_produce_fake(mut db,"1")?.reply==0.95
+  assert sql(mut db,"SELECT count(*) FROM jev_answers WHERE thread_pk=1",[])?=="0"
+  exec(mut db,"UPDATE messages SET body_text=replace(hex(zeroblob(524289)),'00','xx') WHERE thread_pk=2",[])?
+  assert jev_grey(jev_produce_fake(mut db,"2")?)
+  assert sql(mut db,"SELECT count(*) FROM jev_answers WHERE thread_pk=2",[])?=="0"
+ }
+}
+
+test "Jev expiry checks milliseconds and refuses newly expired cache writes" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  exec(mut db,"UPDATE threads SET derived_expires_at_ms=cast(unixepoch('subsec')*1000 AS integer)-1 WHERE thread_pk=1",[])?
+  assert !derived_unexpired(mut db,"1")?
+  let _=jev_produce_fake(mut db,"1")?
+  assert sql(mut db,"SELECT count(*) FROM jev_answers WHERE thread_pk=1",[])?=="0"
+  exec(mut db,"UPDATE threads SET derived_expires_at_ms=cast(unixepoch('subsec')*1000 AS integer)+10000 WHERE thread_pk=1",[])?
+  assert derived_unexpired(mut db,"1")?
+  let _=jev_produce_fake(mut db,"1")?
+  assert sql(mut db,"SELECT count(*) FROM jev_answers WHERE thread_pk=1",[])?=="6"
+ }
+}

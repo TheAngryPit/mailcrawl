@@ -1,0 +1,41 @@
+namespace mailcrawl
+test "Jev HTTP reranker sends pair questions and uses cached responses" {
+ provide {SQLite,VecExtension,std.Unsafe,std.sys.Clock.Fixed,http.Client.Stub(http.ClientStubConfig.empty())} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  let response="{\"model\":\"jev-1.13.0\",\"answers\":{\"pair-1\":{\"noul\":0.05},\"pair-2\":{\"noul\":0.95},\"any-answers\":{\"noul\":0.95}}}"
+  http.ClientStubCtrl.on_post("/v1/systemone",200,response)
+  let result="{\"ok\":true,\"query\":\"synthetic\",\"hits\":[{\"archive_key\":\"gmail:personal/1\",\"source\":\"fts\"},{\"archive_key\":\"gmail:personal/2\",\"source\":\"fts\"}]}"
+  let cfg=JevHttp {port:12345,token:"synthetic-test-token"}
+  let out=jev_rerank_http(mut db,result,cfg)?
+  assert sql(mut db,"SELECT json_extract(?,'$.hits[0].archive_key')",[out])?=="gmail:personal/2"
+  assert sql(mut db,"SELECT count(*) FROM jev_rerank",[])?=="2"
+  let _=jev_rerank_http(mut db,result,cfg)?
+  assert http.ClientStubCtrl.request_count()==1 && http.ClientStubCtrl.open_body_count()==0
+ }
+}
+
+test "Jev HTTP reranker orders negative finite scores without duplicating hits" {
+ provide {SQLite,VecExtension,std.Unsafe,std.sys.Clock.Fixed,http.Client.Stub(http.ClientStubConfig.empty())} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  http.ClientStubCtrl.on_post("/v1/systemone",200,"{\"model\":\"jev-1.13.0\",\"answers\":{\"pair-1\":{\"noul\":-2},\"pair-2\":{\"noul\":-3},\"any-answers\":{\"noul\":0}}}")
+  let result="{\"ok\":true,\"query\":\"synthetic\",\"hits\":[{\"archive_key\":\"gmail:personal/1\",\"source\":\"fts\"},{\"archive_key\":\"gmail:personal/2\",\"source\":\"fts\"}]}"
+  let out=jev_rerank_http(mut db,result,JevHttp {port:12345,token:"synthetic-test-token"})?
+  assert sql(mut db,"SELECT json_extract(?,'$.hits[0].archive_key')",[out.clone()])?=="gmail:personal/1"
+  assert sql(mut db,"SELECT json_extract(?,'$.hits[1].archive_key')",[out])?=="gmail:personal/2"
+ }
+}
+
+test "Jev HTTP sends one question per thread even for multiple hits" {
+ provide {SQLite,VecExtension,std.Unsafe,std.sys.Clock.Fixed,http.Client.Stub(http.ClientStubConfig.empty())} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  http.ClientStubCtrl.on_post("/v1/systemone",200,"{\"model\":\"jev-1.13.0\",\"answers\":{\"pair-1\":{\"noul\":0.5},\"any-answers\":{\"noul\":0.5}}}")
+  let result="{\"ok\":true,\"query\":\"synthetic\",\"hits\":[{\"archive_key\":\"gmail:personal/1\",\"source\":\"fts\"},{\"archive_key\":\"gmail:personal/1\",\"source\":\"vec\"}]}"
+  let _=jev_rerank_http(mut db,result,JevHttp {port:12345,token:"synthetic-test-token"})?
+  let requests=http.ClientStubCtrl.requests()
+  let .Json {data}=requests[0].body else {assert false;return}
+  assert sql(mut db,"SELECT count(*) FROM json_each(?,'$.questions') WHERE key='pair-1'",[data.clone()])?=="1"
+ }
+}

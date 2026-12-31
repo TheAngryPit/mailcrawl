@@ -1,0 +1,18 @@
+fixture_sha256 5feddaa3c98875b9d128995071b3b299c2861b316543bb45e35c6a6385f8e15f
+partial_projection no_mime html_rtf_headers_not_inspected
+folder 290 parent=0 messages=0
+folder 8739 parent=290 messages=0
+folder 32802 parent=290 messages=1
+message 32802 2097188 parent_attachment=0 slot=0 attachments=2 subject="\u0001\u0001Alpha" body="This is message alpha.\r\n"
+attachment 32802 2097188 32805 method=1 size=237 sha256=83ae4efea364837123fd4e4907e533f5dccdca85a87b2e43dfb45adc81a4bbca
+attachment 32802 2097188 32837 method=5 status=embedded_object_partial
+message 32802 2097220 parent_attachment=32837 slot=0 attachments=2 subject="\u0001\u0001Beta" body="This is message beta.\r\n"
+attachment 32802 2097220 32869 method=1 size=257 sha256=ea4cb0349334fc98ae7ede33f837a2c8ee86f288c3df5931f4fde8372e199e1e
+attachment 32802 2097220 32901 method=5 status=embedded_object_partial
+message 32802 2097252 parent_attachment=32901 slot=0 attachments=2 subject="\u0001\u0001Gamma" body="This is message gamma.\r\n"
+attachment 32802 2097252 32933 method=1 size=232 sha256=4753d6a1fcd555a5f016933e860a4b136ffd4cf733f6371da78ba9bfc447df5d
+attachment 32802 2097252 32965 method=5 status=embedded_object_partial
+message 32802 2097284 parent_attachment=32965 slot=0 attachments=1 subject="\u0001\u0001Delta" body="This is message delta.\r\n"
+attachment 32802 2097284 32997 method=1 size=252 sha256=83ee252723c68b8d84d11f0d2701f3f43c224cdc4ed90a871bfe8213dba99b7b
+folder 32866 parent=32802 messages=0
+folder 32834 parent=290 messages=0

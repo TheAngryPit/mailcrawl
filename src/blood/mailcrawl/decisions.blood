@@ -1,0 +1,139 @@
+namespace mailcrawl
+
+struct Decision {
+    id:i64=0, created_at:i64=0, next_state:str="",lane:str="",rule_id:str="",rules_version:str="rules-v4",
+    origin:str="rule",source_detail:str="",priority:Option<i64>=.None,review_date:Option<i64>=.None,
+    malformed_notes:bool=false,muted:i64=0,evidence:Vec<std.json.Value>=[]
+}
+struct DecisionRow {pk:str,tid:str,current:Decision}
+
+fn jtext(s:str) -> std.json.Value {.Str {value:s.clone()}}
+
+fn updated_value(v:std.json.Value,key:str,addition:std.json.Value) -> std.json.Value {
+    let o=std.json.object()
+    if v is .Object {keys,values} {
+        for n in 0..keys.len() {
+            if keys.get(n)!=key {o.push(keys.get(n).clone(),values.get(n).clone())}
+        }
+    }
+    o.push(key.clone(),addition.clone())
+    o.finish()
+}
+
+fn notes(value:std.json.Value) -> Vec<std.json.Value> {
+    let result=Vec.new<std.json.Value>()
+    if value is .List {items} {
+        for i in 0..items.len() {if items.get(i).is_object() {result.push(items.get(i).clone())}}
+    }
+    move result
+}
+
+fn read_decision(v:std.json.Value) -> Decision {
+    let raw=json_part(v,"evidence")
+    let evidence=if raw.is_str() {json_value(raw.as_str() ?? "") ?? std.json.Value.Null} else {move raw}
+    let parsed=notes(evidence)
+    let mixed=if evidence is .List {items} {items.len()!=parsed.len()} else {true}
+    Decision {
+        id:json_integer(v,"decision_id",0),created_at:json_integer(v,"created_at",0),
+        next_state:json_text(v,"next_state"),lane:json_text(v,"lane"),rule_id:json_text(v,"rule_id"),
+        rules_version:json_text(v,"rules_version"),origin:json_text(v,"origin"),source_detail:json_text(v,"source_detail"),
+        priority:json_part(v,"priority").as_i64(),review_date:json_part(v,"review_date").as_i64(),
+        muted:json_integer(v,"muted",0),malformed_notes:mixed,evidence:move parsed
+    }
+}
+
+fn decision_columns() -> str {
+    "json_object('tid',t.gmail_thread_id,'pk',cast(t.thread_pk as text),'decision_id',d.decision_id,'created_at',d.created_at,'next_state',d.next_state,'lane',d.lane,'rule_id',d.rule_id,'rules_version',d.rules_version,'origin',d.origin,'source_detail',d.source_detail,'priority',d.priority,'review_date',d.review_date,'muted',d.muted,'evidence',d.evidence)"
+}
+
+fn decisions_select() -> str {
+    std.text.join(["SELECT ",decision_columns()," FROM threads t LEFT JOIN decisions d ON d.thread_pk=t.thread_pk AND d.superseded_by IS NULL "],"")
+}
+
+fn read_decision_row(raw:str) -> DecisionRow fails {std.Malformed} {
+    let value=json_value(raw)?
+    DecisionRow {pk:json_text(value,"pk"),tid:json_text(value,"tid"),current:read_decision(value)}
+}
+
+fn lookup_decision(mut db:Connection,tid:str) -> DecisionRow needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+    let raw=sql(mut db,append_suffix(decisions_select(),"WHERE t.gmail_thread_id=?"),[tid.clone()])?
+    if raw=="" {fail invalid("unknown thread")}
+    read_decision_row(raw)?
+}
+
+fn revive_kind(d:Decision) -> str {
+    for note in d.evidence {
+        let kind=json_text(note,"kind")
+        if json_text(note,"type")=="revive" && contains_word("forgotten opportunity",kind) {return move kind}
+    }
+    ""
+}
+
+fn revive_holds(mut db:Connection,row:DecisionRow) -> bool needs {SQLite,std.Unsafe} fails {SqlError} {
+    if row.current.rule_id!="harness" || revive_kind(row.current)=="" {return false}
+    sql(mut db,"SELECT NOT EXISTS(SELECT 1 FROM messages WHERE thread_pk=?1 AND ((coalesce(date_trusted,1)<>0 AND internal_date>cast(?2 AS INTEGER)) OR (coalesce(date_trusted,1)=0 AND imported_at>cast(?2 AS INTEGER))))",[row.pk.clone(),std.text.show(row.current.created_at)])?=="1"
+}
+
+fn can_infer(mut db:Connection,row:DecisionRow) -> bool needs {SQLite,std.Unsafe} fails {SqlError} {
+    if row.current.id==0 {return true}
+    row.current.origin=="rule" && row.current.next_state=="needs_review" && !revive_holds(mut db,row)?
+}
+
+priv fn optional_number(n:Option<i64>) -> str {
+    if n is .Some(i) {return std.text.show(i)}
+    ""
+}
+
+fn store_decision(mut db:Connection,row:DecisionRow,d:Decision,now:i64) -> i64 needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+    if SQLite.autocommit(db.db)!=0 {fail SqlError {code:21}}
+    let source=match d.origin {
+        "rule"=>"rule","knn"=>"embedding-cluster","model"=>"llm","human"=>"human",_=>fail invalid("unknown decision origin")
+    }
+    if row.current.origin=="human" {fail invalid("a human decision stays")}
+    let old=std.text.show(row.current.id)
+    if row.current.id!=0 {
+        let replaced=sql(mut db,"UPDATE decisions SET superseded_by=decision_id WHERE decision_id=? AND thread_pk=? AND superseded_by IS NULL AND origin<>'human' RETURNING decision_id",[old.clone(),row.pk.clone()])?
+        if replaced!=old {fail invalid("the decision changed")}
+    }
+    let evidence=canonical_json(std.json.encode(d.evidence))?
+    let id=sql(mut db,"INSERT INTO decisions(thread_pk,next_state,priority,review_date,lane,muted,source,origin,source_detail,rule_id,rules_version,evidence,created_at) VALUES (?,?,NULLIF(?,''),NULLIF(?,''),?,?,?,?,?,?,?,?,?) RETURNING decision_id",
+        [row.pk.clone(),d.next_state.clone(),optional_number(d.priority),optional_number(d.review_date),d.lane.clone(),
+         std.text.show(d.muted),source,d.origin.clone(),d.source_detail.clone(),d.rule_id.clone(),d.rules_version.clone(),evidence,std.text.show(now)])?
+    if row.current.id!=0 {
+        let linked=sql(mut db,"UPDATE decisions SET superseded_by=? WHERE decision_id=? AND superseded_by=decision_id RETURNING decision_id",[id.clone(),old.clone()])?
+        if linked!=old {fail invalid("the decision changed")}
+    }
+    std.num.parse_i64(id) ?? fail SqlError {code:20}
+}
+priv fn infer_decision(mut db:Connection,tid:str,move draft:Decision,now:i64,policy:TimePolicy) -> bool
+    needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed,Failure} {
+    let row=lookup_decision(mut db,tid)?
+    if !can_infer(mut db,row)? {return false}
+    let facts=thread_time(mut db,row.pk,now)?
+    let _=apply_time(mut draft,facts,now,policy)?
+    let _=store_decision(mut db,row,draft,now)?
+    true
+}
+
+fn knn_decide(mut db:Connection,thread:str,decision:std.json.Value,distance:f64,model:str,now:i64,policy:TimePolicy) -> bool
+    needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed,Failure} {
+    let draft=read_decision(decision)
+    if carries_closure(draft) {return false}
+    let pk=json_integer(decision,"thread_pk",0)
+    require(pk>0 && distance>=0.0 && std.f64.is_finite(distance))?
+    draft.origin="knn"
+    draft.source_detail=model.clone()
+    if draft.rule_id=="harness" {draft.rule_id="knn"}
+    let note=std.json.object()
+    note.push("distance",std.json.Value.from_f64(distance))
+    note.push("neighbour_thread_pk",std.json.Value.from_i64(pk))
+    draft.evidence=[note.finish()]
+    infer_decision(mut db,thread,move draft,now,policy)?
+}
+
+fn jev_decide(mut db:Connection,thread:str,draft:std.json.Value,now:i64,policy:TimePolicy) -> bool
+    needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed,Failure} {
+    let d=read_decision(draft)
+    if d.origin!="model" || d.rule_id!="jev" || d.rules_version!="battery-v1" {fail invalid("invalid model decision")}
+    infer_decision(mut db,thread,move d,now,policy)?
+}

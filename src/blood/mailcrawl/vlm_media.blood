@@ -1,0 +1,61 @@
+namespace mailcrawl
+
+@derive(std.Json)
+struct VlmAttachment {mime:str, size:u64, digest:str}
+
+fn vlm_digest_valid(digest:str) -> bool {
+ if digest.len()!=64 {return false}
+ for i in 0..64 {
+  let c=digest.byte(i)
+  if !(c>=48 && c<=57 || c>=97 && c<=102) {return false}
+ }
+ true
+}
+
+fn vlm_attachments(mut db:Connection,item:SemanticThread) -> Vec<VlmAttachment> needs {SQLite,std.Unsafe} fails {SqlError,Failure} {
+ let result=Vec.new<VlmAttachment>()
+ if item.signature.starts_with("[]|messages=") {return move result}
+ let rows=query(mut db,"SELECT json_object('mime',lower(trim(substr(a.mime_type,1,instr(a.mime_type||';',';')-1))),'size',max(coalesce(a.size_bytes,0),0),'digest',coalesce(a.file_sha256,'')) FROM attachments a JOIN messages m USING(msg_pk) WHERE m.thread_pk=? AND lower(trim(substr(a.mime_type,1,instr(a.mime_type||';',';')-1))) IN ('audio/wav','audio/x-wav','audio/mpeg','audio/mp4','video/mp4') GROUP BY a.file_sha256 ORDER BY min(a.att_pk) LIMIT 65",[dec(item.pk)])?
+ if rows.len()>64 {fail invalid("MLX-VLM supports up to 64 audio or video attachments per thread")}
+
+ for row in rows {
+  let media=try {std.json.decode<VlmAttachment>(row)?} catch {_=>fail invalid("invalid media metadata")}
+  if !vlm_digest_valid(media.digest) || media.size==0 {fail invalid("MLX-VLM requires local media bytes and a valid digest")}
+  if media.size>33554432 {fail invalid("MLX-VLM audio and video exceed 32 MiB per file")}
+
+  result.push(move media)
+ }
+ move result
+}
+
+fn vlm_stage(media:VlmAttachment,home:str,scratch:str) -> str needs {std.sys.Fs,std.os.Libc} fails {std.Malformed,std.sys.IoError,Failure} {
+ let dir=join_path(home,"attachments")
+ let path=join_path(dir,media.digest)
+ if !std.sys.Fs.exists(path)? {fail invalid("MLX-VLM needs local media. Import MBOX with --export-attachments.")}
+ private_dir(dir)?
+ let info=private_item(path,.File)?
+ if info.len!=media.size {fail invalid("media size mismatch")}
+ let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,media.size)?
+ if bytes.len()!=media.size || std.enc.hex_32(std.crypto.sha256(bytes))!=media.digest {fail invalid("media digest mismatch")}
+ let staged=staging_name(join_path(scratch,"segment"))
+ let fd=create_private(staged)?
+ errdefer unlink_owned(staged)
+ defer std.sys.Fs.close_quiet(move fd)
+ std.sys.Fs.write_all(fd,bytes)?
+ move staged
+}
+
+fn vlm_mix_image(search:Vec<f64>,image:Vec<f64>) -> Vec<f64> fails {std.Malformed} {
+ require(search.len()==768 && image.len()==768)?
+ let row=Vec.new<f64>()
+ let norm=0.0f64
+ for i in 0..768 {
+  let x=search[i]+image[i]
+  row.push(x)
+  norm=norm+x*x
+ }
+ require(norm.is_finite() && norm>0.0)?
+ norm=norm.sqrt()
+ for i in 0..768 {row[i]=row[i]/norm}
+ move row
+}

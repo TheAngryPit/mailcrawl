@@ -1,0 +1,193 @@
+namespace inference
+@derive(std.Eq,Copy)
+pub enum EngineMode { Mlx, Gemma, Mlx8 }
+pub struct Config { model_dir:str, max_tokens:u64=2048, mode:EngineMode=.Mlx }
+pub linear struct Session {priv lease:i32,priv tokenizer:Tokenizer,priv weights:u64,priv stream:u64,priv max_tokens:u64,priv mode:EngineMode,priv text_used:bool,priv jit:bool=false,priv compiled:u64=0,priv context:u64=0,priv shape:Vec<u64> = Vec.new()}
+priv fn path(root:str,name:str) -> str { std.text.join([root.clone(),name.clone()],"/") }
+priv fn hash_file(name:str,expected:str) needs {std.sys.Fs} fails {std.Malformed,std.sys.IoError} {
+ let fd=std.sys.Fs.open(name,.ReadNonBlockNoFollow)?
+ defer std.sys.Fs.close_quiet(move fd)
+ let initial=std.sys.Fs.stat_fd(fd)?
+ require(initial.kind==.File && initial==std.sys.Fs.lstat(name)?)?
+ let hasher=std.crypto.Sha256.new()
+ let data=std.bytes.Bytes.with_capacity(1048576)
+ while true {
+  data.clear()
+  if std.sys.Fs.read_some(fd,mut data)?==0 {break}
+  hasher.update(data)
+ }
+ require(initial==std.sys.Fs.stat_fd(fd)? && initial==std.sys.Fs.lstat(name)?)?
+ require(std.enc.hex_32(hasher.finish())==expected)?
+}
+priv fn verify_model(root:str,mode:EngineMode) needs {std.sys.Fs} fails {std.Malformed,std.sys.IoError} {
+ require(root.starts_with("/") && std.sys.Fs.resolve(root)?==root)?
+ let shards=0u64
+ for e in std.sys.Fs.list(root)? {
+  if e.name.ends_with(".safetensors") {require(e.name=="model.safetensors")?;shards=shards+1}
+  if mode!=.Mlx8 {require(e.name!="model.safetensors.index.json")?}
+ }
+ require(shards==1)?
+ if mode==.Mlx8 {
+  hash_file(path(root,"config.json"),"35e55812554bf172f9321f5c6a25d58810432db9eeeb38094723a04e8d3dd9af")?
+  hash_file(path(root,"model.safetensors.index.json"),"f7244e4a2294cec8281fd884ab93e0a1df53a24bd4de8ac9e5882743bd1c502c")?
+ } else {hash_file(path(root,"config.json"),"b8f1e9931b57fbc054acdb445c41765d55b0074c58d145fa82839941ad1b5bb3")?}
+ hash_file(path(root,"tokenizer.json"),"4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4")?
+ hash_file(path(root,"tokenizer_config.json"),"17bd5d6e9364ca49a534e1502076593317c298d4a663623091ed45388f004874")?
+ hash_file(path(root,"model.safetensors"),if mode==.Mlx8 {"6b7e97f9687ad422ab3625a1cdf6002892187d7dd04d01b2a09253fa1e5d4cfd"} else {"197a32965d4b1105faf060417baa899e193fb73cd401f42ec9295234d5553d79"})?
+ hash_file(path(root,"preprocessor_config.json"),"ea2ae257e901064abdd98dceb19f2b0da06af600bed15e0f99f5c85c37ee9d78")?
+ hash_file(path(root,"processor_config.json"),"168f6a08522f3ce5dea596d94d003af2fd691742d4f41fe1f9d8cce76bfbf69c")?
+}
+pub fn Session.open(config:Config) -> Session needs {MLX,std.sys.Fs} fails {std.Malformed,std.sys.IoError,std.json.Bad} {
+ checkpoint()?
+ let lease=acquire_lease()
+ if lease<0 {fail std.Malformed {at:BUSY}}
+ errdefer release_lease(lease)
+ configure_budget()?
+ if config.mode==.Mlx8 {require(quant_platform() && quant_version())?}
+ require(config.max_tokens>=1 && config.max_tokens<=8192)?
+ verify_model(config.model_dir,config.mode)?
+ let tokdata=std.sys.Fs.read_regular_bounded_nofollow(path(config.model_dir,"tokenizer.json"),40000000)?
+ let tokenizer=Tokenizer.parse(tokdata)?
+ let s=MLX.stream()
+ errdefer {let _=MLX.stream_free(s)}
+ let cpu=MLX.cpu_stream()
+ defer {let _=MLX.stream_free(cpu)}
+ let weights=[MLX.map_new()]
+ errdefer {let _=MLX.map_free(weights[0])}
+ let meta=[MLX.metadata_new()]
+ defer {let _=MLX.metadata_free(meta[0])}
+ let name=cbytes(path(config.model_dir,"model.safetensors"))
+ require(MLX.load(mut weights,mut meta,name,cpu)==0)?
+ verify_model(config.model_dir,config.mode)?
+ checkpoint()?
+ Session {lease,tokenizer:move tokenizer,weights:weights[0],stream:s,max_tokens:config.max_tokens,mode:config.mode,text_used:false}
+}
+pub fn Session.close(move session:Session) needs {MLX} {
+ let Session {lease,tokenizer:_,weights,stream,max_tokens:_,mode:_,text_used:_,jit:_,compiled,context,shape:_} = move session
+ drop_forward(compiled,context)
+ let _=MLX.map_free(weights)
+ let _=MLX.stream_free(stream)
+ let _=MLX.clear_cache()
+ release_lease(lease)
+}
+priv fn pyspace(c:u32) -> bool {
+ (c>=9 && c<=13) || (c>=28 && c<=32) || c==133 || c==160 || c==5760 ||
+ (c>=8192 && c<=8202) || c==8232 || c==8233 || c==8239 || c==8287 || c==12288
+}
+pub fn clip_limit(text:str,max_tokens:u64) -> str {
+ let pos=0u64
+ let scalars=0u64
+ let words=0u64
+ let inside=false
+ while pos<text.len() && scalars<max_tokens*4 {
+  let c=std.text.scalar_at(text,pos)
+  if pyspace(c) {if words==max_tokens {break};inside=false}
+  else if !inside {words=words+1;inside=true}
+  pos=pos+std.text.scalar_len(text.byte(pos))
+  scalars=scalars+1
+ }
+ text[..pos].clone()
+}
+fn Graph.collect(mut graph:Graph,result:u64,rows:u64,mut outputs:Vec<Vec<f64>>) needs {MLX,std.Unsafe} fails {std.Malformed} {
+ require(rows>0 && rows<=MAX_ROWS && MLX.eval(result)==0 && MLX.dtype(result)==10)?
+ require(MLX.rank(result)==2 && MLX.dimension(result,0)==rows.to_i32() && MLX.dimension(result,1)==768)?
+ let strides=std.ffi.Ptr<u64>.from_raw(MLX.strides(result))
+ require(!strides.is_null() && strides.read_at(1)==1 && (rows==1 || strides.read_at(0)==768))?
+ let ptr=std.ffi.Ptr<f32>.from_raw(MLX.data_f32(result))
+ require(!ptr.is_null())?
+ for r in 0..rows {
+  let row=Vec<f64>.with_capacity(768)
+  let sum=0.0f64
+  for i in 0..768 {
+   let x=ptr.read_at(r*768+i).to_f64()
+   require(x.is_finite())?
+   row.push(x)
+   sum=sum+x*x
+  }
+  require(sum.is_finite() && sum>0.0)?
+  let norm=sum.sqrt()
+  for i in 0..768 {row[i]=row[i]/norm}
+  outputs.push(move row)
+ }
+}
+
+fn Session.emit(mut session:Session,rows:Vec<Vec<i32>>,layout:Layout,mut outputs:Vec<Vec<f64>>) needs {MLX,std.Unsafe} fails {std.Malformed} {
+ let graph=Graph.open(session.stream,session.weights,session.mode==.Mlx8)
+ defer Graph.close(move graph)
+ let lengths=Vec<u64>.with_capacity(layout.rows)
+ let flat=Vec<i32>.with_capacity(layout.rows*layout.width)
+ for row in rows {
+  lengths.push(row.len())
+  for id in row {flat.push(id)}
+  for _ in row.len()..layout.width {flat.push(0)}
+ }
+ let result=if session.jit {
+  session.compiled_forward(mut graph,flat.view_of(),layout,lengths.view_of())?
+ } else {graph.forward(flat.view_of(),layout,lengths.view_of())?}
+ graph.collect(result,layout.rows,mut outputs)?
+}
+
+pub fn Session.encode_texts(mut session:Session,texts:[str]) -> Vec<Vec<f64>> needs {MLX,std.Unsafe} fails {std.Malformed,std.NotFound} {
+ require(texts.len()>0 && texts.len()<=MAX_ROWS)?
+ let outputs=Vec<Vec<f64>>.with_capacity(texts.len())
+ let rows=Vec<Vec<i32>>.with_capacity(texts.len())
+ let layout=Layout {}
+ for text in texts {
+  let tokens=session.text_tokens(text)?
+  if layout.rows>0 && layout.add(tokens.len()) is .None {
+   session.emit(rows,layout,mut outputs)?
+   rows.clear()
+   layout=Layout {}
+  }
+  layout=layout.add(tokens.len()) ?? fail std.Malformed {at:0}
+  rows.push(move tokens)
+ }
+ session.emit(rows,layout,mut outputs)?
+ require(outputs.len()==texts.len())?
+ session.text_used=true
+ move outputs
+}
+
+pub fn Session.encode_text(mut session:Session,text:str) -> Vec<f64> needs {MLX,std.Unsafe} fails {std.Malformed,std.NotFound} {
+ let rows=session.encode_texts([text.clone()])?
+ rows.pop()?
+}
+pub fn Session.encode_image(mut session:Session,bytes:[u8]) -> Vec<f64> needs {MLX,Image,std.Unsafe} fails {std.Malformed} {
+ let apply_limit=session.text_used
+ session.encode_image_with_limit(bytes,apply_limit)?
+}
+pub fn Session.encode_image_with_limit(mut session:Session,bytes:[u8],text_limit:bool) -> Vec<f64> needs {MLX,Image,std.Unsafe} fails {std.Malformed} {
+ let decoded=decode_image(bytes)?
+ session.encode_pixels(decoded,text_limit)?
+}
+
+fn Session.encode_pixels(mut session:Session,decoded:Pixels,text_limit:bool) -> Vec<f64> needs {MLX,std.Unsafe} fails {std.Malformed} {
+ let (tw,th)=target_size(decoded.width,decoded.height)
+ let soft_expected=(tw/48)*(th/48)
+ let omit_eoi=image_truncation(session.mode,text_limit,session.max_tokens,soft_expected)?
+ let (pixels,w,h)=resize(decoded)
+ let graph=Graph.open(session.stream,session.weights,session.mode==.Mlx8)
+ defer Graph.close(move graph)
+ let (features,soft)=graph.vision(pixels.view_of(),w,h)?
+ require(soft==soft_expected)?
+ let result=graph.forward_image_mode(features,soft,omit_eoi)?
+ let outputs=Vec<Vec<f64>>.new()
+ graph.collect(result,1,mut outputs)?
+ outputs.try_pop() ?? fail std.Malformed {at:0}
+}
+
+pub fn truncate_tokens(ids:Vec<i32>,max_tokens:u64) -> Vec<i32> {
+ let tokens=Vec<i32>.new()
+ if max_tokens>=2 && ids.len()>max_tokens {
+  for i in 0..max_tokens-1 {tokens.push(ids[i])}
+  tokens.push(1)
+ } else {for id in ids {tokens.push(id)}}
+ move tokens
+}
+
+pub fn image_truncation(mode:EngineMode,text_used:bool,max_tokens:u64,soft:u64) -> bool fails {std.Malformed} {
+ require(soft>=1 && soft<=280)?
+ let restricted=mode==.Gemma && text_used
+ if restricted {require(max_tokens>=soft+3)?}
+ restricted && max_tokens==soft+3
+}

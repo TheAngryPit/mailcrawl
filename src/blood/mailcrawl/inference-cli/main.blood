@@ -1,0 +1,23 @@
+namespace inference_cli
+extern service Host { fn write(fd:i32,@ptr p:[f64],n:u64) -> i64 = "write" }
+priv fn require(ok:bool) fails {std.Malformed} { if !ok { fail std.Malformed {at:0} } }
+pub fn main() needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process} fails {std.Malformed,std.sys.IoError} {
+ provide {inference.MLX,inference.Image,Host,std.Unsafe} {
+  let args=std.os.args()
+  if args.len()==1 && args[0]==inference.CHILD_ARG {inference.child_main()?;return}
+  if args.len()==1 && args[0]==inference.IMAGE_PROBE_ARG {inference.image_probe_main()?;return}
+  require(args.len()>=3 && args.len()%2==1)?
+  let c=inference.Client.open(args[0])?
+  defer inference.Client.abort(move c)
+  let i=1u64
+  while i<args.len() {
+   let v=if args[i]=="T" {c.request(0,args[i+1])?} else {
+    require(args[i]=="I")?
+    let png=std.sys.Fs.read_regular_bounded_nofollow(args[i+1],8388608)?
+    c.request(1,png)?
+   }
+   require(Host.write(1,v.view_of(),6144)==6144)?
+   i=i+2
+  }
+ }
+}

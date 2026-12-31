@@ -1,0 +1,135 @@
+namespace mailcrawl
+
+struct Fetched {
+    mail:Mail,origin:Origin,bytes:Vec<u8>=[],payload:Vec<u8>=[]
+}
+
+fn optional_fields(v:std.json.Value,names:str) fails {Failure} {
+    for name in std.text.split_whitespace(names) {
+        let field=json_part(v,name)
+        if !(field is .Null) && !(field is .Str {..}) {fail unsupported()}
+    }
+}
+
+fn display_names(v:std.json.Value) -> std.Map<str,str> fails {Failure} {
+    let names=std.Map.new<str,str>()
+    if !has_field(v,"addressDisplayNames") {return move names}
+    let .List {items}=json_part(v,"addressDisplayNames") else {fail unsupported()}
+    for i in 0..items.len() {
+        let item=items.get(i)
+        let addr=json_text(item,"emailAddress")
+        if addr=="" {fail unsupported()}
+        optional_fields(item,"displayName")?
+        let name=json_text(item,"displayName")
+        if name!="" {names.insert(lower(addr),name.replace("\"","'"))}
+    }
+    move names
+}
+
+fn formatted_address(addr:str,names:std.Map<str,str>) -> str {
+    let name=names.get_cloned_str(lower(addr)) ?? return addr.clone()
+    let quote=false
+    for i in 0..name.len() {
+        let c=name.byte(i)
+        if c==44 || c==59 || c==58 || c==60 || c==62 || c==64 || c==40 || c==41 || c==91 || c==93 || c==92 {quote=true;break}
+    }
+    let mark=if quote {"\""} else {""}
+    std.text.join([mark.clone(),name.clone(),mark.clone()," <",addr.clone(),">"],"")
+}
+
+fn recipient_list(v:std.json.Value,key:str,names:std.Map<str,str>) -> str fails {Failure} {
+    let result=Vec.new<str>()
+    for addr in gmail_strings(v,key,false,false)? {result.push(formatted_address(addr,names))}
+    std.text.join(result,", ")
+}
+
+fn metadata_files(v:std.json.Value) -> Vec<File> fails {Failure} {
+    let files=Vec.new<File>()
+    if !has_field(v,"attachments") {return move files}
+    let .List {items}=json_part(v,"attachments") else {fail unsupported()}
+    for i in 0..items.len() {
+        let item=items.get(i)
+        if !item.is_object() {fail unsupported()}
+        optional_fields(item,"id mimeType filename partId")?
+        files.push(File {no_bytes:true,name:json_text(item,"filename"),mime:json_text(item,"mimeType"),attachment_id:json_text(item,"id")})
+    }
+    move files
+}
+
+fn fetch_envelope(v:std.json.Value,mid:str,now:u64) -> Origin fails {Failure} {
+    if json_text(v,"id")!=mid || json_text(v,"threadId")=="" {fail unsupported()}
+    let stamp=gmail_stamp(json_part(v,"internalDate"),false)?/1000
+    let ids=gmail_strings(v,"labelIds",false,true)?
+    optional_fields(v,"historyId")?
+    Origin {source:"agent-fetch",history:json_text(v,"historyId"),ids:move ids,
+        receipt:Receipt {stamp:dec(if stamp>now {now} else {stamp}),trusted:stamp>0}}
+}
+
+fn fetch_size_error(mid:str) -> Failure {
+    invalid(std.text.join(["message ",mid.clone()," exceeds the message byte budget"],""))
+}
+
+fn mcp_record(v:std.json.Value,mid:str,now:u64) -> Fetched fails {Failure,std.Malformed} {
+    if !json_fields(v,"id threadId historyId internalDate sizeEstimate labelIds sender toRecipients ccRecipients bccRecipients addressDisplayNames subject date snippet plaintextBody htmlBody attachmentIds attachments viewUrl originalMessageId") {fail unsupported()}
+    let origin=fetch_envelope(v,mid,now)?
+    optional_fields(v,"sender subject date snippet plaintextBody htmlBody viewUrl originalMessageId")?
+    let _=gmail_strings(v,"attachmentIds",false,false)?
+    let names=display_names(v)?
+    let meta=json_part(v,"sizeEstimate")
+    let size=if meta is .Null {0u64} else {meta.as_u64() ?? fail unsupported()}
+    let encoded=utf8_json(v,true)?
+    let stored=std.text.join(["{\"schema\":\"mailcrawl.gmail-mcp.v0\",",encoded[1..].clone()],"")
+    let canonical=utf8_json(json_value(stored)?,true)?
+    if canonical.len()>67108864 {fail fetch_size_error(mid)}
+    let e=Envelope {
+        sender:formatted_address(json_text(v,"sender"),names),recipient:recipient_list(v,"toRecipients",names)?,
+        cc:recipient_list(v,"ccRecipients",names)?,bcc:recipient_list(v,"bccRecipients",names)?
+    }
+    let plain=json_text(v,"plaintextBody")
+    let html=json_text(v,"htmlBody")
+    let body=if plain.trim()!="" {plain.clone()} else if html.trim()!="" {basic_html(html)?} else {""}
+    let mail=Mail {
+        mid:mid.clone(),tid:json_text(v,"threadId"),envelope:move e,subject:json_text(v,"subject"),
+        size,body:truncate_body(port(body)),has_body:plain.trim()!="" || html.trim()!="",
+        raw:std.enc.hex_32(std.crypto.sha256(canonical)),files:metadata_files(v)?
+    }
+    origin.json=move canonical
+    origin.size_known=!(meta is .Null)
+    origin.snippet=json_text(v,"snippet")
+    origin.form="record"
+    Fetched {mail:move mail,origin:move origin}
+}
+
+fn raw_message(v:std.json.Value,mid:str,now:u64) -> Fetched needs {Unicode} fails {Failure} {
+    let origin=fetch_envelope(v,mid,now)?
+    let encoded=json_text(v,"raw")
+    if encoded=="" {fail unsupported()}
+    if encoded.len()>89478488 {fail fetch_size_error(mid)}
+    let raw=std.enc.base64_decode_vec(encoded,if encoded.ends_with("=") {.Url} else {.UrlNoPad}) ?? fail unsupported()
+    if raw.len()>67108864 {fail fetch_size_error(mid)}
+    let limits=Limits {payload:std.bytes.Bytes.new()}
+    let mail=try {read_mime(raw,"",false,mut limits)?} catch {
+        Refusal {reason:"input_limit"}=>fail fetch_size_error(mid),
+        Refusal {..} | std.Malformed {..}=>fail unsupported()
+    }
+    mail.mid=mid.clone()
+    mail.tid=json_text(v,"threadId")
+    mail.size=json_part(v,"sizeEstimate").as_u64() ?? raw.len()
+    Fetched {mail:move mail,origin:move origin,bytes:move raw,payload:std.bytes.Bytes.into_vec(move limits.payload)}
+}
+
+enum MessageReply {
+    Raw {data:std.json.Value},
+    FullContent {data:std.json.Value}
+}
+
+fn get_reply(mid:str) -> MessageReply needs {GmailInbox} fails {Failure,std.Malformed} {
+    if GmailInbox.rest() {
+        let args=std.text.join(["{\"path\":{\"userId\":\"me\",\"id\":",std.json.encode(mid),"},\"query\":{\"format\":\"raw\"}}"],"")
+        return .Raw {data:GmailInbox.read(.RestGet,args)?}
+    }
+    let prefix=std.text.join(["{\"messageId\":",std.json.encode(mid),",\"messageFormat\":"],"")
+    let value=GmailInbox.read(.Raw,append_suffix(prefix,"\"RAW\"}"))?
+    if !(value is .Null) {return .Raw {data:move value}}
+    .FullContent {data:GmailInbox.read(.Full,append_suffix(prefix,"\"FULL_CONTENT\"}"))?}
+}

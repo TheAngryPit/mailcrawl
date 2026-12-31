@@ -1,0 +1,151 @@
+namespace mailcrawl
+
+fn fixture_text(v:std.json.Value,k:str) -> str {
+    let val=json_part(v,k)
+    if val is .Null {return ""}
+    if val is .Bool {value} {return if value {"True"} else {"False"}}
+    val.as_str() ?? val.encode()
+}
+
+fn fixture_envelope(v:std.json.Value) -> Envelope fails {Failure} {
+    let map=std.Map.new<str,str>()
+    let raw=json_part(v,"example_headers")
+    if !(raw is .Null) {
+        let .Object {keys,values}=move raw else {fail unsupported()}
+        for i in 0..keys.len() {
+            if values.get(i) is .Null {continue}
+            let key=lower(keys.get(i).trim())
+            if included(allowed_headers(),key) {map.insert(key.clone(),fixture_text(json_part(v,"example_headers"),keys.get(i)))}
+        }
+    }
+    for key in ["message-id","reply-to"] {
+        let val=json_text(v,if key=="message-id" {"example_rfc822_message_id"} else {"example_reply_to"})
+        if !map.contains_str(key) && val!="" {map.insert(key.clone(),val.clone())}
+    }
+    let e=Envelope {
+        sender:fixture_text(v,"example_from"),recipient:fixture_text(v,"example_to"),cc:fixture_text(v,"example_cc"),bcc:fixture_text(v,"example_bcc"),
+        message_id:map.get_cloned_str("message-id") ?? "",reply:map.get_cloned_str("reply-to") ?? "",refs:map.get_cloned_str("references") ?? "",
+        parent:map.get_cloned_str("in-reply-to") ?? "",auth:map.get_cloned_str("authentication-results") ?? ""
+    }
+    for key in allowed_headers() {
+        if map.get_cloned_str(key) is .Some(value) {e.headers.push(Header {name:key.clone(),value:value.clone()})}
+    }
+    move e
+}
+
+fn fixture_labels(mut db:Connection,mut intake:Intake,v:std.json.Value) needs {SQLite,std.Unsafe} fails {Failure,SqlError,std.Malformed} {
+    let labels=json_part(v,"example_labels")
+    if labels is .Null {return}
+    let .List {items}=move labels else {fail unsupported()}
+    for i in 0..items.len() {
+        let row=items.get(i)
+        let id=json_text(row,"example_label_id")
+        if id=="" {fail unsupported()}
+        let name=if json_part(row,"example_name") is .Null {id.clone()} else {json_text(row,"example_name")}
+        let kind=if json_part(row,"example_kind") is .Null {infer_kind(id)} else {json_text(row,"example_kind")}
+        if name=="" || kind!="user" && kind!="system" {fail unsupported()}
+        if !id.starts_with("pseudo:") {upsert_label(mut db,mut intake.labels,Label {id:id.clone(),name:name.clone(),kind:kind.clone()})?}
+    }
+}
+
+fn fixture_files(mut m:Mail,v:std.json.Value) -> str fails {Failure,std.Malformed} {
+    let input=json_part(v,"example_attachments")
+    let extras=Vec.new<str>()
+    if !(input is .Null) {
+        let .List {items}=move input else {fail unsupported()}
+        for i in 0..items.len() {
+            let item=items.get(i)
+            if !item.is_object() {fail unsupported()}
+            let size=json_part(item,"example_size")
+            if !(size is .Null) && size.as_i64() is .None {fail unsupported()}
+            m.files.push(File {no_bytes:true,name:fixture_text(item,"example_name"),mime:fixture_text(item,"example_mime"),
+                metadata_size:fixture_text(item,"example_size"),attachment_id:fixture_text(item,"example_attachment_id")})
+            let extra=extra_fields(item,"example_name example_mime example_size example_attachment_id")?
+            if extra!="" {extras.push(move extra)}
+        }
+    }
+    let fields=extra_fields(v,"example_message_id example_thread_id example_label_ids example_date example_internal_date example_rfc822_message_id example_from example_to example_cc example_bcc example_reply_to example_subject example_snippet example_history_id example_body example_html example_attachments example_headers example_raw_file example_size")?
+    if extras.is_empty() {return fields.clone()}
+    let prefix=if fields=="" {"{"} else {append_suffix(fields[..fields.len()-1].clone(),",")}
+    let joined=std.text.join([prefix.clone(),"\"example_attachments_unknown\":[",std.text.join(extras,","),"]}"],"")
+    utf8_json(json_value(joined)?,true)?
+}
+fn fixture_date(mut db:Connection,v:std.json.Value,now:u64) -> Receipt needs {SQLite,std.Unsafe} fails {Failure,SqlError} {
+    if json_part(v,"example_date") is .Null {fail unsupported()}
+    let header=fixture_text(v,"example_date")
+    let receipt=fixture_text(v,"example_internal_date")
+    let stamp=mail_time(mut db,receipt)?
+    let trusted=stamp>0
+    if !trusted {
+        stamp=mail_time(mut db,header)?
+        if stamp==0 && receipt!="0" && header!="0" {fail unsupported()}
+    }
+    Receipt {stamp:dec(if stamp>now {now} else {stamp}),trusted}
+}
+
+fn fixture_record(mut db:Connection,mut store:Store,mut intake:Intake,root:std.os.DirFd,base:str,mut budget:u64,v:std.json.Value) needs {std.sys.Process,SQLite,std.Unsafe,Unicode,Publish,std.sys.Fs,std.os.Libc} fails {Failure,Refusal,SqlError,std.sys.IoError,std.Malformed} {
+    let mid=json_text(v,"example_message_id")
+    let tid=json_text(v,"example_thread_id")
+    if mid=="" || tid=="" || json_part(v,"example_label_ids") is .Null {fail unsupported()}
+    let ids=string_array(v,"","example_label_ids",true) ?? fail unsupported()
+    let receipt=fixture_date(mut db,v,intake.now)?
+    let m=Mail {mid:mid.clone(),tid:tid.clone(),subject:fixture_text(v,"example_subject"),envelope:fixture_envelope(v)?}
+    let path=""
+    let binary=Vec.new<u8>()
+    if !(json_part(v,"example_raw_file") is .Null) {
+        let rel=json_text(v,"example_raw_file")
+        let fd=open_input(root,rel) ?? fail unsupported()
+        defer std.sys.Fs.close_quiet(move fd)
+        let size=std.sys.Fs.stat_fd(fd)?.len
+        if size>67108864 {fail Refusal {reason:"input_limit"}}
+        if size>budget {fail exhausted("import byte limit exceeded")}
+        budget=budget-size
+        binary=read_fd(fd,67108864)?
+        path=join_path(base,rel)
+        m.raw=std.enc.hex_32(std.crypto.sha256(binary))
+    } else {m.raw=std.enc.hex_32(std.crypto.sha256(utf8_json(v,true)?))}
+    if json_part(v,"example_body").as_str() is .Some(body) {m.body=body.clone();m.has_body=true}
+    else if json_part(v,"example_html").as_str() is .Some(html) {m.body=basic_html(html)?;m.has_body=true}
+    else if path!="" {
+        let limits=Limits {payload:std.bytes.Bytes.new()}
+        let parsed=read_mime(binary,"",false,mut limits)?
+        m.has_body=parsed.has_body
+        m.body=parsed.body.clone()
+    }
+    let unknown=fixture_files(mut m,v)?
+    let reported=json_part(v,"example_size").as_u64()
+    let known=reported is .Some(_) || path!="" || m.body!=""
+    m.size=reported ?? if path!="" {binary.len()} else {m.body.len()}
+    let origin=Origin {source:"gog-export",path:move path,history:fixture_text(v,"example_history_id"),snippet:fixture_text(v,"example_snippet"),
+        json:move unknown,receipt:move receipt,ids:move ids,size_known:known}
+    write_mail(mut db,mut store,mut intake,m,origin,[])?
+}
+
+struct Manifest {digest:str,raw_json:str=""}
+fn import_manifest(mut db:Connection,mut store:Store,mut intake:Intake,root:std.os.DirFd,base:str,mib:u64) -> Manifest needs {std.sys.Process,SQLite,std.Unsafe,Unicode,Publish,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    let data=read_source(root,"export.json",16777216)?
+    let doc=std.json.Value.parse_bytes(data) ?? fail invalid("invalid export manifest JSON")
+    if json_text(doc,"schema")!="mailcrawl.gog-export.v0" {fail unsupported()}
+    let .List {items}=json_part(doc,"example_messages") else {fail unsupported()}
+    if items.len()>mib*100000/512 {fail exhausted("manifest record limit exceeded")}
+    let manifest=json_part(doc,"example_manifest")
+    if !(manifest is .Null) {
+        let n=json_part(manifest,"messages").as_i64() ?? fail unsupported()
+        if n!=items.len().to_i64() {
+            fail Failure {status:1,name:"manifest_mismatch",detail:std.text.join(["manifest messages ",std.json.encode(n)," does not match list length ",dec(items.len())],"")}
+        }
+    }
+    fixture_labels(mut db,mut intake,doc)?
+    let budget=mib*1048576
+    let used:u64=0
+    for i in 0..items.len() {
+        let size=utf8_json(items.get(i),false)?.len()
+        used=used+size
+        if used>mib*1048576 {fail exhausted("import byte limit exceeded")}
+        if size>1048576 {refuse(mut intake.counts,i,"input_limit");continue}
+        try {fixture_record(mut db,mut store,mut intake,root,base,mut budget,items.get(i))?} catch {
+            Refusal {reason}=>refuse(mut intake.counts,i,reason),_=>?
+        }
+    }
+    Manifest {digest:std.enc.hex_32(std.crypto.sha256(data)),raw_json:extra_fields(doc,"schema synthetic note example_manifest example_labels example_messages")?}
+}

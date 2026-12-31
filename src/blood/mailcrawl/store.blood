@@ -1,0 +1,80 @@
+namespace mailcrawl
+
+struct Store {
+    home:str, export:bool=false, max_images:u64=268435456, max_extract:u64=67108864, charged:u64=0, images:u64=0, created:Vec<str>=[]
+}
+
+fn create_private(path:str) -> std.os.Fd needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)?
+}
+
+fn private_dir(path:str) needs {std.sys.Fs,std.os.Libc} fails {std.Malformed,std.sys.IoError} {
+    let _=private_item(path,.Dir)?
+    require(std.sys.Fs.resolve(path)?==path)?
+}
+
+fn save_blob(mut store:Store, folder:str, hash:str, data:[u8]) -> str needs {Publish,std.sys.Fs,std.os.Libc} fails {std.Malformed,std.sys.IoError} {
+    require((folder=="images" || folder=="attachments") && data.len()<=33554432)?
+    if folder=="images" {
+        require(data.len()<=8388608 && store.images+data.len()<=store.max_images)?
+        store.images=store.images+data.len()
+    }
+    save_content(mut store,folder,hash,"",data)?
+}
+
+fn save_raw(mut store:Store,account:str,hash:str,data:[u8]) -> str needs {Publish,std.sys.Fs,std.os.Libc} fails {std.Malformed,std.sys.IoError} {
+    require(canonical(account)?==account && data.len()<=67108864)?
+    save_content(mut store,append_suffix(account,".raw"),hash,".eml",data)?
+}
+
+priv fn save_content(mut store:Store,folder:str,hash:str,suffix:str,data:[u8]) -> str needs {Publish,std.sys.Fs,std.os.Libc} fails {std.Malformed,std.sys.IoError} {
+    require(hash==std.enc.hex_32(std.crypto.sha256(data)))?
+    let dir=std.text.join([store.home.clone(),folder.clone()],"/")
+    if !std.sys.Fs.exists(dir)? {std.sys.Fs.create_dir_mode(dir,448)?}
+    private_dir(dir)?
+    let name=join_path(dir,append_suffix(hash,suffix))
+    if std.sys.Fs.exists(name)? {
+        let st=private_item(name,.File)?
+        require(st.len==data.len())?
+        let prior=std.sys.Fs.read_regular_bounded_nofollow(name,data.len())?
+        require(std.enc.hex_32(std.crypto.sha256(prior))==hash)?
+    } else {
+        let tmp=staging_name(name)
+        let fd=create_private(tmp)?
+        errdefer unlink_owned(tmp)
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,data)?
+        std.sys.Fs.sync(fd,.Ordered)?
+        publish(tmp,name)?
+        store.created.push(name.clone())
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    }
+    name
+}
+
+fn cleanup(store:Store) needs {std.sys.Fs} {
+    for name in store.created {
+        unlink_owned(name)
+    }
+}
+
+fn private_item(path:str, kind:std.sys.FileKind) -> std.sys.Stat needs {std.os.Libc} fails {std.Malformed} {
+        let st=try {std.os.lstat(path)?} catch {_ => fail std.Malformed {at:0}}
+        let uid=std.os.current_euid() ?? fail std.Malformed {at:0}
+        let meta=std.sys.stat_meta(st)
+        require(std.sys.stat_uid(st)==uid && (meta.mode & 63)==0 && meta.kind==kind)?
+        require(kind==.Dir || std.sys.stat_nlink(st)==1)?
+        meta
+}
+
+shareable extern service Publish {
+    fn exclusive(@ptr source:[u8],@ptr target:[u8],flags:u32) -> i32 = "renamex_np"
+}
+
+fn publish(tmp:str,path:str) needs {Publish} fails {std.Malformed} {
+    let source=std.bytes.of_str(tmp)
+    let target=std.bytes.of_str(path)
+    source.push(0)
+    target.push(0)
+    require(Publish.exclusive(source,target,4)==0)?
+}

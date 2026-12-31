@@ -1,0 +1,159 @@
+namespace mailcrawl
+
+priv fn pst_rich_text(row:std.json.Value) -> str needs {Unicode} fails {std.Malformed} {
+    let html=json_text(row,"html")
+    let encoded=if html!="" {html.clone()} else {json_text(row,"rtf")}
+    let bytes=std.enc.base64_decode_vec(encoded,.Standard) ?? fail std.Malformed {at:0}
+    if html!="" {
+        let cp=json_part(row,"html_codepage")
+        let codepage=if cp is .Null {0i64} else {cp.as_i64() ?? fail std.Malformed {at:0}}
+        require(codepage>=0)?
+        return pst_html_text(bytes,codepage.to_u64())?
+    }
+    pst_rtf_text(std.text.from_utf8_slice(bytes.view_of())?)?
+}
+
+// The pinned reader emits compact JSON and standard Base64 without escapes.
+// Only indexing and counts use this view. Exact replay uses the original.
+priv fn pst_index_input(data:str) -> str fails {std.Malformed} {
+    let field="\"payload_base64\":\""
+    let start=0u64
+    let out=""
+    while true {
+        let marker=data.find_from(field,start) ?? break
+        let first=marker+field.len()
+        let end=data.find_from("\"",first) ?? fail std.Malformed {at:first}
+        out.push(data[start..first])
+        start=end
+    }
+    out.push(data[start..])
+    out
+}
+
+fn pst_store(mut db:Connection,data:str,original:[u8],fresh:bool) -> str needs {Unicode,SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let index_input=pst_index_input(data)?
+    let digest=sql(mut db,"SELECT json_extract(?,'$.sha256')",[index_input.clone()])?
+    require(digest==std.enc.hex_32(std.crypto.sha256(original)))?
+    transaction(mut db) {mut tx =>
+        if fresh {pst_schema(mut tx,false)?}
+        if !mailcrawl.rows.save_pst(mut tx,digest,data,original,fresh)? {return}
+        pst_index(mut tx,digest,index_input)?
+    }?
+    pst_report(mut db,digest,index_input)?
+}
+
+fn pst_schema(mut tx:Connection,stream:bool) needs {SQLite} fails {SqlError} {
+    if stream {
+        batch(mut tx,"CREATE TABLE sources(digest TEXT PRIMARY KEY, projection TEXT NOT NULL CHECK(json_valid(projection))); CREATE TABLE pst_chunks(source TEXT NOT NULL REFERENCES sources(digest),kind TEXT NOT NULL CHECK(kind IN ('original','payloads')),offset_bytes INTEGER NOT NULL CHECK(offset_bytes>=0),content BLOB NOT NULL CHECK(length(content) BETWEEN 1 AND 262144),PRIMARY KEY(source,kind,offset_bytes)); PRAGMA user_version=2;")?
+    } else {
+        batch(mut tx,"CREATE TABLE sources(original BLOB NOT NULL, digest TEXT PRIMARY KEY, projection TEXT NOT NULL CHECK(json_valid(projection))); PRAGMA user_version=1;")?
+    }
+    batch(mut tx,"CREATE TABLE records(pk INTEGER PRIMARY KEY,source TEXT NOT NULL REFERENCES sources, ordinal INTEGER NOT NULL, folder INTEGER NOT NULL, native_id INTEGER NOT NULL, path TEXT NOT NULL, parent_path TEXT, UNIQUE(source,ordinal), UNIQUE(source,path), FOREIGN KEY(source,parent_path) REFERENCES records(source,path)); CREATE VIRTUAL TABLE terms USING fts5(subject,body,sender); PRAGMA application_id=1347638321;")?
+}
+
+fn pst_index(mut tx:Connection,digest:str,index_input:str) needs {Unicode,SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    exec(mut tx,"INSERT INTO records(source,ordinal,folder,native_id,path,parent_path) SELECT ?,key,value->>'folder',value->>'id',value->>'path',value->>'parent_path' FROM json_each(?,'$.messages')",[digest.clone(),index_input.clone()])?
+    exec(mut tx,"INSERT INTO terms(rowid,subject,body,sender) SELECT r.pk,j.value->>'subject',j.value->>'body',j.value->>'sender_name' FROM json_each(?,'$.messages') j CROSS JOIN records r ON r.source=? AND r.ordinal=j.key",[index_input.clone(),digest.clone()])?
+    let rich=query(mut tx,"SELECT json_object('pk',cast(r.pk as text),'html',j.value->>'html_base64','rtf',j.value->>'rtf_base64','html_codepage',j.value->>'html_codepage') FROM json_each(?,'$.messages') j CROSS JOIN records r ON r.source=? AND r.ordinal=j.key WHERE coalesce(j.value->>'body','')='' AND coalesce(j.value->>'html_base64',j.value->>'rtf_base64') IS NOT NULL",[index_input.clone(),digest.clone()])?
+    for entry in rich {
+        let row=json_value(entry)?
+        exec(mut tx,"UPDATE terms SET body=? WHERE rowid=?",[pst_rich_text(row)?,json_text(row,"pk")])?
+    }
+    require(sql(mut tx,"WITH counts AS (SELECT value->>'folder' AS folder,count(*) AS n FROM json_each(?1,'$.messages') WHERE value->>'parent_attachment'=0 GROUP BY folder) SELECT count(*) FROM json_each(?1,'$.folders') f LEFT JOIN counts c ON c.folder=f.value->>'id' WHERE (f.value->>'messages') IS NOT coalesce(c.n,0)",[index_input.clone()])?=="0")?
+    require(sql(mut tx,"WITH folders AS MATERIALIZED (SELECT value->>'id' AS id FROM json_each(?2,'$.folders')) SELECT NOT EXISTS(SELECT 1 FROM records r WHERE r.source=?1 AND NOT EXISTS(SELECT 1 FROM folders f WHERE f.id=r.folder))",[digest.clone(),index_input.clone()])?=="1")?
+    require(sql(mut tx,"PRAGMA integrity_check",[])?=="ok")?
+}
+
+fn pst_report(mut db:Connection,digest:str,index_input:str) -> str needs {SQLite,std.Unsafe} fails {SqlError} {
+    sql(mut db,"SELECT json_object('sha256',digest,'coverage',projection->>'coverage','folders',json_array_length(projection,'$.folders'),'messages',json_array_length(projection,'$.messages'),'attachments',(SELECT coalesce(sum(json_array_length(value,'$.attachments')),0) FROM json_each(projection,'$.messages'))) FROM (SELECT ? AS digest, ? AS projection)",[digest.clone(),index_input.clone()])?
+}
+
+fn pst_command(args:[str]) -> str needs {std.sys.Stdio,Unicode,std.sys.Fs,std.os.Libc,Publish,SQLite,std.Unsafe} fails {std.Malformed,std.sys.IoError,SqlError} {
+    if (args.len()==3 && args[1]=="mcr2-index") || (args.len()==4 && (args[1]=="mcr2-search" || args[1]=="mcr2-open" || args[1]=="mcr2-show"))
+        || (args.len()==4 && args[1]=="mcr2-pst") || (args.len()==5 && args[1]=="mcr2-restore")
+        || (args.len()==7 && args[1]=="mcr2-file") || (args.len()==4 && args[1]=="mcr2-list") || ((args.len()==7 || args.len()==9) && args[1]=="mcr2-read")
+        || ((args.len()==4 || args.len()==5) && (args[1]=="mcr2-eml" || args[1]=="mcr2-attachments")) {
+        return mcr2_command(args)?
+    }
+    if args.len()==4 && (args[1]=="add" || args[1]=="sync") {return raw_add(args[2],args[3],args[1]=="sync")?}
+    if args.len()==5 && (args[1]=="restore" || args[1]=="extract") {return pst_materialize(args)?}
+    if args.len()==4 && (args[1]=="archive" || args[1]=="compact" || args[1]=="pack") {return pst_lab_archive(args[2],args[3],args[1]!="archive",args[1]=="pack")?}
+    if (args.len()==4 && args[1]=="record") || (args.len()==6 && args[1]=="attachment") {return pst_materialize(args)?}
+    require(args.len()==4 && (args[1]=="import" || args[1]=="search"))?
+    let dir=args[2]
+    require(lab_root(dir)?.starts_with("/private/tmp/mailcrawl-p10."))?
+    private_dir(dir)?
+    let path=join_path(dir,"pst.sqlite")
+    let writing=args[1]=="import"
+    let fresh=!std.sys.Fs.exists(path)?
+    require(writing || !fresh)?
+    guard_files(path,fresh,false)?
+    if fresh {
+        let tmp=staging_name(path)
+        let fd=create_private(tmp)?
+        errdefer unlink_owned(tmp)
+        std.sys.Fs.close(move fd)?
+        let result=pst_open(tmp,dir,true,true,args[3])?
+        publish(tmp,path)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        return result
+    }
+    pst_open(path,dir,false,writing,args[3])?
+}
+
+priv fn pst_open(path:str,dir:str,fresh:bool,writing:bool,term:str) -> str needs {Unicode,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {std.Malformed,SqlError,std.sys.IoError} {
+    let db=open_database(path,if writing {2} else {1},5000)?
+    defer close(move db)
+    options(mut db,writing)?
+    let version=if fresh {"2"} else {sql(mut db,"PRAGMA user_version",[])?}
+    if !fresh {
+        require(sql(mut db,"PRAGMA application_id",[])?=="1347638321" && (version=="1" || version=="2" || version=="3"))?
+    }
+    if writing {
+        require(lab_root(term)?==lab_root(dir)?)?
+        let size=private_item(term,.File)?.len
+        if version=="3" || (fresh && pst_native_candidate(size)) {
+            return pst_native_import(mut db,term,dir,size,fresh)?
+        }
+        let scratch=staging_name(join_path(dir,"scratch"))
+        std.sys.Fs.create_dir_mode(scratch,448)?
+        defer remove_empty(scratch)
+        let payloads=join_path(scratch,"payloads")
+        defer unlink_owned(payloads)
+        let data=pst_read(dir,term,scratch,version=="2")?
+        if version=="2" {return pst_stream(mut db,term,payloads,data,fresh)?}
+        let original=std.sys.Fs.read_regular_bounded_nofollow(term,40000000)?
+        return pst_store(mut db,data,original,false)?
+    }
+    let query_text=quote_query(term)
+    require(query_text!="" && term.len()<=1024)?
+    sql(mut db,"SELECT json_group_array(json_object('source',source,'ordinal',ordinal,'folder',folder,'id',native_id,'path',path,'subject',subject)) FROM (SELECT source,ordinal,folder,native_id,path,subject FROM terms JOIN records ON records.pk=terms.rowid WHERE terms MATCH ? ORDER BY rank,pk LIMIT 50)",[query_text.clone()])?
+}
+
+namespace mailcrawl.rows
+
+// Bind directly from Blood slices. SQLite copies each value before the call
+// returns, so the statement cache never holds a borrowed pointer.
+pub fn save_pst(mut conn:mailcrawl.Connection,digest:str,projection:str,original:[u8],fresh:bool) -> bool needs {mailcrawl.SQLite,std.Unsafe} fails {mailcrawl.SqlError,std.Malformed} {
+    if !fresh {
+        let lookup_sql="SELECT projection=?2 FROM sources WHERE digest=?1"
+        let stmt=prepare(mut conn,lookup_sql)?
+        defer recycle(stmt)
+        bind_text(stmt,1,digest)?
+        mailcrawl.ok(mailcrawl.SQLite.bind(stmt,2,projection,projection.len().to_i32(),-1))?
+        let rc=mailcrawl.SQLite.step(stmt)
+        if rc==100 {
+            if field_text(stmt,0)?!="1" {fail std.Malformed {at:0}}
+            return false
+        }
+        if rc!=101 {fail mailcrawl.SqlError {code:rc}}
+    }
+    let put=prepare(mut conn,"INSERT INTO sources VALUES(?,?,?)")?
+    defer recycle(put)
+    mailcrawl.ok(mailcrawl.SQLite.bind_blob(put,1,original,original.len().to_i32(),-1))?
+    bind_text(put,2,digest)?
+    mailcrawl.ok(mailcrawl.SQLite.bind(put,3,projection,projection.len().to_i32(),-1))?
+    let rc=mailcrawl.SQLite.step(put)
+    if rc!=101 {fail mailcrawl.SqlError {code:rc}}
+    true
+}

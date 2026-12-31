@@ -1,0 +1,97 @@
+namespace mailcrawl
+
+priv fn pst_restore(mut db:Connection,pk:str) -> str needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let item=sql(mut db,"SELECT raw_sha256 FROM messages WHERE msg_pk=? AND raw_form='record' AND raw_json->>'pst_record'=1",[pk.clone()])?
+    require(item.len()==64)?
+    if mcr_table(mut db,"mailcrawl_mcr2")? && sql(mut db,"SELECT 1 FROM items WHERE id=?",[item.clone()])?=="1" {
+        let data=try {mcr2_buffer(mut db,item)?} catch {_=>fail std.Malformed {at:0}}
+        require(sql(mut db,"SELECT raw_json->>'length'=CAST(? AS INTEGER) FROM messages WHERE msg_pk=?",[dec(data.len()),pk.clone()])?=="1")?
+        return data.to_str()?
+    }
+    let encoded=sql(mut db,"SELECT hex(content) FROM pst_records WHERE msg_pk=? AND length(content) BETWEEN 5 AND 16777221",[pk.clone()])?
+    require(encoded.len()>=10 && encoded.len()%2==0)?
+    let frame=Vec.filled<u8>(encoded.len()/2,0)
+    let _=std.enc.hex_decode(encoded,mut frame)?
+    let raw=pst_unpack(frame)?
+    let digest=std.enc.hex_32(std.crypto.sha256(raw))
+    require(sql(mut db,"SELECT count(*) FROM messages WHERE msg_pk=? AND raw_sha256=? AND raw_form='record' AND raw_json->>'pst_record'=1 AND raw_json->>'length'=CAST(? AS INTEGER)",[pk.clone(),digest,dec(raw.len())])?=="1")?
+    raw
+}
+
+priv fn pst_ready(expected:u64,digest:str,size:u64,hash:str,written:u64,source_ok:bool,temp_ok:bool) -> bool {
+    source_ok && temp_ok && size==expected && hash==digest && written==expected
+}
+
+priv fn pst_materialize(args:[str]) -> str needs {std.sys.Fs,std.os.Libc,SQLite,std.Unsafe,Publish} fails {std.sys.IoError,std.Malformed,SqlError} {
+    let dir=args[2]
+    let root=lab_root(dir)?
+    let account=root.ends_with("/.mailcrawl-native") && dir.ends_with(".db")
+    require(if account {args[1]=="mcr2-file"} else {root.starts_with("/private/tmp/mailcrawl-p10.")})?
+    let home=if account {folder_of(dir)?} else {dir.clone()}
+    if account {profile_active(root,folder_of(dir)?)?}
+    private_dir(if account {folder_of(dir)?} else {dir.clone()})?
+    let path=if account {dir.clone()} else {account_path(dir,"pstlab")}
+    let _=private_item(path,.File)?
+    guard_files(path,false,false)?
+    let db=open_database(path,1,5000)?
+    defer close(move db)
+    options(mut db,false)?
+    if !account {
+        db.account="pstlab"
+        db.email="pstlab@example.com"
+    }
+    verify_account(mut db)?
+    if account {require(path==account_path(folder_of(path)?,db.account))?}
+    if args[1]=="record" {return pst_restore(mut db,args[3])?}
+    if args[1]=="restore" {return raw_restore(mut db,dir,args[3],args[4])?}
+    let selective=args[1]=="mcr2-file"
+    let packed=selective || args[1]=="extract"
+    let source=if packed {path.clone()} else {args[3].clone()}
+    let att=if selective {
+        sql(mut db,"SELECT a.att_pk FROM attachments a JOIN messages m USING(msg_pk) WHERE m.msg_pk=? AND m.raw_sha256=? AND a.file_sha256=? LIMIT 1",[args[6].clone(),args[3].clone(),args[5].clone()])?
+    } else {args[args.len()-2].clone()}
+    let dest=args[args.len()-1]
+    require(lab_root(source)?==root && folder_of(dest)?==root && dest!=source && lab_prefix(dest)?==root)?
+    let before=private_item(source,.File)?
+
+    let pk=sql(mut db,"SELECT msg_pk FROM attachments WHERE att_pk=? AND file_sha256 IS NOT NULL",[att.clone()])?
+    require(pk!="")?
+    let raw=pst_restore(mut db,pk)?
+    if selective {
+        require(sql(mut db,"SELECT json_extract(value,'$.sha256') FROM json_each(?,'$.attachments') WHERE key=CAST(? AS INTEGER)",[raw.clone(),args[4].clone()])?==args[5])?
+    }
+    let meta=sql(mut db,"SELECT raw_json FROM messages WHERE msg_pk=?",[pk.clone()])?
+    let manifest=json_value(meta)?
+    let size_on_disk=json_integer(manifest,"source_size",-1)
+    require(size_on_disk>=564 && (packed || size_on_disk==before.len.to_i64()))?
+    let map=if packed {
+        let digest=sql(mut db,"SELECT substr(gmail_message_id,5,64) FROM messages WHERE msg_pk=? AND gmail_message_id LIKE 'pst:%'",[pk.clone()])?
+        raw_map(mut db,home,digest,size_on_disk.to_u64())?
+    } else {RawMap {}}
+    let sub=json_integer(manifest,"sub",-1)
+    require(sub>0)?
+    let part=sql(mut db,"SELECT j.value FROM attachments a,json_each(?1,'$.attachments') j WHERE a.att_pk=?2 AND a.msg_pk=?3 AND a.gmail_attachment_id='pst:'||json_extract(j.value,'$.id') AND a.size_bytes=json_extract(j.value,'$.size') AND a.file_sha256=json_extract(j.value,'$.sha256')",[raw.clone(),att.clone(),pk.clone()])?
+    let item=json_value(part)?
+    let id=json_integer(item,"id",-1)
+    let method=json_integer(item,"method",-1)
+    let length=json_integer(item,"size",-1)
+    require(id>0 && (id & 31)==5 && (method==1 || method==6) && length>=0 && length.to_u64()<=pst_payload_limit(size_on_disk.to_u64(),true))?
+    let reader=std.sys.Fs.open(source,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move reader)
+    require(before==std.sys.Fs.stat_fd(reader)?)?
+    let c=pst_mapped_open(reader,size_on_disk.to_u64(),map)?
+    let nodes=pst_subnodes(reader,mut c,sub.to_u64())?
+    let node=pst_find_node(nodes,id.to_u64())?
+    let props=pst_properties(reader,mut c,node)?
+    require(pst_prop(props,0x3705,3)?==.Some(method.to_u64()))?
+    let tmp=staging_name(dest)
+    let writer=create_private(tmp)?
+    errdefer unlink_owned(tmp)
+    defer std.sys.Fs.close_quiet(move writer)
+    let (size,hash,_)=pst_payload(reader,mut c,props,method.to_u64(),writer,true,length.to_u64(),true)?
+    let staged=std.sys.Fs.stat_fd(writer)?
+    let same=before==std.sys.Fs.stat_fd(reader)? && before==private_item(source,.File)?
+    require(pst_ready(length.to_u64(),json_text(item,"sha256"),size,hash,staged.len,same,private_item(tmp,.File)?==staged))?
+    publish(tmp,dest)?
+    "{\"size\":$size,\"sha256\":\"$hash\"}"
+}

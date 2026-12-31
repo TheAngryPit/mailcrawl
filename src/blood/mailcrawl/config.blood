@@ -1,0 +1,122 @@
+namespace mailcrawl
+
+fn lab_location(path:str) -> bool {path.starts_with("/private/tmp/mailcrawl-p10.") || path.contains("/.mailcrawl-native/")}
+
+fn create_parents(path:str) needs {std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed} {
+    let root=lab_root(join_path(path,".config-probe"))?
+    if path==root {return}
+    let here=root.clone()
+    for part in std.text.split(path[root.len()+1..].clone(),"/") {
+        require(part!="" && part!="." && part!="..")?
+        here=join_path(here,part)
+        if !std.sys.Fs.exists(here)? {std.sys.Fs.create_dir_mode(here,448)?}
+        require(std.sys.Fs.lstat(here)?.kind==.Dir)?
+    }
+}
+
+fn read_local_text(path:str,limit:u64) -> str needs {std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed} {
+    let _=lab_root(path)?
+    let b=std.sys.Fs.read_regular_bounded_nofollow(path,limit)?
+    b.to_str()?
+}
+
+fn config_document(text:str) -> toml.Value fails {Failure} {
+    try {toml.parse_with(text,.V1_0)?} catch {_=>fail invalid("config file cannot be read")}
+}
+
+fn section(doc:toml.Value,name:str) -> toml.Value fails {Failure} {
+    let child_value=doc.get(name) ?? return toml.Value.Table {entries:[]}
+    if child_value is .Table {..} {return move child_value}
+    fail invalid(append_suffix(name," config is not a table"))
+}
+
+fn account_table(doc:toml.Value,alias:str) -> toml.Value fails {Failure} {
+    section(section(doc,"accounts")?,alias)?
+}
+
+fn config_email(doc:toml.Value,alias:str) -> str fails {Failure} {
+    let t=account_table(doc,alias)?
+    let email=t.get_str("email") ?? ""
+    email.trim().clone()
+}
+
+fn setting_strings(table:toml.Value,key:str) -> Vec<str> fails {Failure} {
+    let values=Vec.new<str>()
+    let v=table.get(key) ?? return move values
+    let .Array {items}=move v else {fail invalid(append_suffix(key," needs a list"))}
+    for item in items {
+        let .Str {v}=item else {fail invalid(append_suffix(key," needs a list of strings"))}
+        if v.trim()=="" {fail invalid(append_suffix(key," contains an empty string"))}
+        values.push(lower(v.trim()))
+    }
+    move values
+}
+
+fn account_document(text:str,alias:str,email:str) -> str fails {Failure,std.Malformed} {
+    require(canonical(alias)?==alias && simple_address(email))?
+    let doc=config_document(text)?
+    let existing=config_email(doc,alias)?
+    let next=text.clone()
+    if doc.get_str("rules") is .Some(legacy) {
+        if legacy.trim()!="" {
+            let rule=std.text.join(["{ path = ",toml.format_toml_string(legacy)," }"],"")
+            next=try {toml.set_value_with(next,"rules",rule,.V1_0)?} catch {_=>fail invalid("rules config cannot be stored")}
+        }
+    }
+    if existing==email {return next.clone()}
+    let path=std.text.join(["accounts.",alias.clone(),".email"],"")
+    if section(doc,"accounts")?.get(alias) is .None {
+        let candidate=std.text.join([next.clone(),if next.trim()=="" {""} else {"\n\n"},"[accounts.",alias.clone(),"]\nemail = ",toml.format_toml_string(email),"\n"],"")
+        if (try config_document(candidate)) is .Ok(updated) {
+            if config_email(updated,alias)?==email {return candidate.clone()}
+        }
+    }
+    let edited=try {toml.set_string_with(next,path,email,.V1_0)?} catch {_=>fail invalid("account config cannot be stored")}
+    require(config_email(config_document(edited)?,alias)?==email)?
+    edited.clone()
+}
+
+fn write_private(path:str,bytes:[u8],replace:bool) needs {Publish,std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed} {
+    let _=lab_root(path)?
+    let parent=folder_of(path)?
+    let tmp=staging_name(path)
+    let fd=create_private(tmp)?
+    errdefer unlink_owned(tmp)
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,bytes)?
+    std.sys.Fs.sync(fd,.Ordered)?
+    if replace {
+        if std.sys.Fs.exists(path)? {touch_private(path,false)?}
+        std.sys.Fs.rename(tmp,path)?
+    } else {publish(tmp,path)?}
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+}
+
+fn write_account(path:str,alias:str,email:str) needs {Publish,std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed,Failure} {
+    let dir=folder_of(path)?
+    create_parents(dir)?
+    let lock=std.sys.Fs.open(dir,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
+    let current=if std.sys.Fs.exists(path)? {read_local_text(path,4194304)?} else {""}
+    let updated=account_document(current,alias,email)?
+    if updated==current {touch_private(path,true)?;return}
+    write_private(path,updated,std.sys.Fs.exists(path)?)?
+}
+
+fn read_settings(mut a:Args) needs {std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed,Failure} {
+    if std.sys.Fs.exists(a.config)? {
+        a.settings=config_document(read_local_text(a.config,4194304)?)?
+        if a.cmd!="init" && a.account!="" {
+            a.email=config_email(a.settings,a.account)?
+        }
+    }
+}
+
+fn default_paths(mut a:Args,home:str) {
+    a.user_home=home.clone()
+    if a.config=="" {
+        if lab_location(home) {a.config=join_path(home,".config/mailcrawl/config.toml")}
+        else {a.config=join_path(a.home,"config.toml")}
+    }
+}

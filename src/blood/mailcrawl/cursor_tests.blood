@@ -1,0 +1,75 @@
+namespace mailcrawl
+
+test "a failed second snapshot cursor leaves both databases closable" {
+    provide {SQLite,std.Unsafe} {
+        let before=connect(":memory:",true,0)?
+        defer close(move before)
+        let after=connect(":memory:",true,0)?
+        defer close(move after)
+        batch(mut before,"CREATE TABLE snapshot(id); INSERT INTO snapshot VALUES(1);")?
+        let failed=try {compare_rows(mut before,mut after,"SELECT id FROM snapshot")?;false}
+            catch {SqlError {code}=>code==1,_=>?}
+        assert failed
+        batch(mut before,"DROP TABLE snapshot")?
+    }
+}
+
+priv fn failed_binding(db:Connection) needs {SQLite,std.Unsafe} fails {SqlError} {
+    let rows=mailcrawl.rows.open(db,"SELECT ?1")?
+    defer mailcrawl.rows.Cursor.close(move rows)
+    rows.bind(2,"bad index")?
+}
+
+test "binding errors and nested writes leave a live cursor usable" {
+    provide {SQLite,std.Unsafe} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        assert try {failed_binding(db)?;false} catch {SqlError {code}=>code==25}
+        batch(mut db,"CREATE TABLE source(v); INSERT INTO source VALUES('a'),('b'); CREATE TABLE target(v);")?
+        let rows=mailcrawl.rows.open(db,"SELECT v FROM source ORDER BY rowid")?
+        defer mailcrawl.rows.Cursor.close(move rows)
+        while rows.next()? {exec(mut db,"INSERT INTO target VALUES(?)",[rows.text(0)?])?}
+        assert sql(mut db,"SELECT group_concat(v) FROM target",[])?=="a,b"
+    }
+}
+
+priv fn first_vector(db:Connection) -> bool needs {SQLite,std.Unsafe} fails {SqlError} {
+    let stream=semantic_stream(db,false,"")?
+    defer PendingVectors.close(move stream)
+    semantic_advance(mut stream)?
+    stream.ready
+}
+
+test "the pending vector stream can close before visiting every row" {
+    provide {SQLite,VecExtension,std.Unsafe} {
+        let db=semantic_fixture()?
+        defer close(move db)
+        semantic_prepare_dim(mut db,FAKE_FINGERPRINT,false,768)?
+        semantic_catalog_dim(mut db,768)?
+        assert first_vector(db)?
+        batch(mut db,"DROP TABLE messages")?
+    }
+}
+
+namespace mailcrawl.rows
+
+priv fn reset_cursor(rows:Cursor) needs {mailcrawl.SQLite} {
+    match rows {.Statement {handle}=>{assert mailcrawl.SQLite.reset(handle)==0}}
+}
+
+test "a stepped cursor stays valid across prepared statement eviction" {
+    provide {mailcrawl.SQLite,std.Unsafe} {
+        let db=mailcrawl.connect(":memory:",true,0)?
+        defer mailcrawl.close(move db)
+        let rows=open(db,"SELECT 7")?
+        defer Cursor.close(move rows)
+        assert rows.next()? && rows.text(0)?=="7"
+        assert !rows.next()?
+        for i in 0..140 {
+            let value=std.text.show(i)
+            assert mailcrawl.sql(mut db,std.text.join(["SELECT ",value.clone()],""),[])?==value
+        }
+        reset_cursor(rows)
+        assert rows.next()? && rows.text(0)?=="7"
+    }
+}

@@ -1,0 +1,159 @@
+namespace mailcrawl
+
+struct KnowledgeRequest {
+    command:str,archive:Args,ids:Vec<str>=[],strict:bool=false,after:i64=0,target:str="",scripts:str=""
+}
+
+fn knowledge_id(text:str) -> bool {
+    if text.len()<6 || text.len()>32 {return false}
+    for ch in std.bytes.of_str(text) {
+        if !(ch>=48 && ch<=57 || ch>=65 && ch<=70 || ch>=97 && ch<=102) {return false}
+    }
+    true
+}
+
+@budget(max_heap_allocs:0,max_buffer_copies:0)
+priv fn knowledge_position(args:[str]) -> Option<u64> {
+    let i=0u64
+    while i<args.len() {
+        let token=args[i]
+        if token=="knowledge" {return .Some(i)}
+        if token=="--home" || token=="--config" || token=="--account" || token=="--db" || token=="--alias" {
+            if i+1>=args.len() || !argument_token(args[i+1]) {return .None}
+            i=i+2
+        } else if token=="--json" || token.starts_with("--home=") || token.starts_with("--config=") || token.starts_with("--account=") || token.starts_with("--db=") || token.starts_with("--alias=") {
+            i=i+1
+        } else {return .None}
+    }
+    .None
+}
+
+fn knowledge_command(args:[str]) -> Option<Vec<str>> {
+    let index=knowledge_position(args) ?? return .None
+    let options=Vec.new<str>()
+    if index+1==args.len() {return .Some(move options)}
+    let action=args[index+1]
+    options.push(action.clone())
+    if action=="--help" || action=="-h" {return .Some(move options)}
+    for i in 0..args.len() {
+        if i==index || i==index+1 {continue}
+        options.push(args[i].clone())
+    }
+    .Some(move options)
+}
+
+test "knowledge dispatch consumes archive options only before the command" {
+    assert knowledge_command(["--home","knowledge","thread","--id","abcdef"]) is .None
+    assert knowledge_command(["--json","search","knowledge"]) is .None
+    assert knowledge_command(["--unknown","knowledge","check"]) is .None
+    assert knowledge_command(["--","knowledge","check"]) is .None
+    let bad=knowledge_command(["knowledge","threads","--strict=--json"]) ?? []
+    assert bad.len()==2 && bad[1]=="--strict=--json"
+    let options=knowledge_command(["--config=lab=a","--json","knowledge","prepare","--id=abcdef","--output-dir","a=b"]) ?? []
+    assert options.len()==6 && options[0]=="prepare" && options[1]=="--config=lab=a" && options[2]=="--json" && options[3]=="--id=abcdef" && options[5]=="a=b"
+}
+
+fn knowledge_args(args:[str],home:str,archive:str,config:str) -> KnowledgeRequest fails {Failure,std.Malformed} {
+    if args.is_empty() || !contains_word("check list threads prepare",args[0]) {fail invalid("knowledge requires check, list, threads or prepare")}
+    let cmd=args[0]
+    let a=Args {cmd:"knowledge",home:archive.clone(),account:"personal",config:config.clone()}
+    let req=KnowledgeRequest {command:cmd.clone(),archive:move a,strict:cmd=="prepare"}
+    let seen=Vec.new<str>()
+    let selected=std.Map.new<str,bool>()
+    let index=1u64
+    while index<args.len() {
+        let token=args[index]
+        index=index+1
+        if token=="--help" || token=="-h" {req.archive.help=true;return move req}
+        let at=token.find("=") ?? token.len()
+        let key=token[..at]
+        let flag=match key {"--db"=>"--home","--alias"=>"--account",_=>key.clone()}
+        if flag!="--id" {
+            if included(seen,flag) {fail invalid("repeated option")}
+            seen.push(flag.clone())
+        }
+        if flag=="--json" || (flag=="--sent" && cmd=="list") || (flag=="--strict" && cmd=="threads") {
+            if at<token.len() {fail invalid("unexpected switch value")}
+            if flag=="--strict" {req.strict=true}
+            continue
+        }
+        let value=if at<token.len() {token[at+1..].clone()} else {
+            if index==args.len() {fail invalid("missing option value")}
+            if args[index]=="-h" || args[index]=="--help" {req.archive.help=true;return move req}
+            if args[index].starts_with("--") {fail invalid("missing option value")}
+            index=index+1
+            args[index-1].clone()
+        }
+        if value=="" {fail invalid("missing option value")}
+        if flag=="--home" {req.archive.home=value.clone()}
+        else if flag=="--config" {req.archive.config=value.clone()}
+        else if flag=="--account" {req.archive.account=canonical(value)?}
+        else if flag=="--after" && cmd=="list" {req.after=std.num.parse_i64(value) ?? fail invalid("invalid epoch seconds")}
+        else if flag=="--output" && cmd=="list" {req.target=value.clone()}
+        else if flag=="--scripts" && cmd=="prepare" {req.scripts=value.clone()}
+        else if flag=="--output-dir" && contains_word("threads prepare",cmd) {req.target=value.clone()}
+        else if flag=="--id" && contains_word("threads prepare",cmd) {
+            if !knowledge_id(value) || req.strict && req.ids.len()>=10 {fail invalid("invalid batch selection")}
+            let key=lower(value)
+            if selected.contains_str(key) {fail invalid("duplicate thread")}
+            selected.insert(move key,true)
+            req.ids.push(value.clone())
+        } else {fail invalid("unknown option for knowledge command")}
+    }
+    if cmd!="check" && req.target=="" {fail invalid("missing output destination")}
+    if cmd=="list" && !included(seen,"--after") {fail invalid("list requires --after")}
+    if contains_word("threads prepare",cmd) && req.ids.is_empty() {fail invalid("no selected threads")}
+    if req.strict && req.ids.len()>10 {fail invalid("invalid batch selection")}
+    if req.archive.home=="" {req.archive.home=join_path(home,".local/share/mailcrawl")}
+    default_paths(mut req.archive,home)
+    move req
+}
+
+@derive(Copy,std.Json)
+struct KnowledgeResult {ok:bool=true,threads:u64}
+
+fn knowledge_listing(db:Connection,after:i64,address:str,output:std.os.Fd) -> u64
+    needs {SQLite,std.Unsafe,std.sys.Fs} fails {SqlError,std.sys.IoError} {
+    let rows=mailcrawl.rows.open(db,std.text.join([
+        "SELECT json_object('id',gmail_thread_id,'historyId',cast(change_seq as text),'snippet',coalesce(subject_norm,'')) ",
+        "FROM threads JOIN accounts USING(account_id) WHERE change_seq>0 AND coalesce(last_msg_at,0)>=cast(? AS integer) ",
+        "AND length(gmail_thread_id) BETWEEN 6 AND 32 AND instr(gmail_thread_id,char(0))=0 ",
+        "AND gmail_thread_id NOT GLOB '*[^0-9a-fA-F]*' ORDER BY change_seq"
+    ],""))?
+    defer mailcrawl.rows.Cursor.close(move rows)
+    rows.bind(1,std.text.show(after))?
+    let buf=std.bytes.Bytes.with_capacity(65536)
+    buf.push_str(std.text.join(["{\"account\":",std.json.encode(address),",\"after\":",std.text.show(after),",\"queries\":[\"mailcrawl threads\"],\"threads\":["],""))
+    let count=0u64
+    while rows.next()? {
+        if count!=0 {buf.push_str(",")}
+        buf.push_str(rows.text(0)?)
+        count=count+1
+        if buf.len()>=65536 {
+            std.sys.Fs.write_all(output,buf.view_of())?
+            buf.clear()
+        }
+    }
+    buf.push_str("]}")
+    std.sys.Fs.write_all(output,buf.view_of())?
+    count
+}
+
+@derive(std.Json)
+struct KnowledgeSelection {id:str,historyId:str}
+
+@derive(std.Json)
+struct KnowledgeBatch {account:str,completeness:str="partial",threads:Vec<KnowledgeSelection>=[]}
+
+fn checked_selection(id:str,history:str,items:[ReadMail]) -> KnowledgeSelection fails {Failure} {
+    if history=="" || history.starts_with("0") {fail invalid("invalid thread or history")}
+    for c in std.bytes.of_str(history) {if c<48 || c>57 {fail invalid("invalid history")}}
+    if items.is_empty() {fail invalid("empty thread")}
+    let unique=Map.new<str,bool>()
+    for msg in items {
+        if !included(msg.labels,"DRAFT") && msg.current==0 {fail invalid("older text rule in a strict batch")}
+        if msg.mid.trim()=="" || unique.contains_str(msg.mid) {fail invalid("invalid or duplicate message")}
+        unique.insert(msg.mid.clone(),true)
+    }
+    KnowledgeSelection {id:id.clone(),historyId:history.clone()}
+}

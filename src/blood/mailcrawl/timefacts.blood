@@ -1,0 +1,135 @@
+namespace mailcrawl
+
+@derive(std.Json)
+struct TimeFacts {
+    age_days:Option<i64>=.None, date_trusted:bool=false, dates:Vec<FoundDate>=[],
+    first_at:Option<i64>=.None, last_at:Option<i64>=.None, last_human:str="none",
+    past_deadline:bool=false,past_meeting:bool=false
+}
+
+struct TimeScan {facts:TimeFacts=TimeFacts {},remaining:u64=8000}
+struct TimeScanner {patterns:DatePatterns,address:regex.Matcher}
+
+fn time_scanner() -> TimeScanner fails {std.Malformed} {
+    let re=read_patterns()?
+    TimeScanner {patterns:date_patterns()?,address:re.address}
+}
+
+priv fn automated_contact(address:str) -> bool {
+    let pos=address.rfind("@") ?? return false
+    let tokens="mailsuite mailtrack mixmax noreply no-reply mailer-daemon notifications"
+    if address.byte(0)==34 {
+        if contains_word(tokens,decoded_local(address,pos)) {return true}
+    } else if contains_word(tokens,address[..pos]) {return true}
+    for label in std.text.split(address[pos+1..].clone(),".") {
+        if contains_word(tokens,label) {return true}
+    }
+    false
+}
+
+fn observe_time(mut scan:TimeScan,scanner:TimeScanner,now:i64,stamp:Option<i64>,trusted:bool,
+    sender:str,mine:bool,subject:str,body:str) needs {Unicode} {
+    if stamp is .Some(at) {
+        if scan.facts.first_at is .None {scan.facts.first_at=.Some(at)}
+        scan.facts.last_at=.Some(at)
+        scan.facts.date_trusted=at!=0 && trusted
+        let age=if at>now {0i64} else if at>=0 { (now-at)/86400 } else {now/86400-at/86400+(now%86400-at%86400)/86400}
+        scan.facts.age_days=.Some(age)
+    }
+    if !automated_contact(first_address(scanner.address,sender).email) {
+        scan.facts.last_human=if mine {"owner"} else {"other"}
+    }
+    if scan.remaining==0 || scan.facts.dates.len()>=8 {return}
+    let piece=std.text.join([text_prefix(subject,scan.remaining),text_prefix(body,scan.remaining)],"\n")
+    let sample=text_prefix(std.text.lower(piece),scan.remaining)
+    scan.remaining=scan.remaining-scalars(sample)
+    scan_dates(scanner.patterns,sample,date_hint(stamp ?? 0,now),mut scan.facts.dates)
+}
+
+fn finish_time(move scan:TimeScan,now:i64) -> TimeFacts {
+    let facts=scan.facts
+    for hit in facts.dates {
+        if hit.at/86400>=now/86400 {continue}
+        if hit.kind=="deadline" {facts.past_deadline=true}
+        if hit.kind=="meeting" {facts.past_meeting=true}
+    }
+    move facts
+}
+
+fn thread_time(mut db:Connection,pk:str,now:i64) -> TimeFacts needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed} {
+    if db.time_parser is .None {db.time_parser=.Some(time_scanner()?)}
+    mailcrawl.rows.read(mut db,"SELECT coalesce(internal_date,''),coalesce(date_trusted,0),coalesce(from_hdr,''),coalesce(is_from_me,0),substr(coalesce(subject,''),1,8000),substr(coalesce(body_text,''),1,8000) FROM messages WHERE thread_pk=? ORDER BY internal_date,msg_pk",pk) {q,parser=>
+        let .Some(scanner)=parser else {fail std.Malformed {at:0}}
+        let scan=TimeScan {}
+        while q.next()? {
+            let scan_text=scan.remaining>0 && scan.facts.dates.len()<8
+            let stamp=q.text(0)?
+            let parsed:Option<i64>=if stamp=="" {.None} else {.Some(std.num.parse_i64(stamp) ?? fail SqlError {code:20})}
+            observe_time(mut scan,scanner,now,parsed,q.text(1)?=="1",
+                q.text(2)?,q.text(3)?=="1",if scan_text {q.text(4)?} else {""},if scan_text {q.text(5)?} else {""})
+        }
+        finish_time(move scan,now)
+    }?
+}
+fn time_reasons(d:Decision) -> Vec<str> {
+    let parts=Vec.new<str>()
+    for note in d.evidence {
+        let why=json_part(note,"time_reason")
+        if why is .List {items} {
+            for i in 0..items.len() {parts.push(items.get(i).as_str() ?? "")}
+        }
+    }
+    move parts
+}
+
+fn carries_closure(d:Decision) -> bool {
+    for note in d.evidence {if json_part(note,"time_closure").is_object() {return true}}
+    false
+}
+
+fn stamp_closure(mut d:Decision,previous_lane:str,review:bool) {
+    if !contains_word("reference resolved",d.next_state) || d.lane!="paper_trail" {return}
+    let closure=false
+    for reason in time_reasons(d) {
+        if reason=="waiting is stale" || reason=="last activity is old" || reason=="unrecognized sender is not recent" {closure=true;break}
+    }
+    if !closure || d.evidence.is_empty() {return}
+    let o=std.json.object()
+    o.push("lane",jtext(d.lane))
+    o.push("state",jtext(d.next_state))
+    let i=d.evidence.len()-1
+    d.evidence[i]=updated_value(d.evidence[i],"time_closure",o.finish())
+    if !review {d.next_state="needs_review";d.lane=previous_lane.clone()}
+}
+
+fn apply_time(mut d:Decision,facts:TimeFacts,now:i64,policy:TimePolicy) -> bool fails {std.Malformed} {
+    let previous=d.lane.clone()
+    let reasons=Vec.new<str>()
+    let age=facts.age_days ?? 0
+    let untrusted=!facts.date_trusted || (facts.last_at ?? 0)==0
+    if facts.last_human=="owner" && contains_word("reply action",d.next_state) {
+        d.next_state="waiting"
+        if d.review_date is .None {d.review_date=.Some(now)}
+        reasons.push("owner sent last")
+    }
+    if d.next_state=="waiting" && age>policy.stale {
+        if untrusted {d.next_state="needs_review";reasons.push("untrusted date")}
+        else {d.next_state="resolved";d.lane="paper_trail";reasons.push("waiting is stale")}
+    }
+    if (facts.past_deadline || facts.past_meeting) && contains_word("reply action",d.next_state) {
+        d.next_state="needs_review"
+        reasons.push("past date")
+    }
+    if age>policy.old && d.lane=="imbox" && contains_word("reply action",d.next_state) {
+        if untrusted {d.next_state="needs_review";reasons.push("untrusted date")}
+        else {d.next_state="reference";d.lane="paper_trail";reasons.push("last activity is old")}
+    }
+    if !reasons.is_empty() {
+        let o=std.json.object()
+        o.push("time",json_value(std.json.encode(facts))?)
+        o.push("time_reason",json_value(std.json.encode(reasons))?)
+        d.evidence.push(o.finish())
+    }
+    stamp_closure(mut d,previous,policy.review)
+    !reasons.is_empty()
+}

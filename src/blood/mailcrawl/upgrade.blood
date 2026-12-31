@@ -1,0 +1,155 @@
+namespace mailcrawl
+fn column_exists(mut db:Connection,table:str,column:str) -> bool needs {SQLite,std.Unsafe} fails {SqlError} {
+    sql(mut db,"SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",[table.clone(),column.clone()])?=="1"
+}
+
+fn upgrade_body(mut db:Connection) needs {SQLite,std.Unsafe} fails {SqlError} {
+    if !column_exists(mut db,"messages","body_text_raw")? {
+        exec(mut db,"ALTER TABLE messages ADD COLUMN body_text_raw TEXT",[])?
+        exec(mut db,"UPDATE messages SET body_text_raw=body_text",[])?
+        let last="-9223372036854775808"
+        while true {
+            let ids=query(mut db,"SELECT msg_pk FROM messages WHERE msg_pk>? AND body_text_raw IS NOT NULL ORDER BY msg_pk LIMIT 512",[last.clone()])?
+            if ids.is_empty() {break}
+            for id in ids {
+                let body=sql(mut db,"SELECT body_text_raw FROM messages WHERE msg_pk=?",[id.clone()])?
+                exec(mut db,"UPDATE messages SET body_text=? WHERE msg_pk=?",[body_clean(body),id.clone()])?
+                last=id.clone()
+            }
+        }
+    }
+    batch(mut db,fts_rebuild())?
+    batch(mut db,v2_tables_sql())?
+    exec(mut db,"PRAGMA user_version=4",[])?
+}
+
+fn upgrade_step(mut db:Connection,v:u64,root:str) needs {Unicode,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,Failure,std.Malformed} {
+    if v>=10 && v<=17 {
+        let script=migration(v)
+        if v<17 {
+            let columns=["from_me_origin","door","archive_key","change_seq","derived_expires_at_ms","text_rule","raw_form"]
+            let table=if v==13 || v==14 {"threads"} else {"messages"}
+            if column_exists(mut db,table,columns[v-10])? {
+                let end=script.find(";") ?? fail unsupported()
+                batch(mut db,script[end+1..])?
+                return
+            }
+        }
+        batch(mut db,script)?
+    } else if v==9 {
+        if column_exists(mut db,"threads","last_msg_from_me")? {exec(mut db,"ALTER TABLE threads DROP COLUMN last_msg_from_me",[])?}
+        batch(mut db,"DROP TABLE IF EXISTS takeout_label_override; DELETE FROM cursors WHERE stream IN ('takeout_sent','owner_flag'); PRAGMA user_version=10;")?
+    } else if v==8 {
+        let _=repair_labels(mut db,root,std.Map.new<str,str>(),OwnerAliases {},true,false)?
+        exec(mut db,"PRAGMA user_version=9",[])?
+    } else if v==7 {
+        if !column_exists(mut db,"messages","date_trusted")? {exec(mut db,"ALTER TABLE messages ADD COLUMN date_trusted INTEGER NOT NULL DEFAULT 1",[])?}
+        exec(mut db,"PRAGMA user_version=8",[])?
+    } else if v==6 {
+        batch(mut db,jev_sql())?
+        exec(mut db,"PRAGMA user_version=7",[])?
+    } else if v==5 {exec(mut db,"PRAGMA user_version=6",[])?}
+    else if v==4 {
+        if !column_exists(mut db,"threads","image_only")? {exec(mut db,"ALTER TABLE threads ADD COLUMN image_only INTEGER NOT NULL DEFAULT 0",[])?}
+        exec(mut db,mark_images(),[])?
+        batch(mut db,fts_rebuild())?
+        exec(mut db,"PRAGMA user_version=5",[])?
+    } else if v==3 {
+        if column_exists(mut db,"decisions","origin")? && column_exists(mut db,"decisions","source_detail")? {exec(mut db,"PRAGMA user_version=4",[])?}
+        else {batch(mut db,decisions_v4())?}
+    } else if v==2 {batch(mut db,decisions_v3())?}
+    else if v==1 {upgrade_body(mut db)?}
+    else {fail unsupported()}
+}
+fn apply_steps(mut db:Connection,mut before:Connection,alias:str,version:u64,root:str) needs {Unicode,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,Failure,std.Malformed} {
+    if selected_version(mut before,alias)?!=version {fail damaged("backup version mismatch")}
+    let v=version
+    while v<18 {
+        upgrade_step(mut db,v,root)?
+        let next=selected_version(mut db,alias)?
+        if next<=v {fail unsupported()}
+        v=next
+    }
+    verify_shape(mut db)?
+    compare_archive(mut before,mut db,version)?
+}
+
+fn reset_pragmas(mut db:Connection) needs {SQLite,std.Unsafe} {
+    try {batch(mut db,"PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")?} catch {SqlError {..}=>{db.poisoned=true}}
+}
+
+fn upgrade_live(mut db:Connection,path:str,home:str,alias:str) needs {Unicode,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    exec(mut db,"PRAGMA foreign_keys=OFF",[])?
+    defer reset_pragmas(mut db)
+    transaction(mut db) {mut tx=>
+        let v=selected_version(mut tx,alias)?
+        if v<18 {
+            let backup=backup_file(path,home,alias,v)?
+            let old=open_database(backup,1,5000)?
+            defer close(move old)
+            options(mut old,false)?
+            apply_steps(mut tx,mut old,alias,v,lab_root(path) ?? "")?
+        } else {verify_shape(mut tx)?}
+    }?
+}
+
+fn rehearse(mut source:Connection,path:str,alias:str) needs {Unicode,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    exec(mut source,"BEGIN",[])?
+    defer rollback(mut source)
+    let v=selected_version(mut source,alias)?
+    let tmp=staging_name(path)
+    snapshot(mut source,tmp)?
+    defer remove_stage(tmp)
+    let db=connect(tmp,false,5000)?
+    defer close(move db)
+    options(mut db,true)?
+    exec(mut db,"PRAGMA foreign_keys=OFF",[])?
+    exec(mut db,"BEGIN IMMEDIATE",[])?
+    errdefer rollback(mut db)
+    apply_steps(mut db,mut source,alias,v,lab_root(path) ?? "")?
+    exec(mut db,"COMMIT",[])?
+    verify_shape(mut db)?
+}
+
+fn verify_copy(path:str,alias:str,email:str) -> u64 needs {SQLite,std.Unsafe} fails {SqlError,Failure} {
+    let old=open_database(path,1,5000)?
+    defer close(move old)
+    options(mut old,false)?
+    old.email=email.clone()
+    verify_shape(mut old)?
+    selected_version(mut old,alias)?
+}
+
+fn remove_empty(dir:str) needs {std.os.Libc} {let _=try std.os.rmdir(dir)}
+
+fn restore_copy(a:Args,home:str) -> str needs {Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    let name=get(a,"backup")
+    let info=parse_backup(a.account,name) ?? fail invalid("select a backup filename for this account")
+    let dir=join_path(home,".mailcrawl-backups")
+    let source=join_path(dir,name)
+    let (_,dest)=anchored_lab_path(get(a,"output-dir"))?
+    guard_output(a,dest)?
+    if !std.sys.Fs.exists(source)? {fail invalid("backup is unavailable")}
+    private_dir(dir)?
+    let _=private_item(source,.File)?
+    if std.sys.Fs.exists(dest)? {fail invalid("recovery needs a new output directory")}
+    std.sys.Fs.create_dir_mode(dest,448)?
+    errdefer remove_empty(dest)
+    private_dir(dest)?
+    let target=account_path(dest,a.account)
+    let tmp=staging_name(target)
+    let _=std.sys.Fs.copy_file_with(source,tmp,std.sys.CopyOptions {overwrite:.FailIfExists})?
+    defer remove_stage(tmp)
+    if private_hash(tmp)?!=info.digest {fail damaged("backup checksum mismatch")}
+    let version=verify_copy(tmp,a.account,a.email)?
+    if dec(version)!=info.version {fail damaged("backup version mismatch")}
+    publish(tmp,target)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dest))?
+    std.text.join(["{\"ok\":true,\"account\":",std.json.encode(a.account),",\"schema\":",dec(version),",\"database\":",std.json.encode(target),"}"],"")
+}
+
+fn upgrade_result(a:Args,home:str,before:u64) -> str needs {std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed,Failure} {
+    let names=backup_names(home,a.account)?
+    let report=if before==0 {""} else {std.text.join([",\"before\":",dec(before),",\"after\":18,\"check\":",std.json.encode(has(a,"check"))],"")}
+    std.text.join(["{\"ok\":true,\"account\":",std.json.encode(a.account),",\"backups\":",std.json.encode(names),report,"}"],"")
+}

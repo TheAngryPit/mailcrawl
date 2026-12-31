@@ -1,0 +1,16 @@
+namespace mailcrawl
+
+struct Failure { status:u8, name:str, detail:str="" }
+fn invalid(message:str) -> Failure {
+    Failure {status:2,name:"usage",detail:message.clone()}
+}
+fn unsupported() -> Failure {
+    Failure {status:3,name:"unsupported_schema"}
+}
+fn damaged(message:str) -> Failure {
+    Failure {status:1,name:"upgrade_failed",detail:message.clone()}
+}
+fn problem(e:Failure) -> str {
+    if e.detail=="" {return std.text.join(["{\"error\":",std.json.encode(e.name),",\"ok\":false}"],"")}
+    std.text.join(["{\"error\":",std.json.encode(e.name),",\"detail\":",std.json.encode(e.detail),",\"ok\":false}"],"")
+}

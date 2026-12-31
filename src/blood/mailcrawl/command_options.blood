@@ -1,0 +1,132 @@
+namespace mailcrawl
+
+fn commands(a:Args) -> str {
+    if a.action!="" {return ""}
+    match a.cmd {
+        ""=>"crawlbar metadata upgrade recover init import fetch sync forget takeout search rules threads mcp thread stats from-me dry-run backfill embed knn jev review decide bench",
+        "crawlbar"=>"install search status doctor refresh",
+        "import"=>"gog-export mbox",
+        "takeout"=>"status",
+        "review"=>"queue run undo",
+        _=>"",
+    }
+}
+
+fn positional_name(a:Args) -> str {
+    if a.cmd=="" {return "command"}
+    if commands(a)!="" {
+        if a.cmd=="crawlbar" {return "action"}
+        return append_suffix(a.cmd,"_command")
+    }
+    if a.cmd=="search" {return "query"}
+    if a.cmd=="import" && a.action=="mbox" {return "file"}
+    if a.cmd=="crawlbar" && a.action=="search" {return "text"}
+    ""
+}
+
+fn cli_options(a:Args) -> str {
+    if a.cmd=="" {return "json home config"}
+    if commands(a)!="" {return ""}
+    match a.cmd {
+        "metadata"=>"enable-search enable-sync account json",
+        "crawlbar"=>if a.action=="install" {"enable-search enable-sync account json"} else {"account json"},
+        "upgrade"=>"account list-backups check",
+        "recover"=>"account backup output-dir",
+        "init"=>"account accounts email",
+        "import"=>if a.action=="mbox" {"account labels taxonomy max-import-mib"} else {"dir taxonomy account max-import-mib"},
+        "fetch"=>"account executor-account max executor executor-namespace taxonomy",
+        "sync"=>"account executor-account executor-namespace executor since until taxonomy",
+        "forget"=>"account yes",
+        "search"=>"account sender label mime image-only since until semantic vec-weight keyword-weight k embedder jev-client",
+        "rules"=>"account rules as-of reevaluate apply csv",
+        "threads"=>"account changed-since limit",
+        "mcp"=>"",
+        "thread"=>"account id format",
+        "stats"=>"account taxonomy",
+        "from-me"=>"account apply",
+        "dry-run"=>"account taxonomy rules as-of export-decisions sample seed advise",
+        "embed"=>"account embedder",
+        "knn"=>"account thread embedder as-of",
+        "jev"=>"account thread client as-of",
+        "review"=>match a.action {
+            "queue"=>"account as-of all origin rule label state since limit",
+            "run"=>"account override as-of all origin rule label state since limit",
+            _=>"account thread source-detail as-of",
+        },
+        "decide"=>"account thread state lane source-detail reason file override as-of",
+        "bench"=>"account embedders sample truth taxonomy",
+        _=>"account",
+    }
+}
+
+fn required_options(a:Args) -> str {
+    if commands(a)!="" {return ""}
+    match a.cmd {
+        "init"|"mcp"=>"",
+        "recover"=>"account backup output-dir",
+        "import"=>if a.action=="mbox" {"account"} else {"dir account"},
+        "fetch"=>"account executor-account",
+        "sync"=>"account executor-account executor-namespace",
+        "threads"=>"account changed-since",
+        "thread"=>"account id",
+        "bench"=>"account embedders sample",
+        _=>"account",
+    }
+}
+
+fn native_option(a:Args,key:str) -> bool {
+    a.cmd=="embed" && key=="rebuild-vectors" ||
+    a.cmd=="import" && a.action=="mbox" && contains_word("previous export-attachments",key)
+}
+
+fn option_alias(a:Args,key:str) -> str {
+    if key=="account" && (a.cmd=="fetch" || a.cmd=="import") {return "alias"}
+    if key=="as-of" {return "now"}
+    if key=="home" {return "db"}
+    ""
+}
+
+fn option_key(key:str) -> str {
+    match key {"alias"=>"account","now"=>"as-of","db"=>"home",_=>key.clone()}
+}
+
+fn cli_switch(key:str) -> bool {
+    contains_word("json image-only export-attachments enable-search enable-sync list-backups check yes semantic rebuild-vectors reevaluate apply advise all override",key)
+}
+
+fn cli_choices(key:str) -> str {
+    if key=="truth" {return "decisions labels"}
+    if key=="format" {return "rows gmail gmail-owner-export"}
+    ""
+}
+
+fn option_name(a:Args,key:str,separator:str) -> str {
+    let extra=option_alias(a,key)
+    if extra=="" {return append_suffix("--",key)}
+    std.text.join(["--",key.clone(),separator.clone(),"--",extra.clone()],"")
+}
+
+fn choice_list(choices:str) -> str {
+    std.text.join(["{",choices.replace(" ",","),"}"],"")
+}
+
+fn option_metavar(a:Args,key:str) -> str {
+    if key=="account" && a.cmd=="init" {return "ACCOUNT_LIST"}
+    if key=="id" {return "THREAD_ID"}
+    if key=="as-of" {return "NOW"}
+    let choices=cli_choices(key)
+    if choices!="" {return choice_list(choices)}
+    std.text.ascii_upper_str(key.replace("-","_"))
+}
+
+fn option_label(a:Args,key:str,compact:bool) -> str {
+    let name=if compact {append_suffix("--",key)} else {option_name(a,key,", ")}
+    if cli_switch(key) {return move name}
+    std.text.join([move name,option_metavar(a,key)]," ")
+}
+
+fn cli_path(a:Args) -> str {
+    if a.cmd=="" {return "mailcrawl"}
+    if a.action=="" {return append_suffix("mailcrawl ",a.cmd)}
+    std.text.join(["mailcrawl",a.cmd.clone(),a.action.clone()]," ")
+}

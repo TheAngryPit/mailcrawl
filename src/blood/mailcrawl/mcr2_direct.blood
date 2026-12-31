@@ -1,0 +1,81 @@
+namespace mailcrawl
+
+@derive(std.Json)
+priv struct Mcr2Part {seq:u64,blocks:u64,key:str}
+
+priv fn mcr2_key(item:str,seq:u64,blocks:str) -> str {
+    std.enc.hex_32(std.crypto.sha256("MCR2/part/$item/$seq/$blocks"))
+}
+
+priv fn mcr2_check_refs(refs:str) fails {std.Malformed} {
+    require(refs.len()>0 && refs.len()<=16384 && refs.len()%64==0)?
+    for i in 0..refs.len() {require(hex_digit(refs.byte(i)))?}
+}
+
+priv fn mcr2_refs(mut db:Connection,item:str,seq:u64) -> str needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    require(item.len()==64 && seq<4096)?
+    let refs=sql(mut db,"SELECT blocks FROM parts WHERE item=? AND seq=? AND kind='attachment' AND width>0 AND length(CAST(blocks AS BLOB)) BETWEEN 64 AND 16384 AND blocks NOT GLOB '*[^0-9a-f]*'",[item.clone(),dec(seq)])?
+    mcr2_check_refs(refs)?
+    move refs
+}
+
+priv fn mcr2_list(mut db:Connection,item:str) -> str needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    require(sql(mut db,"SELECT 1 FROM items WHERE id=?",[item.clone()])?=="1")?
+    let rows=query(mut db,"SELECT json_object('seq',seq,'refs',CASE WHEN length(CAST(blocks AS BLOB))<=16384 THEN blocks END) FROM parts WHERE item=? AND kind='attachment' AND width>0 ORDER BY seq LIMIT 4097",[item.clone()])?
+    require(rows.len()<=4096)?
+    let result=Vec.new<Mcr2Part>()
+    for row in rows {
+        let v=json_value(row)?
+        let index=json_integer(v,"seq",-1)
+        require(index>=0 && index<4096)?
+        let seq=index.to_u64()
+        let refs=json_text(v,"refs")
+        mcr2_check_refs(refs)?
+        result.push(Mcr2Part {seq,blocks:refs.len()/64,key:mcr2_key(item,seq,refs)})
+    }
+    std.json.encode(result)
+}
+
+priv fn mcr2_window(count:u64,start:u64,len:u64) -> (u64,u64) fails {std.Malformed} {
+    require(count>0 && count<=256 && len>0 && start<count*262144 && len<=count*262144-start)?
+    (start/262144,(start+len-1)/262144+1)
+}
+
+priv fn mcr2_direct(mut db:Connection,args:[str]) -> u64 needs {SQLite,std.Unsafe,Mcr2Output} fails {SqlError,std.Malformed,std.sys.IoError} {
+    let seq=std.num.parse_u64(args[4]) ?? fail std.Malformed {at:0}
+    let refs=mcr2_refs(mut db,args[3],seq)?
+    require(mcr2_key(args[3],seq,refs)==args[5])?
+    let count=refs.len()/64
+    let range=args.len()==9
+    let start=if range {std.num.parse_u64(args[6]) ?? fail std.Malformed {at:0}} else {0u64}
+    let len=if range {std.num.parse_u64(args[7]) ?? fail std.Malformed {at:0}} else {count*262144}
+    let (first,end)=mcr2_window(count,start,len)?
+    let written=0u64
+    for i in first..end {
+        let bytes=mcr2_chunk(mut db,refs[i*64..i*64+64])?
+        require(bytes.len()>0 && (i+1==count || bytes.len()==262144))?
+        let lo=if i==first {start%262144} else {0u64}
+        let hi=std.num.min(bytes.len(),start+len-i*262144)
+        require(lo<hi)?
+        Mcr2Output.emit(bytes[lo..hi])?
+        written+=hi-lo
+    }
+    require(!range || written==len)?
+    written
+}
+
+test "MCR2 direct reads cover precisely the intersecting blocks" {
+    let (a,b)=mcr2_window(2,262143,2)?
+    assert a==0 && b==2
+    let bad:Option<(u64,u64)>=try mcr2_window(1,262143,2)
+    assert bad is .None
+    verify.property(seed: 4482, trials: 1024) { mut t =>
+        let start=t.bytes(1024).len()*509
+        let size=1+t.bytes(1024).len()
+        let result:Option<(u64,u64)>=try mcr2_window(2,start,size)
+        match result {
+            .None=>false,
+            .Some(pair)=>{let (lo,hi)=pair;lo==start/262144 && hi==(start+size+262143)/262144}
+        }
+    }
+}

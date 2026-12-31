@@ -1,0 +1,88 @@
+namespace mailcrawl
+@derive(std.Json)
+struct BenchRow {pk:u64,image_only:bool,has_images:bool,human:str,body:str,title:str}
+fn bench_select(rows:Vec<BenchRow>,sample:u64) -> Vec<BenchRow> {
+ let result=Vec<BenchRow>.new()
+ let selected=Map<u64,bool>.new()
+ let images=0u64
+ for row in rows {if row.image_only || row.has_images {images=images+1}}
+ let quota=if images==0 {0u64} else if sample/4>1 {if sample/4<images {sample/4} else {images}} else {1u64}
+ for image_only in [true,false] {
+  for row in rows {
+   if result.len()>=quota {break}
+   if (row.image_only || row.has_images) && row.image_only==image_only {result.push(row.clone());selected.insert(row.pk,true)}
+  }
+ }
+ let labels=Vec<str>.new()
+ for row in rows {if row.human!="" && !labels.contains(row.human) {labels.push(row.human.clone())}}
+ labels.sort()
+ let changed=true
+ while result.len()<sample && changed {
+  changed=false
+  for label in labels {
+   if result.len()>=sample {break}
+   for row in rows {
+    if row.human==label && !selected.contains(row.pk) {result.push(row.clone());selected.insert(row.pk,true);changed=true;break}
+   }
+  }
+ }
+ for row in rows {
+  if result.len()>=sample {break}
+  if !selected.contains(row.pk) {result.push(row.clone());selected.insert(row.pk,true)}
+ }
+ move result
+}
+fn bench_cosine(left:Vec<f64>,right:Vec<f64>) -> f64 {
+ if left.len()!=right.len() || left.is_empty() {return 0.0}
+ let dot=0.0f64
+ let a=0.0f64
+ let b=0.0f64
+ for i in 0..left.len() {dot=dot+left[i]*right[i];a=a+left[i]*left[i];b=b+right[i]*right[i]}
+ if a==0.0 || b==0.0 {0.0} else {dot/(a.sqrt()*b.sqrt())}
+}
+struct BenchVector {pk:u64,human:str,vector:Vec<f64>}
+fn bench_neighbors(rows:Vec<BenchVector>,target:u64,human_only:bool,k:u64) -> Vec<u64> {
+ let selected=Map<u64,bool>.new()
+ let result=Vec<u64>.new()
+ for _ in 0..k {
+  let best=0u64
+  let bestscore=-2.0f64
+  let found=false
+  for i in 0..rows.len() {
+   if rows[i].pk==rows[target].pk || selected.contains(rows[i].pk) || human_only && rows[i].human=="" {continue}
+   let score=bench_cosine(rows[target].vector,rows[i].vector)
+   if !found || score>bestscore || score==bestscore && rows[i].pk<best {best=rows[i].pk;bestscore=score;found=true}
+  }
+  if !found {break}
+  selected.insert(best,true);result.push(best)
+ }
+ move result
+}
+fn bench_accuracy(rows:Vec<BenchVector>) -> (u64,u64) {
+ let compared=0u64
+ let matched=0u64
+ for i in 0..rows.len() {
+  if rows[i].human=="" {continue}
+  let best=bench_neighbors(rows,i,true,1)
+  if best.is_empty() {continue}
+  compared=compared+1
+  for row in rows {if row.pk==best[0] && row.human==rows[i].human {matched=matched+1;break}}
+ }
+ (compared,matched)
+}
+fn bench_overlap(left:Vec<BenchVector>,right:Vec<BenchVector>) -> f64 {
+ if left.is_empty() {return 1.0}
+ let total=0.0f64
+ for i in 0..left.len() {
+  let li=bench_neighbors(left,i,false,10)
+  let j=0u64
+  while j<right.len() && right[j].pk!=left[i].pk {j=j+1}
+  if j==right.len() {return 0.0}
+  let ri=bench_neighbors(right,j,false,10)
+  let common=0u64
+  for id in li {if ri.contains(id) {common=common+1}}
+  let width=if li.len()>ri.len() {li.len()} else {ri.len()}
+  total=total+common.to_f64()/(if width==0 {1u64} else {width}).to_f64()
+ }
+ total/left.len().to_f64()
+}

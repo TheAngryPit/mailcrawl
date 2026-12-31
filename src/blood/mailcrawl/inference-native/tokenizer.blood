@@ -1,0 +1,153 @@
+namespace inference
+pub struct Special { text:str, id:u32 }
+pub struct Tokenizer { vocab:Map<str,u32>, ranks:Map<str,u32>, specials:Vec<Special> }
+pub fn pair_key(a:str,b:str) -> str fails {std.Malformed} {
+ let out=std.bytes.Bytes.new()
+ out.push_u64(a.len())
+ out.push_byte(58)
+ out.push_str(a)
+ out.push_str(b)
+ out.into_str()?
+}
+pub fn Tokenizer.parse(bytes:[u8]) -> Tokenizer fails {std.json.Bad,std.Malformed} {
+ let doc=std.json.Cursor.new(bytes)
+ let model=doc.field("model")?
+ let vocab=model.field("vocab")?
+ let words=Map<str,u32>.with_capacity(262144)
+ while vocab.next_field()? is .Some(f) {
+  let key=f.key_str()?
+  let id=f.value.as_u64()?.to_u32()
+  words.insert(move key,id)
+ }
+ let merges=model.field("merges")?
+ let ranks=Map<str,u32>.with_capacity(514906)
+ let rank=0u32
+ while merges.next_elem()? is .Some(pair) {
+  let a=pair.index(0)?.as_str()?
+  let b=pair.index(1)?.as_str()?
+  ranks.insert(pair_key(a,b)?,rank)
+  rank=rank+1
+ }
+ let extra=doc.field("added_tokens")?
+ let specials=Vec<Special>.new()
+ while extra.next_elem()? is .Some(item) {
+  let text=item.field("content")?.as_str()?
+  let id=item.field("id")?.as_u64()?.to_u32()
+  specials.push(Special {text:move text,id})
+ }
+ require(words.len()==262144 && rank==514906 && specials.len()==24)?
+ Tokenizer {vocab:move words,ranks:move ranks,specials:move specials}
+}
+priv struct Piece { text:str, next:i32, prev:i32, live:bool }
+@derive(Copy)
+priv struct Candidate { rank:u32, left:u64 }
+priv fn earlier(a:Candidate,b:Candidate) -> bool { a.rank<b.rank || (a.rank==b.rank && a.left<b.left) }
+priv fn heap_push(mut heap:Vec<Candidate>,c:Candidate) {
+ heap.push(c)
+ let i=heap.len()-1
+ while i>0 {
+  let p=(i-1)/2
+  if !earlier(heap[i],heap[p]) {break}
+  heap.swap(i,p)
+  i=p
+ }
+}
+priv fn heap_pop(mut heap:Vec<Candidate>) -> Candidate fails {std.NotFound} {
+ let top=heap[0]
+ let last=heap.pop()?
+ if heap.len()==0 {return top}
+ heap[0]=last
+ let i=0u64
+ loop {
+  let l=i*2+1
+  if l>=heap.len() {break}
+  let r=l+1
+  let best=if r<heap.len() && earlier(heap[r],heap[l]) {r} else {l}
+  if !earlier(heap[best],heap[i]) {break}
+  heap.swap(i,best)
+  i=best
+ }
+ top
+}
+priv fn Tokenizer.enqueue(t:Tokenizer,pieces:Vec<Piece>,mut heap:Vec<Candidate>,i:u64) fails {std.Malformed} {
+ if !pieces[i].live || pieces[i].next<0 {return}
+ let j=pieces[i].next.to_u64()
+ let key=pair_key(pieces[i].text,pieces[j].text)?
+ if t.ranks.get_cloned_str(key) is .Some(rank) {heap_push(mut heap,Candidate {rank,left:i})}
+}
+pub fn Tokenizer.section(t:Tokenizer,text:str,mut ids:Vec<i32>) fails {std.Malformed,std.NotFound} {
+ let norm=std.text.replace(text," ","▁")
+ let pieces=Vec<Piece>.new()
+ let pos=0u64
+ while pos<norm.len() {
+  let end=pos+std.text.scalar_len(norm.byte(pos))
+  pieces.push(Piece {text:norm[pos..end].clone(),next:(pieces.len()+1).to_i32(),prev:pieces.len().to_i32()-1,live:true})
+  pos=end
+ }
+ if pieces.len()==0 {return}
+ pieces[pieces.len()-1].next = -1
+ let heap=Vec<Candidate>.new()
+ for i in 0..pieces.len() {t.enqueue(pieces,mut heap,i)?}
+ while heap.len()>0 {
+  let c=heap_pop(mut heap)?
+  let i=c.left
+  if !pieces[i].live || pieces[i].next<0 {continue}
+  let j=pieces[i].next.to_u64()
+  let key=pair_key(pieces[i].text,pieces[j].text)?
+  if t.ranks.get_cloned_str(key) != .Some(c.rank) {continue}
+  pieces[i].text=std.text.join([pieces[i].text.clone(),pieces[j].text.clone()],"")
+  pieces[i].next=pieces[j].next
+  if pieces[j].next>=0 { pieces[pieces[j].next.to_u64()].prev=i.to_i32() }
+  pieces[j].live=false
+  if pieces[i].prev>=0 { t.enqueue(pieces,mut heap,pieces[i].prev.to_u64())? }
+  t.enqueue(pieces,mut heap,i)?
+ }
+ let previous_unknown=false
+ for p in pieces {
+  if p.live {
+   if t.vocab.get_cloned_str(p.text) is .Some(id) {
+    ids.push(id.to_i32())
+    previous_unknown=id==3
+   } else {
+    let fallback=Vec<i32>.new()
+    let ok=true
+    let bi=0u64
+    while bi<p.text.len() {
+     let b=p.text.byte(bi)
+     bi=bi+1
+     let key=std.bytes.Bytes.new()
+     key.push_str("<0x")
+     key.push_hex(b.to_u64(),2,.Upper)
+     key.push_byte(62)
+     let k=key.into_str()?
+     if t.vocab.get_cloned_str(k) is .Some(id) {fallback.push(id.to_i32())} else {ok=false}
+    }
+    if ok {for x in fallback {ids.push(x)};previous_unknown=false}
+    else if !previous_unknown {ids.push(3);previous_unknown=true}
+   }
+  }
+ }
+}
+pub fn Tokenizer.encode(t:Tokenizer,text:str) -> Vec<i32> fails {std.Malformed,std.NotFound} {
+ let ids=Vec<i32>.new()
+ ids.push(2)
+ let pos=0u64
+ let section=0u64
+ while pos<text.len() {
+  let chosen=0u64
+  let chosen_id=0u32
+  for special in t.specials {
+   let n=special.text.len()
+   if n>chosen && pos+n<=text.len() && text[pos..].starts_with(special.text) {chosen=n;chosen_id=special.id}
+  }
+  if chosen>0 {
+   t.section(text[section..pos],mut ids)?
+   ids.push(chosen_id.to_i32())
+   pos=pos+chosen
+   section=pos
+  } else {pos=pos+std.text.scalar_len(text.byte(pos))}
+ }
+ t.section(text[section..],mut ids)?
+ ids.push(1)
+ ids
+}

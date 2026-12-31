@@ -1,0 +1,101 @@
+namespace mailcrawl
+
+priv fn pst_native_candidate(size:u64) -> bool {
+    size==56384 || size==3592192 || size==17868288 || size==356942848 || size==713873408
+}
+
+priv fn pst_native_digest(digest:str) -> bool {
+    digest=="b5afacdce0eed71a04c35ba440b948a03b37a2cc50b5ece5d465b0d5dca49207" ||
+    digest=="cb6ee679119637ae8161e7e035fb953b8c630e2f6513cc6cdc397eec7b8265d1" ||
+    digest=="4c84d00c14cff74c388e1c09cc474428a8fd61cac0b76e7074389e25b4fa677b" ||
+    digest=="3d233a845e4185e82ebdcc2b8a307cf713c7f8f106ab48bd231ac28567c1c1d5" ||
+    digest=="ed420fd841b8c863b7d790201698acac5a5e7a3b7be861bf09f80f348e279f86"
+}
+
+priv fn pst_snapshot(source:str,writer:std.os.Fd,size:u64) -> str needs {std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed} {
+    let input=std.sys.Fs.open(source,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move input)
+    let before=private_item(source,.File)?
+    require(before.len==size && before==std.sys.Fs.stat_fd(input)?)?
+    let sha=std.crypto.Sha256.new()
+    let pos=0u64
+    while pos<size {
+        let n=std.num.min(262144u64,size-pos)
+        let bytes=std.sys.Fs.read_exact_at(input,pos,n)?
+        sha.update(bytes)
+        std.sys.Fs.write_all(writer,bytes)?
+        pos+=n
+    }
+    let digest=std.enc.hex_32(sha.finish())
+    require(before==std.sys.Fs.stat_fd(input)? && before==private_item(source,.File)?)?
+    digest
+}
+
+priv fn pst_flush(mut db:Connection,digest:str,start:u64,rows:str,replay:bool) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let first=dec(start)
+    if replay {
+        require(sql(mut db,"SELECT projection=? FROM pst_batches WHERE source=? AND ordinal=?",[rows.clone(),digest.clone(),first.clone()])?=="1")?
+        let equal=sql(mut db,"SELECT NOT EXISTS(SELECT 1 FROM json_each(?) j LEFT JOIN records r ON r.source=? AND r.ordinal=?+j.key LEFT JOIN terms t ON t.rowid=r.pk WHERE r.folder IS NOT j.value->>0 OR r.native_id IS NOT j.value->>1 OR r.path IS NOT j.value->>2 OR r.parent_path IS NOT NULL OR t.subject IS NOT j.value->>3 OR t.body IS NOT j.value->>4 OR t.sender IS NOT NULL)",[rows.clone(),digest.clone(),first.clone()])?
+        require(equal=="1")?
+        return
+    }
+    exec(mut db,"INSERT INTO pst_batches(source,ordinal,projection) VALUES(?,?,?)",[digest.clone(),first.clone(),rows.clone()])?
+    exec(mut db,"INSERT INTO records(source,ordinal,folder,native_id,path) SELECT ?,?+key,value->>0,value->>1,value->>2 FROM json_each(?)",[digest.clone(),first.clone(),rows.clone()])?
+    exec(mut db,"INSERT INTO terms(rowid,subject,body) SELECT r.pk,j.value->>3,j.value->>4 FROM json_each(?) j CROSS JOIN records r ON r.source=? AND r.ordinal=?+j.key",[rows.clone(),digest.clone(),first.clone()])?
+}
+
+priv fn pst_read_batches(mut db:Connection,fd:std.os.Fd,size:u64,digest:str,replay:bool) -> str needs {SQLite,std.Unsafe,std.sys.Fs} fails {std.sys.IoError,std.Malformed,SqlError} {
+    let cursor=pst_ndb_open(fd,size)?
+    let slots=Map.new<u32,u64>()
+    let total=0u64
+    let batches=0u64
+    while true {
+        let data="["
+        let first=total
+        while total-first<1024 && data.len()<1048576 {
+            let .Some(m)=pst_ndb_next(fd,mut cursor)? else {break}
+            let slot=slots.get(m.folder_id) ?? 0u64
+            slots.insert(m.folder_id,slot+1)
+            if total>first {data.push(",")}
+            let subject=std.json.encode(m.subject)
+            let body=std.json.encode(m.body)
+            data.push("[${m.folder_id},${m.message_id},\"${m.folder_id}/$slot\",$subject,$body]")
+            total+=1
+        }
+        if first==total {break}
+        data.push("]")
+        pst_flush(mut db,digest,first,data,replay)?
+        batches+=1
+    }
+    require(total>0 && sql(mut db,"SELECT count(*) FROM records WHERE source=?",[digest.clone()])?==dec(total))?
+    require(sql(mut db,"SELECT count(*) FROM pst_batches WHERE source=?",[digest.clone()])?==dec(batches))?
+    "{\"sha256\":\"$digest\",\"coverage\":\"unicode_subject_body\",\"folders\":${cursor.folder_count},\"messages\":$total,\"attachments\":0}"
+}
+
+fn pst_native_import(mut db:Connection,source:str,dir:str,size:u64,fresh:bool) -> str needs {SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed,SqlError} {
+    let name=staging_name(join_path(dir,"snapshot"))
+    let writer=create_private(name)?
+    defer std.sys.Fs.close_quiet(move writer)
+    let reader=try {std.sys.Fs.open(name,.ReadNonBlockNoFollow)?} catch {e=>{unlink_owned(name);fail e}}
+    defer std.sys.Fs.close_quiet(move reader)
+    std.sys.Fs.remove(name)?
+    require(std.sys.Fs.stat_fd(reader)?==std.sys.Fs.stat_fd(writer)?)?
+    require(pst_native_candidate(size))?
+    let digest=pst_snapshot(source,writer,size)?
+    require(pst_native_digest(digest))?
+    transaction(mut db) {mut tx =>
+        if fresh {
+            pst_schema(mut tx,true)?
+            batch(mut tx,"CREATE TABLE pst_batches(source TEXT NOT NULL REFERENCES sources(digest),ordinal INTEGER NOT NULL CHECK(ordinal>=0),projection TEXT NOT NULL CHECK(json_valid(projection)),PRIMARY KEY(source,ordinal)) WITHOUT ROWID; PRAGMA user_version=3;")?
+        }
+        let prior=sql(mut tx,"SELECT projection FROM sources WHERE digest=?",[digest.clone()])?
+        let replay=prior!=""
+        if !replay {exec(mut tx,"INSERT INTO sources(digest,projection) VALUES(?,'{}')",[digest.clone()])?}
+        pst_copy_range(mut tx,reader,digest,"original",0,size,digest,replay)?
+        require(sql(mut tx,"SELECT sum(length(content)) FROM pst_chunks WHERE source=?",[digest.clone()])?==dec(size))?
+        let report=pst_read_batches(mut tx,reader,size,digest,replay)?
+        if replay {require(prior==report)?}
+        else {exec(mut tx,"UPDATE sources SET projection=? WHERE digest=?",[report.clone(),digest.clone()])?}
+    }?
+    sql(mut db,"SELECT projection FROM sources WHERE digest=?",[digest.clone()])?
+}

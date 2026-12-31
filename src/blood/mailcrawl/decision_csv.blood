@@ -1,0 +1,45 @@
+namespace mailcrawl
+
+fn prepare_export(path:str) needs {std.sys.Fs,std.os.Libc} fails {Failure,std.sys.IoError,std.Malformed} {
+    let parent=folder_of(path)?
+    if !std.sys.Fs.exists(parent)? {fail invalid("export directory is missing")}
+    if std.sys.Fs.stat(parent)?.kind!=.Dir {fail invalid("export directory is missing")}
+    if std.sys.Fs.exists(path)? {
+        if std.sys.Fs.stat(path)?.kind==.Dir {fail invalid("export path is a directory")}
+        if !lower(path).ends_with(".csv") {fail invalid("refusing to overwrite an unrelated file")}
+        touch_private(path,false)?
+    }
+}
+
+fn formula_cell(cell:str) -> bool {
+    let v=cell.trim()
+    if v.starts_with("=") || v.starts_with("+") || v.starts_with("-") || v.starts_with("@") {return true}
+    let pos:u64=0
+    while pos<cell.len() {
+        let c=std.text.scalar_at(cell,pos)
+        if c<32 || c>=127 && c<=159 {return true}
+        pos=pos+std.text.scalar_len(cell.byte(pos))
+    }
+    false
+}
+
+fn csv_row(mut out:std.bytes.Bytes,parts:[str]) {
+    for i in 0..parts.len() {
+        if i!=0 {out.push_byte(44)}
+        let s=parts[i]
+        let quote=s.contains(",") || s.contains("\"") || s.contains("\n")
+        if quote {out.push_byte(34)}
+        if formula_cell(s) {out.push_byte(39)}
+        if s.contains("\"") {out.push_str(s.replace("\"","\"\""))} else {out.push_str(s)}
+        if quote {out.push_byte(34)}
+    }
+    out.push_byte(10)
+}
+
+fn bit_value(yes:bool) -> str {if yes {"1"} else {"0"}}
+
+test "CSV protects spreadsheet formula cells and escapes delimiters" {
+    let result=std.bytes.Bytes.new()
+    csv_row(mut result,["=SUM(A1)"," @id","neutral","a,\"b\"","line\nline",""])
+    assert result.to_str()?=="'=SUM(A1),' @id,neutral,\"a,\"\"b\"\"\",\"'line\nline\",\n"
+}

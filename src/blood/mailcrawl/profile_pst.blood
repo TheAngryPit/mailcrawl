@@ -1,0 +1,19 @@
+namespace mailcrawl
+
+priv fn profile_pst_files(mut db:Connection,id:str) -> str needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let pk=sql(mut db,"SELECT m.msg_pk FROM messages m WHERE m.raw_sha256=? AND m.gmail_message_id GLOB 'pst:*' AND m.raw_form='record' AND m.raw_json->>'pst_record'=1 ORDER BY m.msg_pk LIMIT 1",[id.clone()])?
+    if pk=="" {return "[]"}
+    let raw=pst_restore(mut db,pk)?
+    require(sql(mut db,"SELECT json_type(?,'$.attachments')='array'",[raw.clone()])?=="1")?
+    require(sql(mut db,"SELECT (SELECT count(*) FROM attachments WHERE msg_pk=?2)=json_array_length(?1,'$.attachments') AND (SELECT count(*) FROM json_each(?1,'$.attachments') j JOIN attachments a ON a.msg_pk=?2 AND a.gmail_attachment_id='pst:'||json_extract(j.value,'$.id') AND a.size_bytes=json_extract(j.value,'$.size') AND a.file_sha256=json_extract(j.value,'$.sha256'))=json_array_length(?1,'$.attachments')",[raw.clone(),pk.clone()])?=="1")?
+    sql(mut db,"SELECT json_group_array(json_object('seq',j.key,'digest',a.file_sha256,'item',?2)) FROM json_each(?1,'$.attachments') j JOIN attachments a ON a.msg_pk=?3 AND a.gmail_attachment_id='pst:'||json_extract(j.value,'$.id') AND a.size_bytes=json_extract(j.value,'$.size') AND a.file_sha256=json_extract(j.value,'$.sha256')",[raw.clone(),id.clone(),pk.clone()])?
+}
+
+priv fn profile_pst_file(mut db:Connection,args:[str]) -> str needs {std.sys.Fs,std.os.Libc,SQLite,std.Unsafe,Publish} fails {std.sys.IoError,std.Malformed,SqlError} {
+    require(args.len()==7)?
+    let pk=sql(mut db,"SELECT m.msg_pk FROM messages m WHERE m.raw_sha256=? AND m.gmail_message_id GLOB 'pst:*' AND m.raw_form='record' AND m.raw_json->>'pst_record'=1 ORDER BY m.msg_pk LIMIT 1",[args[3].clone()])?
+    require(pk!="")?
+    let raw=pst_restore(mut db,pk)?
+    require(sql(mut db,"SELECT count(*) FROM json_each(?1,'$.attachments') j JOIN attachments a ON a.msg_pk=?4 AND a.gmail_attachment_id='pst:'||json_extract(j.value,'$.id') AND a.size_bytes=json_extract(j.value,'$.size') AND a.file_sha256=json_extract(j.value,'$.sha256') WHERE j.key=CAST(?2 AS INTEGER) AND CAST(j.key AS TEXT)=?2 AND a.file_sha256=?3",[raw.clone(),args[4].clone(),args[5].clone(),pk.clone()])?=="1")?
+    pst_materialize([args[0].clone(),"mcr2-file",args[2].clone(),args[3].clone(),args[4].clone(),args[5].clone(),pk,args[6].clone()])?
+}

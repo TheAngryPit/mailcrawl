@@ -1,0 +1,196 @@
+namespace mailcrawl
+
+@derive(std.Json)
+struct RuleLabel {id:str,name:str,key:str}
+
+struct RuleFacts {
+    labels:Vec<RuleLabel>=[],starred:bool=false,bin:bool=false,muted:bool=false,
+    protected:bool=false,denied:bool=false,read_list:bool=false,approved:bool=false,
+    count:u64=0,last_at:Option<i64>=.None,mine:bool=false,replied:bool=false,
+    address:str="",body:str="",subject:str="",recipient:str="",text:str="",
+    sender_id:Option<i64>=.None,known:bool=false,priority:Option<i64>=.None,
+    listish:bool=false,promotions:bool=false,updates:bool=false,drafts:bool=true,
+    blocked:bool=false,auto_submitted:bool=false,human_label:bool=false,automated_label:bool=false,
+    header_human:bool=false,human:bool=false,automated:bool=false,specific:bool=false,
+    machine:bool=false,newsletter:bool=false,transfer:bool=false,real_security:bool=false,
+    to_self:bool=false,known_tester:bool=false
+}
+
+fn has_phrase(text:str,phrase:str) -> bool needs {Unicode} {
+    if phrase=="" {return false}
+    let pos:u64=0
+    while pos<text.len() {
+        let start=std.text.find_from(text,phrase,pos) ?? return false
+        if (start==0 || !cue_word(text,char_before(text,start),false)) && !cue_word(text,start+phrase.len(),false) {return true}
+        pos=start+std.text.scalar_len(text.byte(start))
+    }
+    false
+}
+
+fn matches_phrase(cfg:RuleConfig,name:str,text:str) -> bool needs {Unicode} {
+    let .Some(phrases)=cfg.phrases.get_view_str(name) else {return false}
+    for i in 0..phrases.len() {if has_phrase(text,phrases[i]) {return true}}
+    false
+}
+
+priv fn file_count(cfg:RuleConfig,text:str) -> bool needs {Unicode} {
+    if !text.contains("files (") && !text.contains("arquivos (") {return false}
+    for item in cfg.files.captures_all(text) {
+        let (left,right)=item.group(0) ?? continue
+        if (left==0 || !cue_word(text,char_before(text,left),false)) && !cue_word(text,right,false) {return true}
+    }
+    false
+}
+
+priv fn machine_address(address:str,tokens:[str]) -> bool {
+    let at=address.find("@") ?? return false
+    let local=address[..at].clone()
+    let parts=std.text.split(local.replace("_",".").replace("+",".").replace("-","."),".")
+    for t in tokens {
+        if t==local || included(parts,t) || t.contains("-") && local.starts_with(append_suffix(t,"-")) {return true}
+    }
+    false
+}
+
+fn has_role(f:RuleFacts,cfg:RuleConfig,name:str) -> bool {
+    let .Some(k)=cfg.keys.get_view_str(name) else {return false}
+    for label in f.labels {if label.key==k {return true}}
+    false
+}
+
+priv fn recipient_kind(mut f:RuleFacts,cfg:RuleConfig) {
+    if !f.mine || f.recipient.trim()=="" {return}
+    let only=true
+    let any=false
+    for part in std.text.split(f.recipient,",") {
+        let address=first_address(cfg.scanner.address,part).email
+        let host=address.rfind("@") ?? continue
+        any=true
+        if included(cfg.testers,address) {f.known_tester=true}
+        if !included(cfg.owners,address) && !included(cfg.domains,address[host+1..]) {only=false}
+    }
+    f.to_self=only && any
+}
+
+fn finish_signals(mut f:RuleFacts,cfg:RuleConfig) needs {Unicode} {
+    let machine=!f.mine && machine_address(f.address,cfg.phrases.get_cloned_str("machine_local") ?? [])
+    let sender=!f.mine && machine_address(f.address,cfg.phrases.get_cloned_str("transfer_local") ?? [])
+    f.machine=machine || sender
+    f.newsletter=machine_address(f.address,["newsletter"])
+    f.automated=f.automated_label || sender
+    f.drafts=f.count>0 && f.drafts
+    let host=f.address.rfind("@") ?? f.address.len()
+    let mail=host<f.address.len() && f.address[host+1..].trim().starts_with("mail.")
+    f.text=std.text.join([f.subject.clone(),f.body.clone()],"\n")
+    f.transfer=sender || file_count(cfg,f.text) || matches_phrase(cfg,"transfer_notice",f.text) || matches_phrase(cfg,"stale_meeting",f.text)
+    f.human=!machine && !mail && !f.transfer && !f.automated_label && !f.promotions && !f.blocked && (f.human_label || f.header_human)
+    f.real_security=has_role(f,cfg,"account_security") && !f.listish && !f.promotions
+    f.protected=f.approved || has_role(f,cfg,"contract") || has_role(f,cfg,"invoice_receipt") || f.real_security || (has_role(f,cfg,"correspondence") && f.human)
+    for role in std.text.split_whitespace("newsletter job_alert notification invoice_receipt purchase_delivery account_security contract") {
+        if has_role(f,cfg,role) {f.specific=true;break}
+    }
+    recipient_kind(mut f,cfg)
+}
+
+priv fn header_signals(mut f:RuleFacts,raw:str) -> bool needs {Unicode} fails {std.Malformed} {
+    let values=std.json.decode<Vec<NamedHeader>>(raw) ?? fail std.Malformed {at:0}
+    let blocked=false
+    let bulk=false
+    let automatic=false
+    for row in values {
+        let name=lower(row.name)
+        if name=="list-unsubscribe" {f.listish=true;f.blocked=true;blocked=true}
+        else if name=="list-id" {f.listish=true}
+        else if name=="precedence" {
+            let v=std.text.lower(row.value.trim())
+            let is_bulk=has_phrase(v,"bulk")
+            bulk=is_bulk || has_phrase(v,"list")
+            if bulk {f.listish=true}
+            if is_bulk {f.blocked=true}
+        } else if name=="auto-submitted" {
+            let v=lower(row.value.trim())
+            automatic=v!="no"
+            if automatic && v!="" {f.auto_submitted=true}
+        }
+    }
+    !blocked && !bulk && !automatic
+}
+priv fn message_signals(mut f:RuleFacts,cfg:RuleConfig,taxonomy:Taxonomy,found:[RuleLabel],headers:str,external:bool)
+    needs {Unicode} fails {std.Malformed} {
+    let draft=false
+    let human=false
+    let automated=false
+    let hkey=cfg.keys.get_str("human") ?? fail std.Malformed {at:0}
+    let akey=cfg.keys.get_str("automated") ?? fail std.Malformed {at:0}
+    for l in found {
+        if l.id=="DRAFT" {draft=true}
+        if l.id=="STARRED" {f.starred=true}
+        if l.id=="SPAM" || l.id=="TRASH" {f.bin=true}
+        let keys=taxonomy.names.get_cloned_str(l.name) ?? [if l.key=="" && system_category(l.id) {l.id.clone()} else {l.key.clone()}]
+        for key in keys {
+            if l.id=="CATEGORY_PROMOTIONS" || key=="CATEGORY_PROMOTIONS" {f.promotions=true}
+            if l.id=="CATEGORY_UPDATES" || key=="CATEGORY_UPDATES" {f.updates=true}
+            if key==hkey {human=true}
+            if key==akey {automated=true}
+            if key!="" || l.id=="STARRED" || l.id=="SPAM" || l.id=="TRASH" {
+                f.labels.push(RuleLabel {id:l.id.clone(),name:l.name.clone(),key:key.clone()})
+            }
+        }
+    }
+    if !draft {f.drafts=false}
+    let header_person=header_signals(mut f,headers)?
+    if external {
+        f.human_label=f.human_label || human
+        f.automated_label=f.automated_label || automated
+        f.header_human=f.header_human || (header_person && !human && !automated)
+    }
+}
+
+fn message_signals_sql() -> str {
+    std.text.join([
+        "SELECT m.thread_pk,coalesce(m.internal_date,''),m.date_trusted,coalesce(m.from_hdr,''),m.is_from_me,coalesce(m.subject,''),coalesce(m.body_text,''),",
+        "coalesce(m.to_hdr,''),coalesce(s.address_norm,''),coalesce(m.sender_id,''),coalesce(sd.status,''),coalesce(sd.route,''),coalesce(sd.priority,''),",
+        "(SELECT json_group_array(json_object('name',h.name,'value',h.value)) FROM headers h WHERE h.msg_pk=m.msg_pk AND lower(h.name) IN ('list-unsubscribe','list-id','precedence','auto-submitted')),",
+        "(SELECT json_group_array(json_object('name',l.name,'id',l.gmail_label_id,'key',coalesce(l.catalogue_key,''))) FROM message_labels ml JOIN labels l ON l.account_id=ml.account_id AND l.gmail_label_id=ml.gmail_label_id WHERE ml.msg_pk=m.msg_pk AND l.gmail_label_id NOT LIKE 'pseudo:%'),CASE WHEN m.internal_date>=0 THEN coalesce(strftime('%Y-%m',m.internal_date,'unixepoch'),'') ELSE '' END ",
+        "FROM messages m LEFT JOIN senders s ON s.sender_id=m.sender_id LEFT JOIN sender_decisions sd ON sd.sender_id=m.sender_id ",
+        "WHERE m.thread_pk IN (SELECT CAST(value AS INTEGER) FROM json_each(?)) ORDER BY m.thread_pk,m.internal_date,m.msg_pk"
+    ],"")
+}
+
+struct RuleInput {row:DecisionRow,outbound:bool,muted:bool}
+struct Observations {signals:RuleFacts=RuleFacts {},time:TimeScan=TimeScan {},summary:ThreadSummary=ThreadSummary {},facts:TimeFacts=TimeFacts {}}
+
+fn signal_step(mut seen:Observations,cfg:RuleConfig,taxonomy:Taxonomy,q:mailcrawl.rows.Cursor,now:i64,outbound:bool,mut report:Breakdown)
+    needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed} {
+    let at=q.text(1)?
+    let stamp:Option<i64>=if at=="" {.None} else {.Some(std.num.parse_i64(at) ?? fail SqlError {code:20})}
+    let mine=q.text(4)?=="1"
+    let subject=std.text.lower(q.text(5)?)
+    let body=std.text.lower(q.text(6)?)
+    if report.mode!="stats" {observe_time(mut seen.time,cfg.scanner,now,stamp,q.text(2)?=="1",q.text(3)?,mine,subject,body)}
+    let labels=std.json.decode<Vec<RuleLabel>>(q.text(14)?) ?? fail std.Malformed {at:0}
+    let sender=q.text(9)?
+    if report.mode!="rules" {report_message(mut report,mut seen.summary,taxonomy,labels,q.text(15)?,sender,mine)}
+    if outbound && !mine && matches_phrase(cfg,"read_tracking",std.text.join([subject.clone(),body.clone()],"\n")) {return}
+    let external=!mine && sender!=""
+    if external {
+        seen.signals.sender_id=.Some(std.num.parse_i64(sender) ?? fail SqlError {code:20})
+        let status=q.text(10)?
+        let route=q.text(11)?
+        let prio=std.num.parse_i64(q.text(12)?) ?? -1
+        seen.signals.known=status!=""
+        seen.signals.denied=status=="denied"
+        seen.signals.read_list=route=="read"
+        seen.signals.approved=status=="approved" && route=="imbox"
+        seen.signals.priority=if prio>=0 && prio<=3 {.Some(prio)} else {.None}
+    }
+    seen.signals.address=std.text.lower(q.text(8)?.trim())
+    seen.signals.count=seen.signals.count+1
+    seen.signals.last_at=stamp
+    seen.signals.mine=mine
+    seen.signals.replied=seen.signals.replied || mine
+    seen.signals.subject=move subject
+    seen.signals.body=move body
+    seen.signals.recipient=q.text(7)?
+    message_signals(mut seen.signals,cfg,taxonomy,labels,q.text(13)?,external)?
+}

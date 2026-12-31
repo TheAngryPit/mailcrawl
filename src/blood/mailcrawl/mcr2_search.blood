@@ -1,0 +1,169 @@
+namespace mailcrawl
+
+priv fn mcr2_catalog(mut db:Connection) needs {SQLite} fails {SqlError} {
+    batch(mut db,"CREATE INDEX IF NOT EXISTS origins_by_item ON origins(item,source); CREATE TABLE IF NOT EXISTS docs(rowid INTEGER PRIMARY KEY,item TEXT UNIQUE NOT NULL REFERENCES items(id),subject TEXT NOT NULL,sender TEXT NOT NULL,body TEXT,checksum TEXT NOT NULL); CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(subject,sender,body,content=''); CREATE TABLE IF NOT EXISTS pst_files(item TEXT NOT NULL REFERENCES items(id),seq INTEGER NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(item,seq)) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS unavailable ON docs(checksum) WHERE checksum='';")?
+}
+
+priv fn mcr2_checksum(id:str,t:Mcr2Text) -> str {
+    let fields:Vec<str>=[id.clone(),t.subject.clone(),t.sender.clone(),t.body.clone()]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(fields)))
+}
+
+priv fn mcr2_body_limit() -> u64 {2*262144}
+
+priv fn mcr2_defer_body(kind:str,size:u64) -> bool {
+    kind=="record" && size<=mcr2_body_limit()
+}
+
+priv fn mcr2_project(mut db:Connection,id:str,kind:str,data:[u8]) needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed} {
+    if kind=="attachment" || sql(mut db,"SELECT 1 FROM docs WHERE item=?",[id.clone()])?=="1" {return}
+    let parsed:Option<Mcr2Text>=try mcr2_text(kind,data)
+    let .Some(t)=move parsed else {
+        exec(mut db,"INSERT INTO docs(item,subject,sender,body,checksum) VALUES(?,'','','','')",[id.clone()])?
+        return
+    }
+    let check=mcr2_checksum(id,t)
+    if mcr2_defer_body(kind,data.len()) {
+        exec(mut db,"INSERT INTO docs(item,subject,sender,checksum) VALUES(?,?,?,?)",[id.clone(),t.subject.clone(),t.sender.clone(),move check])?
+    } else {
+        exec(mut db,"INSERT INTO docs(item,subject,sender,body,checksum) VALUES(?,?,?,?,?)",[id.clone(),t.subject.clone(),t.sender.clone(),t.body.clone(),move check])?
+    }
+    exec(mut db,"INSERT INTO docs_fts(rowid,subject,sender,body) VALUES(last_insert_rowid(),?,?,?)",[t.subject.clone(),t.sender.clone(),t.body.clone()])?
+    if kind=="record" {
+        exec(mut db,"INSERT INTO pst_files SELECT ?,j.key,json_extract(j.value,'$.sha256') FROM json_each(?,'$.attachments') j WHERE j.type='object' AND length(json_extract(j.value,'$.sha256'))=64",[id.clone(),std.text.from_utf8_slice(data)?])?
+    }
+}
+
+priv fn mcr2_search(mut db:Connection,q:str) -> str needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    require(q.len()>0 && q.len()<=1024)?
+    let term=quote_query(q)
+    require(term!="")?
+    sql(mut db,"SELECT json_object('untrusted',json('true'),'unavailable',(SELECT count(*) FROM docs WHERE checksum=''),'hits',json_group_array(json_object('item',item,'subject',subject,'sender',sender))) FROM (SELECT d.item,substr(d.subject,1,512) subject,substr(d.sender,1,512) sender FROM (SELECT rowid,rank AS score FROM docs_fts WHERE docs_fts MATCH ? ORDER BY rank,rowid LIMIT 50) top JOIN docs d ON d.rowid=top.rowid ORDER BY top.score,top.rowid)",[term.clone()])?
+}
+
+priv fn mcr2_checked_text(mut db:Connection,id:str) -> Mcr2Text needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed,std.sys.IoError} {
+    let row=query(mut db,"SELECT json_object('subject',subject,'sender',sender,'body',body,'checksum',checksum) FROM docs WHERE item=?",[id.clone()])?
+    require(row.len()==1)?
+    let v=json_value(row[0])?
+    let check=json_text(v,"checksum")
+    require(check!="")?
+    let body=if json_part(v,"body") is .Null {
+        let data=mcr2_buffer(mut db,id)?
+        let projected=mcr2_text("record",data.view_of())?
+        projected.body.clone()
+    } else {json_text(v,"body")}
+    let t=Mcr2Text {subject:json_text(v,"subject"),sender:json_text(v,"sender"),body:move body}
+    require(check==mcr2_checksum(id,t))?
+    move t
+}
+
+priv fn mcr2_show(mut db:Connection,id:str) -> str needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed,std.sys.IoError} {
+    let t=mcr2_checked_text(mut db,id)?
+    let parts=mcr2_list(mut db,id)?
+    let files=sql(mut db,"SELECT json_group_array(json_object('seq',f.seq,'digest',f.digest,'item',i.id)) FROM pst_files f LEFT JOIN items i ON i.id=f.digest WHERE f.item=?",[id.clone()])?
+    std.text.join(["{\"untrusted\":true,\"item\":",std.json.encode(id),",\"subject\":",std.json.encode(t.subject),",\"sender\":",std.json.encode(t.sender),",\"body\":",std.json.encode(t.body),",\"attachments\":",move parts,",\"pst_files\":",move files,"}"],"")
+}
+
+layer Mcr2Output.Index(buffer:std.sync.Mutex<std.bytes.Bytes>):Mcr2Output {
+    fn emit(data:[u8]) fails {std.sys.IoError} {
+        buffer.with {mut b=>b.push_bytes(data)}
+    }
+}
+
+priv fn mcr2_capture(mut db:Connection,id:str,buffer:std.sync.Mutex<std.bytes.Bytes>) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,std.sys.IoError} {
+    provide {Mcr2Output.Index(buffer)} {let _=mcr2_replay(mut db,id)?}
+}
+
+priv fn mcr2_buffer(mut db:Connection,id:str) -> std.bytes.Bytes needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,std.sys.IoError} {
+    let buffer=std.sync.Mutex.new<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer {let _=std.sync.Mutex.into_inner(move buffer)}
+    mcr2_capture(mut db,id,buffer)?
+    buffer.with {mut b=>std.mem.replace<std.bytes.Bytes>(mut b,std.bytes.Bytes.new())}
+}
+
+priv fn mcr2_backfill(mut db:Connection) -> str needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed,std.sys.IoError} {
+    let missing=query(mut db,"SELECT min(source)||'/'||o.item FROM origins o LEFT JOIN docs d ON d.item=o.item WHERE d.item IS NULL AND (source GLOB 'mime:*' OR source GLOB 'pst:*') GROUP BY o.item",[])?
+    for row in missing {
+        let id=row[row.len()-64..]
+        let kind=if row.starts_with("pst:") {"record"} else {"mime"}
+        let data=mcr2_buffer(mut db,id)?
+        mcr2_project(mut db,id,kind,data.view_of())?
+    }
+    sql(mut db,"SELECT json_object('messages',count(*),'unavailable',count(*) FILTER(WHERE checksum='')) FROM docs",[])?
+}
+
+test "MCR2 searches and reads without loading attachment frames" {
+    provide {Unicode,SQLite,std.Unsafe} {
+        let db=connect(":memory:",true,5000)?
+        defer close(move db)
+        mcr2_schema(mut db)?
+        mcr2_catalog(mut db)?
+        let raw="Subject: Orchard\r\nFrom: a@example.com\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\nContent-Type: text/plain\r\n\r\nApricot\r\n--X\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment\r\n\r\nYWJj\r\n--X--\r\n"
+        let id=mcr2_put(mut db,"mime:0","mime",raw)?
+        mcr2_project(mut db,id,"mime",raw)?
+        mcr2_project(mut db,id,"mime",raw)?
+        exec(mut db,"DELETE FROM chunks",[])?
+        assert mcr2_search(mut db,"apricot")?.contains(id)
+        assert !mcr2_search(mut db,"YWJj")?.contains(id)
+        let card=mcr2_show(mut db,id)?
+        assert card.contains("Apricot") && card.contains("Orchard") && card.contains("blocks")
+        exec(mut db,"UPDATE docs SET body='altered'",[])?
+        let bad:Option<str>=try mcr2_show(mut db,id)
+        assert bad is .None
+    }
+}
+
+priv fn mcr2_open(mut db:Connection,q:str) -> str needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed,std.sys.IoError} {
+    let result=mcr2_search(mut db,q)?
+    let v=json_value(result)?
+    let .List {items}=json_part(v,"hits") else {fail std.Malformed {at:0}}
+    if items.len()!=1 || json_integer(v,"unavailable",-1)!=0 {return move result}
+    let id=json_text(items.get(0),"item")
+    mcr2_show(mut db,id)?
+}
+
+test "MCR2 opens only an unambiguous search with complete coverage" {
+    provide {Unicode,SQLite,std.Unsafe} {
+        let db=connect(":memory:",true,5000)?
+        defer close(move db)
+        mcr2_schema(mut db)?
+        mcr2_catalog(mut db)?
+        for raw in ["Subject: Needle\n\nApricot","Subject: Needle\n\nOrchard"] {
+            let id=std.enc.hex_32(std.crypto.sha256(raw))
+            exec(mut db,"INSERT INTO items VALUES(?,?)",[id.clone(),dec(raw.len())])?
+            mcr2_project(mut db,id,"mime",raw)?
+        }
+        assert mcr2_open(mut db,"Apricot")?.contains("\"body\"")
+        assert !mcr2_open(mut db,"Needle")?.contains("\"body\"")
+        assert !mcr2_open(mut db,"absent")?.contains("\"body\"")
+        exec(mut db,"UPDATE docs SET checksum='' WHERE body='Orchard'",[])?
+        assert !mcr2_open(mut db,"Apricot")?.contains("\"body\"")
+    }
+}
+
+test "MCR2 searches PST without a duplicate body and verifies one record" {
+    provide {Unicode,SQLite,std.Unsafe} {
+        let db=connect(":memory:",true,5000)?
+        defer close(move db)
+        mcr2_schema(mut db)?
+        mcr2_catalog(mut db)?
+        let raw="{\"subject\":\"Orchard\",\"body\":\"Apricot\"}"
+        let id=mcr2_put(mut db,"pst:1","record",raw)?
+        mcr2_project(mut db,id,"record",raw)?
+        assert sql(mut db,"SELECT count(*) FROM docs WHERE body IS NULL",[])?=="1"
+        assert mcr2_open(mut db,"apricot")?.contains("Apricot")
+        exec(mut db,"DELETE FROM chunks",[])?
+        assert mcr2_search(mut db,"apricot")?.contains(id)
+        let bad:Option<str>=try mcr2_show(mut db,id)
+        assert bad is .None
+    }
+}
+
+test "MCR2 defers at most two blocks of PST record bytes" {
+    assert mcr2_defer_body("record",524288)
+    assert !mcr2_defer_body("record",524289)
+    verify.property(seed: 4484, trials: 1024) { mut t =>
+        let size=t.bytes(1024).len()*1023
+        !mcr2_defer_body("mime",size) && mcr2_defer_body("record",size)==((size+262143)/262144<=2)
+    }
+}

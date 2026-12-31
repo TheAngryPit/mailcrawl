@@ -1,0 +1,39 @@
+namespace mailcrawl
+
+fn raw_name(home:str,account:str,path:str) -> str {
+    let dir=join_path(home,append_suffix(account,".raw/"))
+    if !path.starts_with(dir) || !path.ends_with(".eml") || path.len()!=dir.len()+68 {return ""}
+    for i in dir.len()..dir.len()+64 {
+        let c=path.byte(i)
+        if !(c>=48 && c<=57 || c>=97 && c<=102) {return ""}
+    }
+    path[dir.len()..dir.len()+64].clone()
+}
+
+fn content_owned(path:str,hash:str,limit:u64) -> bool needs {std.os.Libc,std.sys.Fs} {
+    let folder=folder_of(path) ?? return false
+    if (std.sys.Fs.resolve(folder) ?? "")!=folder {return false}
+    let meta=private_item(path,.File) ?? return false
+    if meta.len>limit {return false}
+    let contents=std.sys.Fs.read_regular_bounded_nofollow(path,meta.len) ?? return false
+    hash==std.enc.hex_32(std.crypto.sha256(contents))
+}
+
+fn retire_raw(mut db:Connection,home:str,stale:[str]) needs {SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} {
+    if stale.len()==0 {return}
+    let seen=std.Map.new<str,bool>()
+    for path in stale {
+        let hash=raw_name(home,db.account,path)
+        if hash=="" || seen.contains_str(path) {continue}
+        seen.insert(path.clone(),true)
+        if !content_owned(path,hash,67108864) {continue}
+        let possible=query(mut db,"SELECT raw_path FROM messages WHERE substr(raw_path,-68)=? COLLATE NOCASE",[append_suffix(hash,".eml")]) ?? continue
+        let live=false
+        for other in possible {
+            if other==path {live=true;break}
+            let resolved=std.sys.Fs.resolve(other) ?? ""
+            if resolved=="" || resolved==path {live=true;break}
+        }
+        if !live {unlink_owned(path)}
+    }
+}

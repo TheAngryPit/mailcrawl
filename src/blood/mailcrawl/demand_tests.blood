@@ -1,0 +1,63 @@
+namespace mailcrawl
+test "local engine binds version and rejects ambiguous or empty vectors" {
+ let m=ModelPaths {mlx:"",gemma:"",api_model:"test-v1",api_port:11000}
+ let identity=engine_identity("api",m,2048,false)?
+ assert identity!=index_identity("mlx",2048,false)
+ assert identity!=engine_identity("api",m,1024,false)?
+ for raw in ["{}","{\"model\":\"test-v1\",\"data\":[{\"index\":0,\"embedding\":[1]}]}"] {
+  let rejected=try {let _=engine_response(raw,"test-v1",768)?;false} catch {Failure {..}=>true}
+  assert rejected
+ }
+ verify.property(seed: 5961,trials: 64) {mut t=>
+  let bad=ModelPaths {mlx:"",gemma:"",api_model:"test-v1",api_port:t.bytes(128).len()}
+  try {let _=engine_identity("api",bad,2048,false)?;false} catch {Failure {..}=>true}
+ }
+}
+
+test "native length mapping preserves equal length order" {
+ verify.property(seed:6301,trials:64) {mut t=>
+  let bytes=t.bytes(32)
+  let lengths=Vec<u64>.new()
+  for b in bytes {lengths.push(b.to_u64()%8+1)}
+  let order=inference.length_order(lengths.view_of())
+  if order.len()!=lengths.len() {return false}
+  for i in 1..order.len() {
+   let a=order[i-1]
+   let b=order[i]
+   if lengths[a]>lengths[b] || (lengths[a]==lengths[b] && a>=b) {return false}
+  }
+  true
+ }
+}
+
+test "API dimensions bind the index without changing the legacy identity" {
+ let m=ModelPaths {mlx:"",gemma:"",api_model:"test-v1",api_port:11000}
+ let old=engine_identity("api",m,2048,false)?
+ assert old=="local-text-api-v1/11000/\"test-v1\"/max_tokens=2048"
+ verify.property(seed:8212,trials:64) {mut t=>
+  let n=t.pick(4096)+1
+  let other=ModelPaths {mlx:"",gemma:"",api_model:"test-v1",api_port:11000,api_dim:n}
+  let key=engine_identity("api",other,2048,false) ?? return false
+  (key==old)==(n==768)
+ }
+ let body="{\"model\":\"test-v1\",\"data\":[{\"index\":0,\"embedding\":[3,4]}]}"
+ let row=engine_response(body,"test-v1",2)?
+ assert row.len()==2 && row[0]==0.6 && row[1]==0.8
+ assert (try engine_response(body,"test-v1",3)) is .Err(_)
+}
+
+test "explicit dimension rebuild rolls back the prior vector table on failure" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  semantic_prepare_dim(mut db,"two",false,2)?
+  exec(mut db,"INSERT INTO vec_search(embedding,thread_pk,prefix,dim) VALUES('[1,0]',1,'',2)",[])?
+  assert try {semantic_prepare_dim(mut db,"three",false,3)?;false} catch {Failure {..}=>true,_=>?}
+  exec(mut db,"BEGIN IMMEDIATE",[])?
+  semantic_prepare_dim(mut db,"three",true,3)?
+  exec(mut db,"INSERT INTO vec_search(embedding,thread_pk,prefix,dim) VALUES('[1,0,0]',1,'',3)",[])?
+  rollback(mut db)
+  assert sql(mut db,"SELECT length(embedding) FROM vec_search",[])?=="8"
+  assert sql(mut db,"SELECT fingerprint FROM blood_vector_identity",[])?=="two"
+ }
+}

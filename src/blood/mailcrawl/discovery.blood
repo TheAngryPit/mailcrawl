@@ -1,0 +1,172 @@
+namespace mailcrawl
+
+struct Window {
+    start:u64=0,until:u64=0,floor:u64=0,previous:str=""
+}
+
+struct PageWalk {
+    threads:Vec<str>=[],next:str="",ids:std.Map<str,bool>,tokens:std.Map<str,bool>,pages:std.Map<str,bool>
+}
+
+fn new_walk() -> PageWalk {
+    PageWalk {ids:std.Map.new<str,bool>(),tokens:std.Map.new<str,bool>(),pages:std.Map.new<str,bool>()}
+}
+
+fn gmail_id(s:str) -> bool {
+    if s=="" || s.len()>32 {return false}
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if !(c>=48 && c<=57 || c>=97 && c<=102) {return false}
+    }
+    true
+}
+
+fn search_input(w:Window,token:str) -> str {
+    let v="{\"pageSize\":50,\"view\":\"THREAD_VIEW_IDS_ONLY\""
+    if w.start>0 {
+        v.push(",\"query\":\"after:")
+        v.push(dec(w.start-1))
+        v.push(" before:")
+        v.push(dec(w.until))
+        v.push(" -in:drafts -in:chats -in:spam -in:trash\"")
+    }
+    if token!="" {v.push(",\"pageToken\":");v.push(std.json.encode(token))}
+    v.push("}")
+    v
+}
+
+fn list_ids(v:std.json.Value,key:str) -> Vec<str> fails {Failure} {
+    let ids=Vec.new<str>()
+    if !has_field(v,key) {return move ids}
+    let .List {items}=json_part(v,key) else {fail unsupported()}
+    for i in 0..items.len() {
+        let id=json_text(items.get(i),"id")
+        if id=="" {fail unsupported()}
+        ids.push(move id)
+    }
+    move ids
+}
+
+fn add_page(mut walk:PageWalk,v:std.json.Value,strict:bool) -> bool fails {Failure} {
+    if !json_fields(v,"threads nextPageToken resultCountEstimate omittedContent") {fail unsupported()}
+    if strict && truth(json_part(v,"omittedContent")) {fail unsupported()}
+    if !truth(v) {walk.next="";return false}
+    let ids=list_ids(v,"threads")?
+    let candidate=json_part(v,"nextPageToken")
+    let token=candidate.as_str() ?? ""
+    if !(candidate is .Null) && !(candidate is .Str {..}) || strict && has_field(v,"nextPageToken") && token=="" {fail unsupported()}
+    if strict {
+        if ids.is_empty() && token=="" && (!has_field(v,"threads") || truth(json_part(v,"resultCountEstimate"))) {fail unsupported()}
+        let page=std.json.encode(ids)
+        if !ids.is_empty() && walk.pages.contains_str(page) || token!="" && walk.tokens.contains_str(token) {fail unsupported()}
+        walk.pages.insert(move page,true)
+    } else if token!="" && walk.tokens.contains_str(token) {token=""}
+    if token!="" {walk.tokens.insert(token.clone(),true)}
+    for id in ids {
+        if strict && !gmail_id(id) {fail unsupported()}
+        if !walk.ids.contains_str(id) {
+            walk.threads.push(id.clone())
+            walk.ids.insert(id.clone(),true)
+        }
+    }
+    walk.next=move token
+    walk.next!=""
+}
+
+fn gmail_strings(v:std.json.Value,key:str,required:bool,nonempty:bool) -> Vec<str> fails {Failure} {
+    let result=Vec.new<str>()
+    if !required && !has_field(v,key) {return move result}
+    let .List {items}=json_part(v,key) else {fail unsupported()}
+    for i in 0..items.len() {
+        let .Str {value}=items.get(i) else {fail unsupported()}
+        if nonempty && value=="" {fail unsupported()}
+        result.push(value.clone())
+    }
+    move result
+}
+
+fn excluded_labels(labels:[str]) -> bool {
+    for label in labels {
+        if contains_word("DRAFT TRASH SPAM CHAT",label) {return true}
+    }
+    false
+}
+
+fn gmail_stamp(v:std.json.Value,strict:bool) -> u64 fails {Failure} {
+    let text=v.as_str() ?? ""
+    if text=="" {
+        if strict {return v.as_u64() ?? fail unsupported()}
+        fail unsupported()
+    }
+    if strict && text.len()>16 {fail unsupported()}
+    for i in 0..text.len() {if text.byte(i)<48 || text.byte(i)>57 {fail unsupported()}}
+    std.num.parse_u64(text) ?? fail unsupported()
+}
+
+fn thread_selection(v:std.json.Value,tid:str,w:Window) -> Vec<str> fails {Failure} {
+    if json_text(v,"id")!=tid {fail unsupported()}
+    if w.start==0 {return list_ids(v,"messages")?}
+    if !gmail_id(tid) || truth(json_part(v,"omittedContent")) || has_field(v,"nextPageToken") {fail unsupported()}
+    let .List {items}=json_part(v,"messages") else {fail unsupported()}
+    let count=json_part(v,"messageCount").as_u64() ?? fail unsupported()
+    if count==0 || count!=items.len() {fail unsupported()}
+    let seen=std.Map.new<str,bool>()
+    let selected=Vec.new<str>()
+    for i in 0..count {
+        let row=items.get(i)
+        let id=json_text(row,"id")
+        if !gmail_id(id) || seen.contains_str(id) || truth(json_part(row,"omittedContent")) || json_text(row,"threadId")!=tid {fail unsupported()}
+        seen.insert(id.clone(),true)
+        let labels=gmail_strings(row,"labelIds",true,true)?
+        let stamp=gmail_stamp(json_part(row,"internalDate"),true)?
+        if stamp==0 || stamp>=10000000000000000 {fail unsupported()}
+        if stamp/1000>=w.start && stamp/1000<w.until && !excluded_labels(labels) {selected.push(move id)}
+    }
+    move selected
+}
+
+struct Selected { mids:Vec<str>=[],threads:u64=0,owners:std.Map<str,str> }
+
+fn discover(window:Window,limit:u64) -> Selected needs {GmailInbox} fails {Failure,std.Malformed} {
+    let selected=Selected {owners:std.Map.new<str,str>()}
+    if GmailInbox.rest() {
+        let args=std.text.join(["{\"path\":{\"userId\":\"me\"},\"query\":{\"maxResults\":",dec(limit),"}}"],"")
+        let page=GmailInbox.read(.RestList,args)?
+        if !json_fields(page,"messages nextPageToken resultSizeEstimate") {fail unsupported()}
+        let ids=list_ids(page,"messages")?
+        for id in ids {
+            if selected.mids.len()>=limit {break}
+            selected.mids.push(id.clone())
+        }
+        return move selected
+    }
+    let strict=window.start!=0
+    let walk=new_walk()
+    let processed:u64=0
+    for page in 0..100 {
+        let args=search_input(window,walk.next)
+        let values=GmailInbox.read(.Search,args)?
+        let more=add_page(mut walk,values,strict)?
+        if strict && more && page==99 {fail unsupported()}
+        if strict && more {continue}
+        while processed<walk.threads.len() {
+            let tid=walk.threads[processed]
+            let input=std.text.join(["{\"threadId\":",std.json.encode(tid),",\"messageFormat\":\"METADATA_ONLY\"}"],"")
+            let meta=GmailInbox.read(.Metadata,input)?
+            let ids=thread_selection(meta,tid,window)?
+            processed=processed+1
+            selected.threads=processed
+            for id in ids {
+                if selected.owners.contains_str(id) {
+                    if strict {fail unsupported()}
+                    continue
+                }
+                selected.mids.push(id.clone())
+                selected.owners.insert(id.clone(),tid.clone())
+                if !strict && selected.mids.len()>=limit {return move selected}
+            }
+        }
+        if !more {break}
+    }
+    move selected
+}

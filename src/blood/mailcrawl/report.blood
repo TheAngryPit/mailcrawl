@@ -1,0 +1,210 @@
+namespace mailcrawl
+
+struct ExportDecision {tid:str,rule:str,line:Vec<str>}
+struct ThreadSummary {labels:Vec<str>=[],categories:Vec<str>=[],overrides:Vec<str>=[],month:str="",sender:str=""}
+
+struct Breakdown {
+    mode:str,advice:bool=false,export:bool=false,override:bool=false,
+    labels:std.Map<str,u64>,categories:std.Map<str,u64>,months:std.Map<str,u64>,senders:std.Map<str,u64>,
+    rules:std.Map<str,u64>,states:std.Map<str,u64>,over_messages:std.Map<str,u64>,over_threads:std.Map<str,u64>,
+    grouped:std.Map<str,std.Map<str,u64>>,records:Vec<ExportDecision>=[],
+    messages:u64=0,threads:u64=0,rule0:u64=0,fallthrough:u64=0,forgotten:u64=0,opportunity:u64=0,uncategorized:u64=0
+}
+
+fn new_report(mode:str,taxonomy:Taxonomy) -> Breakdown {
+    let b=Breakdown {
+        mode:mode.clone(),override:taxonomy.loaded,
+        labels:std.Map.new<str,u64>(),categories:std.Map.new<str,u64>(),months:std.Map.new<str,u64>(),
+        senders:std.Map.new<str,u64>(),rules:std.Map.new<str,u64>(),states:std.Map.new<str,u64>(),
+        over_messages:std.Map.new<str,u64>(),over_threads:std.Map.new<str,u64>(),grouped:std.Map.new<str,std.Map<str,u64>>()
+    }
+    for name in std.text.split_whitespace(system_categories()) {b.categories.insert(name.clone(),0)}
+    for names in taxonomy.names.keys_view() {
+        for name in taxonomy.names.get_cloned_str(names) ?? [] {
+            b.categories.insert(name.clone(),0)
+            b.over_messages.insert(name.clone(),0)
+            b.over_threads.insert(name.clone(),0)
+        }
+    }
+    move b
+}
+
+fn count_one(mut counts:std.Map<str,u64>,name:str) {
+    let n=counts.get_str(name) ?? 0
+    counts.insert(name.clone(),n+1)
+}
+
+fn count_fields(counts:std.Map<str,u64>) -> std.json.Value {
+    let out=std.json.object()
+    for key in counts.keys_view() {out.push(key.clone(),std.json.Value.from_u64(counts.get_str(key) ?? 0))}
+    out.finish()
+}
+
+priv fn add_distinct(mut items:Vec<str>,key:str) {
+    if !included(items,key) {items.push(key.clone())}
+}
+
+fn report_message(mut report:Breakdown,mut summary:ThreadSummary,taxonomy:Taxonomy,labels:[RuleLabel],month:str,sender:str,mine:bool) {
+    report.messages=report.messages+1
+    let preview=report.mode=="dry-run"
+    let raw=Vec.new<str>()
+    let mapped=Vec.new<str>()
+    let tabbed=false
+    for label in labels {
+        let key=if label.key=="" && system_category(label.id) {label.id.clone()} else {label.key.clone()}
+        if report.categories.contains_str(key) {add_distinct(mut raw,key)}
+        if contains_word("CATEGORY_PERSONAL CATEGORY_SOCIAL CATEGORY_PROMOTIONS CATEGORY_UPDATES CATEGORY_FORUMS",key) {tabbed=true}
+        if !preview {continue}
+        add_distinct(mut summary.labels,label.name)
+        if taxonomy.names.contains_str(label.name) {
+            for name in taxonomy.names.get_cloned_str(label.name) ?? [] {
+                add_distinct(mut mapped,name)
+                add_distinct(mut summary.overrides,name)
+                add_distinct(mut summary.categories,name)
+            }
+        } else if report.categories.contains_str(key) {add_distinct(mut summary.categories,key)}
+    }
+    for key in raw {count_one(mut report.categories,key)}
+    for name in mapped {count_one(mut report.over_messages,name)}
+    if !tabbed {report.uncategorized=report.uncategorized+1}
+    if preview {
+        if month!="" {summary.month=month.clone()}
+        if sender!="" && !mine {summary.sender=sender.clone()}
+    } else if month!="" {count_one(mut report.months,month)}
+}
+
+fn report_thread(mut r:Breakdown,mut summary:ThreadSummary,row:DecisionRow,d:Decision,facts:TimeFacts) {
+    r.threads=r.threads+1
+    if d.rule_id=="0" && d.next_state=="needs_review" {r.rule0=r.rule0+1}
+    if d.rule_id=="else" {r.fallthrough=r.fallthrough+1}
+    if r.mode=="stats" {
+        let kind=revive_kind(row.current)
+        if kind=="forgotten" {r.forgotten=r.forgotten+1}
+        if kind=="opportunity" {r.opportunity=r.opportunity+1}
+        return
+    }
+    let state=if d.next_state=="needs_review" && d.rule_id=="0" {"needs_review_rule0"}
+        else if d.next_state=="needs_review" && d.rule_id=="else" {"needs_review_else"} else {d.next_state.clone()}
+    count_one(mut r.states,state)
+    count_one(mut r.rules,d.rule_id)
+    if summary.sender!="" {count_one(mut r.senders,summary.sender)}
+    if summary.month!="" {count_one(mut r.months,summary.month)}
+    for name in summary.labels {count_one(mut r.labels,name)}
+    for key in summary.overrides {count_one(mut r.over_threads,key)}
+    for key in summary.categories {
+        let counts=r.grouped.get_str(key) ?? std.Map.new<str,u64>()
+        count_one(mut counts,d.rule_id)
+        r.grouped.insert(key.clone(),move counts)
+    }
+    if r.export {
+        std.sort.sort_by_key(mut summary.overrides) {key=>key.clone()}
+        let suggest=r.advice && d.rule_id=="else"
+        r.records.push(ExportDecision {tid:row.tid.clone(),rule:d.rule_id.clone(),line:[
+            row.tid.clone(),d.rule_id.clone(),d.lane.clone(),std.text.join(summary.overrides,"|"),
+            if suggest {"5"} else {""},if suggest {"imbox"} else {""},if suggest {"0.00"} else {""},
+            d.next_state.clone(),facts.last_human.clone(),optional_number(facts.age_days),
+            bit_value(facts.date_trusted),bit_value(facts.past_deadline),std.text.join(time_reasons(d),"|")
+        ]})
+    }
+}
+priv fn inactive_rules(r:Breakdown) -> Vec<str> {
+    let absent=Vec.new<str>()
+    let news=r.categories.contains_str("newsletter")
+    if !r.categories.contains_str("automated") || !(news || r.categories.contains_str("job_alert") || r.categories.contains_str("notification")) {absent.push("2")}
+    if !news {absent.push("2-read")}
+    if !r.categories.contains_str("invoice_receipt") && !r.categories.contains_str("purchase_delivery") {absent.push("3")}
+    if !r.categories.contains_str("account_security") {absent.push("4")}
+    move absent
+}
+
+priv fn count_json(r:Breakdown,missing:Vec<str>,senders:u64,exported:u64) -> str fails {std.Malformed} {
+    let doc=std.json.object()
+    doc.push("ok",.Bool {value:true})
+    doc.push("by_category",count_fields(r.categories))
+    doc.push("by_month",count_fields(r.months))
+    doc.push("missing_labels",json_value(std.json.encode(missing))?)
+    doc.push("taxonomy_warnings",std.json.Value.from_u64(missing.len()))
+    if r.mode=="stats" {
+        doc.push("messages",std.json.Value.from_u64(r.messages))
+        doc.push("threads",std.json.Value.from_u64(r.threads))
+        doc.push("senders",std.json.Value.from_u64(senders))
+        doc.push("needs_review_rule0",std.json.Value.from_u64(r.rule0))
+        doc.push("needs_review_else",std.json.Value.from_u64(r.fallthrough))
+        doc.push("revive_forgotten",std.json.Value.from_u64(r.forgotten))
+        doc.push("revive_opportunity",std.json.Value.from_u64(r.opportunity))
+        doc.push("uncategorized",std.json.Value.from_u64(r.uncategorized))
+    } else {
+        doc.push("by_label",count_fields(r.labels))
+        doc.push("by_rule",count_fields(r.rules))
+        doc.push("by_state",count_fields(r.states))
+        doc.push("by_sender",count_fields(r.senders))
+        doc.push("undecided",std.json.Value.from_u64(r.fallthrough))
+        let inactive=inactive_rules(r)
+        doc.push("inactive_rules",json_value(std.json.encode(inactive))?)
+        let custom=false
+        for key in r.categories.keys_view() {if !system_category(key) {custom=true;break}}
+        doc.push("inactive_reason",if inactive.is_empty() {std.json.Value.Null} else {jtext(if custom {"schema"} else {"gmail_default"})})
+        let decisions=std.json.object()
+        for key in r.grouped.keys_view() {
+            let values=r.grouped.get_str(key) ?? fail std.Malformed {at:0}
+            decisions.push(key.clone(),count_fields(values))
+        }
+        doc.push("decisions_by_category",decisions.finish())
+        if r.advice {
+            let advice=std.json.object()
+            advice.push("applied",.Bool {value:false})
+            advice.push("else_threads",std.json.Value.from_u64(r.fallthrough))
+            advice.push("model",jtext("por definir"))
+            doc.push("advice",advice.finish())
+        }
+        if r.override {
+            let matched=std.json.object()
+            for name in r.over_messages.keys_view() {
+                let hits=std.json.object()
+                hits.push("messages",std.json.Value.from_u64(r.over_messages.get_str(name) ?? 0))
+                hits.push("threads",std.json.Value.from_u64(r.over_threads.get_str(name) ?? 0))
+                matched.push(name.clone(),hits.finish())
+            }
+            doc.push("override_matches",matched.finish())
+        }
+        if r.export {doc.push("exported",std.json.Value.from_u64(exported))}
+    }
+    doc.finish().encode()
+}
+priv fn export_decisions(records:[ExportDecision],path:str,sample:u64,seed:i64) -> u64
+    needs {Publish,std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed} {
+    let chosen=selected_rows(records,sample,seed)
+    let out=std.bytes.Bytes.new()
+    out.push_str("gmail_thread_id,rule,lane,override_match,suggested_rule,suggested_lane,suggested_confidence,state,last_human,age_days,date_trusted,past_deadline,reason\n")
+    for n in chosen {csv_row(mut out,records[n].line)}
+    write_private(path,out.view_of(),true)?
+    chosen.len()
+}
+
+fn counted(mut db:Connection,a:Args) -> str needs {SQLite,std.Unsafe,Unicode,Publish,std.sys.Fs,std.os.Libc}
+    fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    let preview=a.cmd=="dry-run"
+    let now=if preview {decision_time(mut db,a)?} else {clock_seconds(mut db)?}
+    let cfg=read_rules(a)?
+    let path=get(a,"export-decisions")
+    if has(a,"sample") && path=="" {fail invalid("sample needs --export-decisions")}
+    if has(a,"seed") && !has(a,"sample") {fail invalid("seed needs --sample")}
+    let sample=std.num.parse_u64(get(a,"sample")) ?? 0
+    if has(a,"sample") && sample<1 {fail invalid("sample needs a positive count")}
+    let seed=std.num.parse_i64(get(a,"seed")) ?? 0
+    if path!="" {prepare_export(path)?}
+    let taxonomy=read_taxonomy(a)?
+    let policy=if preview {time_policy(a)?} else {TimePolicy {}}
+    let report=new_report(a.cmd,taxonomy)
+    report.advice=has(a,"advise")
+    report.export=path!=""
+    if !preview {let _=backfill(mut db)?}
+    if SQLite.autocommit(db.db)!=0 {exec(mut db,"BEGIN",[])?}
+    errdefer rollback(mut db)
+    evaluate_rules(mut db,cfg,taxonomy,now,policy,a.cmd,mut report)?
+    let missing=missing_labels(mut db,taxonomy)?
+    let senders=if preview {0u64} else {std.num.parse_u64(sql(mut db,"SELECT count(*) FROM senders",[])?) ?? fail SqlError {code:20}}
+    exec(mut db,"COMMIT",[])?
+    let exported=if report.export {export_decisions(report.records,path,sample,seed)?} else {0u64}
+    count_json(report,missing,senders,exported)?
+}

@@ -1,0 +1,307 @@
+namespace inference
+@c_fn("inference_error_handler")
+pub fn error_handler(message:u64,data:u64) { }
+pub extern service MLX {
+ @c_symbol("inference_forward") fn forward_symbol() -> std.ffi.CFn<fn(u64,u64,u64) -> i32>
+ fn alloc_ctx(n:u64) -> u64 = "malloc"
+ fn free_ctx(p:u64) = "free"
+ fn wait_input(@ptr mut fds:[i32],n:u32,ms:i32) -> i32 = "poll"
+ fn closure_make(f:std.ffi.CFn<fn(u64,u64,u64) -> i32>,payload:u64,dtor:u64) -> u64 = "mlx_closure_new_func_payload"
+ fn closure_free(c:u64) -> i32 = "mlx_closure_free"
+ fn compile(@ptr mut out:[u64],c:u64,shapeless:bool) -> i32 = "mlx_compile"
+ fn apply(@ptr mut out:[u64],c:u64,args:u64) -> i32 = "mlx_closure_apply"
+ fn vector_set(out:u64,a:u64) -> i32 = "mlx_vector_array_set_value"
+ fn vector_get(@ptr mut out:[u64],args:u64,i:u64) -> i32 = "mlx_vector_array_get"
+
+ fn lease_open(@ptr path:[u8],flags:i32) -> i32 = "open"
+ fn lease_mkdir(@ptr path:[u8],mode:i32) -> i32 = "mkdir"
+ fn lease_flock(fd:i32,operation:i32) -> i32 = "flock"
+ fn lease_close(fd:i32) -> i32 = "close"
+ fn self_pid() -> i32 = "getpid"
+ fn parent_pid() -> i32 = "getppid"
+ fn usage(pid:i32,flavor:i32,@ptr mut result:[u64]) -> i32 = "proc_pid_rusage"
+ fn set_memory_limit(@ptr mut previous:[u64],bytes:u64) -> i32 = "mlx_set_memory_limit"
+ @c_symbol("inference_error_handler") fn error_symbol() -> std.ffi.CFn<fn(u64,u64) -> ()>
+ fn set_handler(handler:std.ffi.CFn<fn(u64,u64) -> ()>,data:u64,dtor:u64) = "mlx_set_error_handler"
+ fn clear_cache() -> i32 = "mlx_clear_cache"
+ fn set_cache_limit(@ptr mut previous:[u64],bytes:u64) -> i32 = "mlx_set_cache_limit"
+ fn version(@ptr mut s:[u64]) -> i32 = "mlx_version"
+ fn string_new() -> u64 = "mlx_string_new"
+ fn string_data(s:u64) -> u64 = "mlx_string_data"
+ fn string_free(s:u64) -> i32 = "mlx_string_free"
+ fn strcmp(a:u64,@ptr b:[u8]) -> i32 = "strcmp"
+ fn sysctl(@ptr name:[u8],@ptr mut result:[i32],@ptr mut length:[u64],new:u64,newlen:u64) -> i32 = "sysctlbyname"
+ fn new_float(v:f32) -> u64 = "mlx_array_new_float32"
+ fn empty() -> u64 = "mlx_array_new"
+ fn free(a:u64) -> i32 = "mlx_array_free"
+ fn stream() -> u64 = "mlx_default_gpu_stream_new"
+ fn cpu_stream() -> u64 = "mlx_default_cpu_stream_new"
+ fn stream_free(s:u64) -> i32 = "mlx_stream_free"
+ fn add(@ptr mut out:[u64],a:u64,b:u64,s:u64) -> i32 = "mlx_add"
+ fn item(@ptr mut out:[f32],a:u64) -> i32 = "mlx_array_item_float32"
+ fn map_new() -> u64 = "mlx_map_string_to_array_new"
+ fn map_free(m:u64) -> i32 = "mlx_map_string_to_array_free"
+ fn metadata_new() -> u64 = "mlx_map_string_to_string_new"
+ fn metadata_free(m:u64) -> i32 = "mlx_map_string_to_string_free"
+ fn load(@ptr mut m:[u64],@ptr mut meta:[u64],@ptr path:[u8],s:u64) -> i32 = "mlx_load_safetensors"
+ fn get(@ptr mut out:[u64],m:u64,@ptr key:[u8]) -> i32 = "mlx_map_string_to_array_get"
+ fn dim(a:u64,axis:i32) -> i32 = "mlx_array_dim"
+ fn dtype(a:u64) -> i32 = "mlx_array_dtype"
+ fn rank(a:u64) -> u64 = "mlx_array_ndim"
+ fn dimension(a:u64,axis:i32) -> i32 = "mlx_array_dim"
+ fn strides(a:u64) -> u64 = "mlx_array_strides"
+ fn dequant(@ptr mut out:[u64],w:u64,scales:u64,bias:u64,group:u64,bits:u64,@ptr mode:[u8],global:u64,dtype:u64,stream:u64) -> i32 = "mlx_dequantize"
+ fn qmm(@ptr mut out:[u64],x:u64,w:u64,scales:u64,bias:u64,transpose:bool,group:u64,bits:u64,@ptr mode:[u8],stream:u64) -> i32 = "mlx_quantized_matmul"
+ fn data_floats(@ptr data:[f32],@ptr shape:[i32],ndim:i32,dtype:i32) -> u64 = "mlx_array_new_data"
+ fn vectors(@ptr data:[u64],n:u64) -> u64 = "mlx_vector_array_new_data"
+ fn vectors_free(v:u64) -> i32 = "mlx_vector_array_free"
+ fn concat(@ptr mut out:[u64],vectors:u64,axis:i32,s:u64) -> i32 = "mlx_concatenate_axis"
+ fn sub(@ptr mut out:[u64],a:u64,b:u64,s:u64) -> i32 = "mlx_subtract"
+ fn rsqrt(@ptr mut out:[u64],a:u64,s:u64) -> i32 = "mlx_rsqrt"
+ fn neg(@ptr mut out:[u64],a:u64,s:u64) -> i32 = "mlx_negative"
+ fn data_u8(@ptr data:[u8],@ptr shape:[i32],ndim:i32,dtype:i32) -> u64 = "mlx_array_new_data"
+ fn data(@ptr data:[i32],@ptr shape:[i32],ndim:i32,dtype:i32) -> u64 = "mlx_array_new_data"
+ fn eval(a:u64) -> i32 = "mlx_array_eval"
+ fn data_f32(a:u64) -> u64 = "mlx_array_data_float32"
+ fn cast(@ptr mut out:[u64],a:u64,dtype:i32,s:u64) -> i32 = "mlx_astype"
+ fn mul(@ptr mut out:[u64],a:u64,b:u64,s:u64) -> i32 = "mlx_multiply"
+ fn div(@ptr mut out:[u64],a:u64,b:u64,s:u64) -> i32 = "mlx_divide"
+ fn matmul(@ptr mut out:[u64],a:u64,b:u64,s:u64) -> i32 = "mlx_matmul"
+ fn transpose(@ptr mut out:[u64],a:u64,s:u64) -> i32 = "mlx_matrix_transpose"
+ fn transpose_axes(@ptr mut out:[u64],a:u64,@ptr axes:[i32],n:u64,s:u64) -> i32 = "mlx_transpose_axes"
+ fn reshape(@ptr mut out:[u64],a:u64,@ptr shape:[i32],n:u64,s:u64) -> i32 = "mlx_reshape"
+ fn take(@ptr mut out:[u64],a:u64,indices:u64,axis:i32,s:u64) -> i32 = "mlx_take_axis"
+ fn slice(@ptr mut out:[u64],a:u64,@ptr start:[i32],ns:u64,@ptr stop:[i32],ne:u64,@ptr step:[i32],nt:u64,s:u64) -> i32 = "mlx_slice"
+ fn mean(@ptr mut out:[u64],a:u64,axis:i32,keep:bool,s:u64) -> i32 = "mlx_mean_axis"
+ fn sum(@ptr mut out:[u64],a:u64,axis:i32,keep:bool,s:u64) -> i32 = "mlx_sum_axis"
+ fn sqrt(@ptr mut out:[u64],a:u64,s:u64) -> i32 = "mlx_sqrt"
+ fn tanh(@ptr mut out:[u64],a:u64,s:u64) -> i32 = "mlx_tanh"
+ fn rms(@ptr mut out:[u64],a:u64,w:u64,eps:f32,s:u64) -> i32 = "mlx_fast_rms_norm"
+ fn rope(@ptr mut out:[u64],a:u64,dims:i32,traditional:bool,base:u64,scale:f32,offset:i32,freq:u64,s:u64) -> i32 = "mlx_fast_rope"
+ fn attention(@ptr mut out:[u64],q:u64,k:u64,v:u64,scale:f32,window:i32,@ptr mode:[u8],mask:u64,sinks:u64,fused:bool,s:u64) -> i32 = "mlx_fast_scaled_dot_product_attention"
+}
+priv fn require(ok:bool) fails {std.Malformed} { if !ok { fail std.Malformed {at:0} } }
+priv fn cbytes(s:str) -> std.bytes.Bytes {
+ let b=std.bytes.Bytes.new()
+ b.push_bytes(s)
+ b.push_byte(0)
+ b
+}
+// On Apple arm64 the C records { i32 value; bool has_value; } occupy one
+// eight-byte integer argument. Guard this ABI before calling quantized ops.
+priv const QUANT_GROUP64:u64=4294967360
+priv const QUANT_BITS8:u64=4294967304
+priv const QUANT_BF16:u64=4294967308
+priv fn quant_version_eq(expected:str) -> bool needs {MLX} {
+ let version=[MLX.string_new()]
+ defer {let _=MLX.string_free(version[0])}
+ if MLX.version(mut version)!=0 {return false}
+ let data=MLX.string_data(version[0])
+ data!=0 && MLX.strcmp(data,cbytes(expected))==0
+}
+pub fn quant_version() -> bool needs {MLX} {quant_version_eq("0.32.0")}
+pub fn quant_platform() -> bool needs {MLX} {
+ let arm=[0i32];let arm_len=[4u64]
+ let translated=[0i32];let translated_len=[4u64]
+ MLX.sysctl("hw.optional.arm64\0",mut arm,mut arm_len,0,0)==0 && arm_len[0]==4 && arm[0]==1 &&
+ MLX.sysctl("sysctl.proc_translated\0",mut translated,mut translated_len,0,0)==0 && translated_len[0]==4 && translated[0]==0
+}
+pub linear struct Graph {priv stream:u64,priv weights:u64,priv arrays:Vec<u64>,priv tracing:bool=false,priv quantized:bool=false}
+pub fn Graph.open(stream:u64,weights:u64,quantized:bool) -> Graph {
+ Graph {stream,weights,arrays:Vec.new(),quantized}
+}
+pub fn Graph.track(mut g:Graph,a:u64) -> u64 {g.arrays.push(a);a}
+pub fn Graph.close(move g:Graph) needs {MLX} {
+ let Graph {stream:_,weights:_,arrays,tracing:_,quantized:_}=move g
+ for a in arrays {let _=MLX.free(a)}
+}
+pub fn Graph.weight(mut g:Graph,key:str) -> u64 needs {MLX} fails {std.Malformed} {
+ let name=cbytes(key)
+ let out=[MLX.empty()]
+ let code=MLX.get(mut out,g.weights,name)
+ let a=g.track(out[0])
+ require(code==0)?
+ a
+}
+pub fn Graph.scalar(mut g:Graph,v:f32) -> u64 needs {MLX} { g.track(MLX.new_float(v)) }
+pub fn Graph.ids(mut g:Graph,ids:[i32]) -> u64 needs {MLX} {
+ let shape=[1i32,ids.len().to_i32()]
+ g.track(MLX.data(ids,shape,2,7))
+}
+pub fn Graph.plus(mut g:Graph,a:u64,b:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.add(mut out,a,b,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.times(mut g:Graph,a:u64,b:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.mul(mut out,a,b,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.divide(mut g:Graph,a:u64,b:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.div(mut out,a,b,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.mm(mut g:Graph,a:u64,b:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.matmul(mut out,a,b,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.sqrt(mut g:Graph,a:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.sqrt(mut out,a,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.tanh(mut g:Graph,a:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.tanh(mut out,a,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.transpose(mut g:Graph,a:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.transpose(mut out,a,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.reshape(mut g:Graph,a:u64,shape:[i32]) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.reshape(mut out,a,shape,shape.len(),g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.permute(mut g:Graph,a:u64,shape:[i32]) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.transpose_axes(mut out,a,shape,shape.len(),g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.cast(mut g:Graph,a:u64,dtype:i32) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.cast(mut out,a,dtype,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.take(mut g:Graph,a:u64,ids:u64,axis:i32) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.take(mut out,a,ids,axis,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.slice(mut g:Graph,a:u64,start:[i32],stop:[i32],step:[i32]) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.slice(mut out,a,start,start.len(),stop,stop.len(),step,step.len(),g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.mean(mut g:Graph,a:u64,axis:i32,keep:bool) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.mean(mut out,a,axis,keep,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.sum(mut g:Graph,a:u64,axis:i32,keep:bool) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.sum(mut out,a,axis,keep,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.rms(mut g:Graph,a:u64,w:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let wf=g.cast(w,10)?
+ let out=[MLX.empty()]
+ let code=MLX.rms(mut out,a,wf,0.000001,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ g.cast(v,12)?
+}
+pub fn Graph.rope(mut g:Graph,a:u64,dim:i32,global:bool) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let base=if global {5527315456u64} else {5471223808u64}
+ let code=MLX.rope(mut out,a,dim,false,base,1.0,0,0,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.attention(mut g:Graph,q:u64,k:u64,v:u64,mask:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.attention(mut out,q,k,v,1.0,-1,[0u8],mask,0,false,g.stream)
+ let a=g.track(out[0])
+ require(code==0)?
+ a
+}
+
+pub fn Graph.local_mask(mut g:Graph,n:i32) -> u64 needs {MLX} {
+ let bytes=Vec<u8>.new()
+ let length=n.to_u64()
+ for i in 0..length {
+  for j in 0..length {
+   bytes.push(if i+512>=j && j+512>=i {1u8} else {0u8})
+  }
+ }
+ let shape=[1i32,1,n,n]
+ g.track(MLX.data_u8(bytes.view_of(),shape,4,0))
+}
+
+pub fn Graph.floats(mut g:Graph,data:[f32],shape:[i32]) -> u64 needs {MLX} {
+ g.track(MLX.data_floats(data,shape,shape.len().to_i32(),10))
+}
+pub fn Graph.indices(mut g:Graph,data:[i32],shape:[i32]) -> u64 needs {MLX} {
+ g.track(MLX.data(data,shape,shape.len().to_i32(),7))
+}
+pub fn Graph.concat(mut g:Graph,items:[u64],axis:i32) -> u64 needs {MLX} fails {std.Malformed} {
+ let vec=MLX.vectors(items,items.len())
+ defer {let _=MLX.vectors_free(vec)}
+ let out=[MLX.empty()]
+ let code=MLX.concat(mut out,vec,axis,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.sub(mut g:Graph,a:u64,b:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.sub(mut out,a,b,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.rsqrt(mut g:Graph,a:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.rsqrt(mut out,a,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.neg(mut g:Graph,a:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.neg(mut out,a,g.stream)
+ let v=g.track(out[0])
+ require(code==0)?
+ v
+}
+pub fn Graph.sweep(mut g:Graph,start:u64,keep:u64) needs {MLX} fails {std.Malformed} {
+ if !g.tracing {require(MLX.eval(keep)==0)?}
+ checkpoint()?
+ for i in start..g.arrays.len() {if g.arrays[i]!=keep {let _=MLX.free(g.arrays[i])}}
+ g.arrays.truncate(start)
+ g.arrays.push(keep)
+}

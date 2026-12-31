@@ -1,0 +1,122 @@
+namespace mailcrawl
+
+struct ArgumentError {message:str, usage:bool=false}
+
+fn cli_repr(s:str) -> str {
+    let quote=if s.contains("'") && !s.contains("\"") {"\""} else {"'"}
+    let out=std.bytes.Bytes.new()
+    out.push_str(quote)
+    let pos=0u64
+    while pos<s.len() {
+        let c=std.text.decode_char(s,pos)
+        let ch=s[pos..pos+c.len]
+        if ch==quote || ch=="\\" {out.push_byte(92);out.push_str(ch)}
+        else if c.c==9 {out.push_str("\\t")}
+        else if c.c==10 {out.push_str("\\n")}
+        else if c.c==13 {out.push_str("\\r")}
+        else if c.c<32 || c.c>=127 && c.c<=160 || c.c==173 {
+            out.push_str("\\x")
+            out.push_hex(c.c.to_u64(),2,.Lower)
+        } else if c.c>160 && (std.text.is_whitespace(c.c) || c.c>=0x200b && c.c<=0x200f || c.c>=0x202a && c.c<=0x202e || c.c>=0x2060 && c.c<=0x206f || c.c==0xfeff) {
+            out.push_str("\\u")
+            out.push_hex(c.c.to_u64(),4,.Lower)
+        } else {out.push_str(ch)}
+        pos=pos+c.len
+    }
+    out.push_str(quote)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn parser_error(a:Args,message:str) -> ArgumentError {
+    ArgumentError {message:std.text.join([cli_usage(a),"\n",cli_path(a),": error: ",message.clone()],"")}
+}
+fn option_error(a:Args,key:str,message:str) -> ArgumentError {
+    parser_error(a,std.text.join(["argument ",option_name(a,key,"/"),": ",message.clone()],""))
+}
+fn invalid_choice(a:Args,label:str,value:str,choices:str) -> ArgumentError {
+    let options=Vec.new<str>()
+    for name in std.text.split_whitespace(choices) {options.push(cli_repr(name))}
+    parser_error(a,std.text.join(["argument ",label.clone(),": invalid choice: ",cli_repr(value)," (choose from ",std.text.join(options,", "),")"],""))
+}
+fn argument_usage(message:str) -> ArgumentError {ArgumentError {message:message.clone(),usage:true}}
+
+fn account_name(a:Args) -> str fails {ArgumentError} {
+    let names=Vec.new<str>()
+    for f in a.flags {
+        if f.key=="accounts" {
+            for name in std.text.split(f.value,",") {
+                if name.trim()!="" {names.push(name.trim().clone())}
+            }
+        }
+        if f.key=="account" {names.push(f.value.clone())}
+    }
+    if names.len()==0 {fail argument_usage("init needs --account or --accounts")}
+    if a.cmd=="init" && get(a,"email")=="" {fail argument_usage("init needs --email")}
+    let alias=""
+    for name in names {
+        let current=try {canonical(name)?} catch {
+            std.Malformed {..}=>fail argument_usage(std.text.join(["account alias ",cli_repr(name)," must be 1 to 32 letters, digits, _ or -, starting with a letter or digit"],""))
+        }
+        if alias!="" && alias!=current {
+            fail argument_usage(if a.cmd=="init" {"init one account per --email"} else {"conflicting account aliases"})
+        }
+        alias=current.clone()
+    }
+    move alias
+}
+
+fn number_argument(a:Args,key:str,v:str) -> str fails {ArgumentError} {
+    if contains_word("since until changed-since limit max-import-mib k max as-of sample seed",key) {
+        let n=std.num.parse_i64(v.trim()) ?? fail option_error(a,key,append_suffix("invalid int value: ",cli_repr(v)))
+        return std.text.show(n)
+    }
+    if key=="vec-weight" || key=="keyword-weight" {
+        let _=std.num.parse_f64(v.trim()) ?? fail option_error(a,key,append_suffix("invalid float value: ",cli_repr(v)))
+        return v.trim().clone()
+    }
+    v.clone()
+}
+
+fn argument_token(value:str) -> bool {
+    if value.len()<2 || !value.starts_with("-") {return true}
+    let ch=value.byte(1)
+    ch>=48 && ch<=57 || ch==46
+}
+
+fn read_option(mut a:Args,args:[str],mut pos:u64,mut extra:Vec<str>) fails {ArgumentError,std.Malformed} {
+    let token=args[pos]
+    pos=pos+1
+    let at=token.find("=") ?? token.len()
+    let raw=token[2..at].clone()
+    let key=option_key(raw)
+    let options=cli_options(a)
+    if !contains_word(options,key) && !native_option(a,key) && !contains_word("home config json",key) && !(a.cmd=="" && key=="account") {
+        extra.push(terminal_text(token)?)
+        return
+    }
+    let v="1"
+    if cli_switch(key) {
+        if at<token.len() {fail option_error(a,key,append_suffix("ignored explicit argument ",cli_repr(token[at+1..])))}
+    } else if at<token.len() {
+        v=token[at+1..].clone()
+    } else {
+        if pos==args.len() || !argument_token(args[pos]) {fail option_error(a,key,"expected one argument")}
+        v=args[pos].clone()
+        pos=pos+1
+    }
+    require(v.len()<=65536 && !v.contains("\0"))?
+    v=number_argument(a,key,v)?
+    let choices=cli_choices(key)
+    if choices!="" && !contains_word(choices,v) {fail invalid_choice(a,option_name(a,key,"/"),v,choices)}
+    if (key=="check" && has(a,"list-backups")) || (key=="list-backups" && has(a,"check")) {
+        fail option_error(a,key,append_suffix("not allowed with argument --",if key=="check" {"list-backups"} else {"check"}))
+    }
+    if has(a,key) && key!="account" {
+        if get(a,key)==v {return}
+        if contains_word("home config executor executor-namespace executor-account",key) {fail argument_usage(append_suffix("conflicting values for --",key))}
+        for j in 0..a.flags.len() {
+            if a.flags[j].key==key {a.flags[j].value=v.clone();return}
+        }
+    }
+    a.flags.push(Flag {key:key.clone(),value:move v})
+}

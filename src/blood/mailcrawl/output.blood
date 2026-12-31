@@ -1,0 +1,71 @@
+namespace mailcrawl
+
+fn terminal_text(s:str) -> str fails {std.Malformed} {
+    let buf=std.bytes.Bytes.new()
+    let i=0u64
+    while i<s.len() {
+        let c=std.text.decode_char(s,i)
+        if c.c<32 || c.c>=127 && c.c<=159 {
+            buf.push_str("\\x")
+            buf.push_hex(c.c.to_u64(),2,.Lower)
+        } else {buf.push_str(s[i..i+c.len])}
+        i=i+c.len
+    }
+    buf.to_str()?
+}
+
+priv fn media_stamp(ms:u64) -> str {
+ std.text.join([kn_pad(ms/3600000,2),":",kn_pad(ms/60000%60,2),":",kn_pad(ms/1000%60,2),".",kn_pad(ms%1000,3)],"")
+}
+
+priv fn media_results(result:str) -> str fails {std.Malformed} {
+ let .List {items}=json_part(json_value(result)?,"hits") else {fail std.Malformed {at:0}}
+ let lines=Vec.new<str>()
+ for i in 0..items.len() {
+  let title=terminal_text(json_text(items.get(i),"subject"))?
+  let key=terminal_text(json_text(items.get(i),"archive_key"))?
+  let media=json_part(items.get(i),"media")
+  let line=std.text.join([key,"  ",title],"")
+  if media is .Object {..} {
+   let id=json_part(media,"attachment_id").as_u64() ?? fail std.Malformed {at:0}
+   let start=json_part(media,"start_ms").as_u64() ?? fail std.Malformed {at:0}
+   let end=json_part(media,"end_ms").as_u64() ?? fail std.Malformed {at:0}
+   let kind=terminal_text(json_text(media,"kind"))?
+   line=std.text.join([line,"  ",kind," #",dec(id),"  ",media_stamp(start),"–",media_stamp(end)],"")
+  }
+  lines.push(move line)
+ }
+ if lines.is_empty() {"none"} else {std.text.join(lines,"\n")}
+}
+
+fn human_text(a:Args,result:str) -> str fails {std.Malformed} {
+    if a.cmd=="search" && has(a,"semantic") && get(a,"embedder")=="mlx-vlm" {return media_results(result)?}
+    if a.cmd=="init" {return terminal_text(std.text.join(["initialized",a.account.clone(),account_path(a.home,a.account)]," "))?}
+    if a.cmd=="bench" {return terminal_text(json_text(json_value(result)?,"markdown"))?}
+    if a.cmd=="takeout" {
+        let names=Vec.new<str>()
+        if json_part(json_value(result)?,"takeout_unmapped") is .List {items} {
+            for i in 0..items.len() {names.push(items.get(i).as_str() ?? "")}
+        }
+        if names.is_empty() {return "none"}
+        return terminal_text(std.text.join(names,", "))?
+    }
+    if a.cmd=="review" || a.cmd=="decide" {
+        let label=if a.action=="queue" {"queue "} else if a.action=="undo" {"undone "} else {"decided "}
+        let field=if a.action=="queue" {"items"} else {"decisions"}
+        let .List {items}=json_part(json_value(result)?,field) else {fail std.Malformed {at:0}}
+        return append_suffix(label,dec(items.len()))
+    }
+    "ok"
+}
+
+test "human output encodes controls but retains accented text" {
+    assert terminal_text("ação\n\u{001b}[3m\u{009B}")?=="ação\\x0a\\x1b[3m\\x9b"
+    assert human_text(Args {cmd:"review",action:"undo"},"{\"decisions\":[{}]}")?=="undone 1"
+    assert human_text(Args {cmd:"jev"},"{}")?=="ok"
+}
+
+test "multimodal output has a stable attachment and bounded time range" {
+ assert media_stamp(3723004)=="01:02:03.004"
+ assert media_results("{\"hits\":[{\"archive_key\":\"abc\",\"subject\":\"Note\",\"media\":{\"kind\":\"audio\",\"attachment_id\":5,\"start_ms\":10000,\"end_ms\":15500}}]}")?=="abc  Note  audio #5  00:00:10.000–00:00:15.500"
+}

@@ -1,0 +1,19 @@
+Package {
+ name: "mailcrawl"
+ version: "0.11.0"
+ entry: "mailcrawl.main"
+ ffi: Ffi {
+  symbols: ["sqlite3_*", "pthread_self", "renamex_np", "unorm2_*", "u_strFoldCase", "u_strToLower", "ucol_open", "ucol_strcollUTF8", "ucol_close", "u_isalnum", "u_charType", "ucnv_convert", "setrlimit", "getrusage", "sqlite3_vec_init"]
+  common: Link { libs: ["sqlitevec", "sqlite3", "icucore"] }
+ }
+ deps: [
+    Dep { name: "inference-native", source: .Path { path: "inference-native" }, allow_ffi: true }
+    Dep { name: "crawlkit", source: .Git { url: "https://github.com/TheAngryPit/crawlkit-blood-edition.git", rev: "a494ca49b2be9c69ba501cfa4326007be95f2612" }, caps: [.Clock,.Env,.Fs,.Random] }
+    Dep { name: "crawlkit.transport", source: .Git { url: "https://github.com/TheAngryPit/crawlkit-blood-edition.git", rev: "a494ca49b2be9c69ba501cfa4326007be95f2612", path: "transport" }, allow_ffi: true, caps: [.Clock,.Fs,.Net,.Process,.Random,.Scheduler] }
+    Dep { name: "http", source: .Blood, caps: [.Clock,.Fs,.Net,.Process,.Random,.Scheduler] }
+    Dep { name: "toml", source: .Blood }
+    Dep { name: "regex", source: .Blood }
+    Dep { name: "pdf", source: .Blood }
+ ]
+ test_deps: [Dep { name: "verify", source: .Blood }]
+}

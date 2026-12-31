@@ -1,0 +1,110 @@
+namespace mailcrawl
+struct BenchLabels {paths:Vec<str>=[],categories:Vec<str>=[]}
+@derive(std.Json)
+struct BenchLabelRow {pk:u64,name:str}
+fn bench_path(name:str) -> str {
+ let segments=Vec<str>.new()
+ for part in std.text.split(name,"/") {if part.trim()!="" {segments.push(part.trim().clone())}}
+ std.text.join(segments,"/")
+}
+fn bench_layer1(path:str) -> str {std.text.split(path,"/")[0].clone()}
+fn bench_labels(mut db:Connection,taxonomy:Taxonomy) -> Map<u64,BenchLabels> needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+ let raw=query(mut db,"SELECT json_object('pk',m.thread_pk,'name',l.name) FROM message_labels ml JOIN messages m USING(msg_pk) JOIN labels l ON l.account_id=ml.account_id AND l.gmail_label_id=ml.gmail_label_id WHERE l.gmail_label_id NOT LIKE 'pseudo:%' ORDER BY m.thread_pk,l.name",[])?
+ let found=Map<u64,BenchLabels>.new()
+ for item in raw {
+  let row=try {std.json.decode<BenchLabelRow>(item)?} catch {_=>fail std.Malformed {at:0}}
+  let categories=taxonomy.names.get_cloned_str(row.name) ?? []
+  let path=bench_path(row.name)
+  if categories.is_empty() || path=="" {continue}
+  let labels=found.get_cloned(row.pk) ?? BenchLabels {}
+  if !labels.paths.contains(path) {labels.paths.push(path.clone())}
+  for category in categories {if !labels.categories.contains(category) {labels.categories.push(category.clone())}}
+  found.insert(row.pk,move labels)
+ }
+ move found
+}
+fn bench_select_labels(rows:Vec<BenchRow>,sample:u64,labels:Map<u64,BenchLabels>) -> Vec<BenchRow> {
+ let pool=Vec<BenchRow>.new()
+ for row in rows {if labels.contains(row.pk) {pool.push(row.clone())}}
+ let result=Vec<BenchRow>.new()
+ let selected=Map<u64,bool>.new()
+ let images=0u64
+ for row in pool {if row.image_only || row.has_images {images=images+1}}
+ let quota=if images==0 {0u64} else if sample/4>1 {if sample/4<images {sample/4} else {images}} else {1u64}
+ for image_only in [true,false] {for row in pool {if result.len()>=quota {break};if (row.image_only || row.has_images) && row.image_only==image_only {result.push(row.clone());selected.insert(row.pk,true)}}}
+ while result.len()<sample {
+  let counts=Map<str,u64>.new()
+  for row in pool {
+   if selected.contains(row.pk) {continue}
+   let found=labels.get_cloned(row.pk) ?? BenchLabels {}
+   let seen=Map<str,bool>.new()
+   for path in found.paths {let node=bench_layer1(path);if !seen.contains_str(node) {counts.insert(node.clone(),(counts.get_cloned_str(node) ?? 0)+1);seen.insert(node,true)}}
+  }
+  let nodes=counts.keys();nodes.sort()
+  if nodes.is_empty() {break}
+  let chosen=nodes[0].clone();let minimum=counts.get_cloned_str(chosen) ?? 0
+  for node in nodes {let n=counts.get_cloned_str(node) ?? 0;if n<minimum {chosen=node.clone();minimum=n}}
+  let children=Map<str,u64>.new()
+  for row in pool {
+   if selected.contains(row.pk) {continue}
+   let found=labels.get_cloned(row.pk) ?? BenchLabels {}
+   let in_group=false
+   for path in found.paths {if bench_layer1(path)==chosen {in_group=true}}
+   if in_group {for path in found.paths {if bench_layer1(path)==chosen {children.insert(path.clone(),(children.get_cloned_str(path) ?? 0)+1)}}}
+  }
+  let nodes=children.keys();nodes.sort()
+  let leaf=nodes[0].clone();let smallest=children.get_cloned_str(leaf) ?? 0
+  for node in nodes {let n=children.get_cloned_str(node) ?? 0;if n<smallest {leaf=node.clone();smallest=n}}
+  for row in pool {
+   if selected.contains(row.pk) {continue}
+   let found=labels.get_cloned(row.pk) ?? BenchLabels {}
+   if found.paths.contains(leaf) {result.push(row.clone());selected.insert(row.pk,true);break}
+  }
+ }
+ move result
+}
+@derive(std.Json)
+struct BenchLabelScore {compared:u64,jaccard_at_1:Option<f64>,overlap_at_1:Option<f64>,recall:Map<str,f64>,vote_f1_at_10:Option<f64>}
+fn bench_label_set(found:BenchLabels,mode:u8) -> Vec<str> {
+ if mode==0 {return found.categories.clone()}
+ if mode==2 {return found.paths.clone()}
+ let nodes=Vec<str>.new()
+ for path in found.paths {let one=bench_layer1(path);if !nodes.contains(one) {nodes.push(one)}}
+ move nodes
+}
+fn bench_label_score(rows:Vec<BenchVector>,labels:Map<u64,BenchLabels>,mode:u8) -> BenchLabelScore {
+ let eligible=Vec<BenchVector>.new()
+ for row in rows {
+  let found=labels.get_cloned(row.pk) ?? BenchLabels {}
+  let present=!bench_label_set(found,mode).is_empty()
+  eligible.push(BenchVector {pk:row.pk,human:if present {"label"} else {""},vector:row.vector.clone()})
+ }
+ let compared=0u64;let overlaps=0u64;let jaccards=0.0f64
+ let tp=0u64;let fp=0u64;let missing=0u64
+ let recall_total=Map<str,u64>.new();let recall_hits=Map<str,u64>.new()
+ for i in 0..eligible.len() {
+  if eligible[i].human=="" {continue}
+  let neighbors=bench_neighbors(eligible,i,true,10)
+  if neighbors.is_empty() {continue}
+  compared=compared+1
+  let own=bench_label_set(labels.get_cloned(eligible[i].pk) ?? BenchLabels {},mode)
+  let other=bench_label_set(labels.get_cloned(neighbors[0]) ?? BenchLabels {},mode)
+  let common=0u64
+  for value in own {if other.contains(value) {common=common+1}}
+  if common>0 {overlaps=overlaps+1}
+  let union=own.len()+other.len()-common
+  if union>0 {jaccards=jaccards+common.to_f64()/union.to_f64()}
+  let votes=Map<str,u64>.new()
+  for id in neighbors {for value in bench_label_set(labels.get_cloned(id) ?? BenchLabels {},mode) {votes.insert(value.clone(),(votes.get_cloned_str(value) ?? 0)+1)}}
+  let predicted=Vec<str>.new()
+  for value in votes.keys_view() {if (votes.get_cloned_str(value) ?? 0)*2>neighbors.len() {predicted.push(value.clone())}}
+  for value in predicted {if own.contains(value) {tp=tp+1} else {fp=fp+1}}
+  for value in own {
+   recall_total.insert(value.clone(),(recall_total.get_cloned_str(value) ?? 0)+1)
+   if predicted.contains(value) {recall_hits.insert(value.clone(),(recall_hits.get_cloned_str(value) ?? 0)+1)} else {missing=missing+1}
+  }
+ }
+ let recalls=Map<str,f64>.new()
+ for key in recall_total.keys_view() {recalls.insert(key.clone(),(recall_hits.get_cloned_str(key) ?? 0).to_f64()/(recall_total.get_cloned_str(key) ?? 1).to_f64())}
+ BenchLabelScore {compared,jaccard_at_1:if compared==0 {.None} else {.Some(jaccards/compared.to_f64())},overlap_at_1:if compared==0 {.None} else {.Some(overlaps.to_f64()/compared.to_f64())},recall:move recalls,vote_f1_at_10:if compared==0 {.None} else if tp==0 {.Some(0.0)} else {.Some((2*tp).to_f64()/(2*tp+fp+missing).to_f64())}}
+}

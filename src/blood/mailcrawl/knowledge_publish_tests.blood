@@ -1,0 +1,45 @@
+namespace mailcrawl
+
+test "a failed directory sync reports the published batch and preserves it on retry" {
+    provide {Publish,std.sys.Host,std.os.Libc} {
+        let lab=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move lab)?
+        let root=lab.join(".mailcrawl-native")?
+        std.sys.Fs.create_dir_mode(root,448)?
+        let profile=std.sys.Fs.resolve(root)?
+        let stage=join_path(profile,"stage")
+        let target=join_path(profile,"result")
+        write_private(stage,"complete",false)?
+        let first=private_item(stage,.File)?
+        let failed=try {
+            publish_knowledge(stage,target,first) {parent=>
+                sync_knowledge_dir(join_path(parent,"missing-directory"))
+            }?
+            false
+        } catch {
+            PublishedUnsynced {destination}=>{
+                assert destination==target
+                for prepare in [false,true] {
+                    let doc=json_value(publication_notice(destination,prepare))?
+                    assert json_text(doc,"destination")==target
+                    assert json_text(doc,"stage")=="published"
+                    assert json_text(doc,"durability")=="unknown"
+                    assert truth(json_part(doc,"published")) && !truth(json_part(doc,"ok"))
+                    if prepare {assert json_text(doc,"error")=="mail preparation failed"}
+                    else {assert json_text(doc,"problem")=="mailcrawl-error"}
+                }
+                true
+            },
+            _=>?
+        }
+        assert failed && !std.sys.Fs.exists(stage)?
+        assert private_item(target,.File)?.file_id()==first.file_id()
+        write_private(stage,"different",false)?
+        let second=private_item(stage,.File)?
+        let refused=try {publish_knowledge(stage,target,second,sync_knowledge_dir)?;false}
+            catch {std.Malformed {..}=>true,_=>?}
+        assert refused
+        assert private_item(target,.File)?.file_id()==first.file_id()
+        assert private_item(stage,.File)?.file_id()==second.file_id()
+    }
+}

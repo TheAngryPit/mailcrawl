@@ -1,0 +1,74 @@
+namespace mailcrawl
+
+priv fn mcr2_encode(data:[u8],width:u64,eol:str) -> str {
+    if width==0 {return ""}
+    let encoded=std.enc.base64_str(data,.Standard)
+    let out=""
+    let i=0u64
+    while i<encoded.len() {
+        if i>0 {out.push(eol)}
+        let end=if encoded.len()-i<width {encoded.len()} else {i+width}
+        out.push(encoded[i..end])
+        i=end
+    }
+    move out
+}
+
+fn mcr2_decode(part:[u8]) -> (Vec<u8>,u64,str) {
+    let empty=Vec.new<u8>()
+    let first=std.bytes.find(part,0,part.len(),b"\n")
+    let crlf=first<part.len() && first>0 && part[first-1]==13
+    let width=if crlf {first-1} else {first}
+    if width<4 {return (move empty,0,"")}
+    if first==part.len() {
+        let data=std.enc.base64_decode_vec(part,.Standard) ?? return (move empty,0,"")
+        return (move data,width,"")
+    }
+    if width>65536 || width%4!=0 {return (move empty,0,"")}
+    let plain=std.bytes.Bytes.with_capacity(131072)
+    let capacity=part.len()/4*3
+    let data=Vec.filled<u8>(capacity,0)
+    let written=0u64
+    let i=0u64
+    while part.len()-i>width {
+        let end=i+width
+        if end+first-width+1>=part.len() || (crlf && part[end]!=13) || part[end+first-width]!=10 {return (move empty,0,"")}
+        plain.push_bytes(part[i..end])
+        i+=first+1
+        if plain.len()>=65536 {
+            let count=std.enc.base64_decode_into(plain.view_of(),.Standard,mut data.items.slice_mut(written,capacity)) ?? return (move empty,0,"")
+            if count!=plain.len()/4*3 {return (move empty,0,"")}
+            written+=count
+            plain.clear()
+        }
+    }
+    plain.push_bytes(part[i..])
+    let last=std.enc.base64_decode_into(plain.view_of(),.Standard,mut data.items.slice_mut(written,capacity)) ?? return (move empty,0,"")
+    data.truncate(written+last)
+    (move data,width,if crlf {"\r\n"} else {"\n"})
+}
+
+test "MCR2 base64 preserves wrapping and rejects changed encodings" {
+    let (a,w,e)=mcr2_decode("YWJj\r\nZGVm\r\nZ2g=")
+    assert w==4 && e=="\r\n" && mcr2_encode(a.view_of(),w,e)=="YWJj\r\nZGVm\r\nZ2g="
+    let (b,x,y)=mcr2_decode("YWJj\nZGVm\nZ2g=")
+    assert x==4 && y=="\n" && mcr2_encode(b.view_of(),x,y)=="YWJj\nZGVm\nZ2g="
+    let (c,z,q)=mcr2_decode("YWJjZA==")
+    assert z==8 && q=="" && mcr2_encode(c.view_of(),z,q)=="YWJjZA=="
+    for bad in ["", "YWJj\n", "YWJj\rZGVm", "YWJj\r\nZGVm\nZ2g=", "YWJj\nZG\nZg==", "YW Jj", "YR==", "===="] {
+        let (_,n,_)=mcr2_decode(bad)
+        assert n==0
+    }
+}
+
+test "MCR2 base64 roundtrips arbitrary binary payloads" {
+    verify.property(seed: 4481, trials: 1024) { mut t =>
+        let data=t.bytes(1024)
+        let width=4+4*(t.bytes(18).len())
+        let original=mcr2_encode(data.view_of(),width,"\r\n")
+        if data.is_empty() {original==""} else {
+            let (decoded,w,eol)=mcr2_decode(original)
+            w>0 && mcr2_encode(decoded.view_of(),w,eol)==original && decoded==data
+        }
+    }
+}

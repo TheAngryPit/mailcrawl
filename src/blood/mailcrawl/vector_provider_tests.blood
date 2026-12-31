@@ -1,0 +1,55 @@
+namespace mailcrawl
+
+struct ObservedProvider {calls:Vec<u64>,missing:bool=false}
+
+impl VectorProvider for ObservedProvider {
+ fn text_rows(mut p:Self,texts:[str]) -> Vec<Vec<f64>> fails {std.Malformed,std.sys.IoError} {
+  p.calls.push(texts.len())
+  let rows=Vec<Vec<f64>>.new()
+  if !p.missing {for text in texts {rows.push([text.len().to_f64()])}}
+  move rows
+ }
+ fn image_row(mut p:Self,bytes:[u8]) -> Option<Vec<f64>> fails {std.Malformed,std.sys.IoError} {
+  fail std.Malformed {at:bytes.len()}
+ }
+}
+
+test "an index groups only the two ordered roles of the same thread" {
+ let provider=ObservedProvider {calls:[]}
+ let separate=encode_pair(mut provider,"abc","defg",false)?
+ let together=encode_pair(mut provider,"abc","defg",true)?
+ assert provider.calls.len()==3 && provider.calls[0]==1 && provider.calls[1]==1 && provider.calls[2]==2
+ assert separate.classification[0]==3.0 && separate.search[0]==4.0
+ assert together.classification[0]==3.0 && together.search[0]==4.0
+ provider.missing=true
+ for paired in [false,true] {
+  let refused=try {let _=encode_pair(mut provider,"a","b",paired)?;false} catch {std.Malformed {..}=>true,std.sys.IoError {..}=>false}
+  assert refused
+ }
+}
+
+test "benchmark sends requested text groups and the last short group in sample order" {
+ let provider=ObservedProvider {calls:[]}
+ let inputs=Vec<BenchInput>.new()
+ for pk in 1..6 {
+  let row=BenchRow {pk,image_only:false,has_images:false,human:"",body:"abcde"[..pk].clone(),title:""}
+  inputs.push(BenchInput {row:move row,images:[]})
+ }
+ let vectors=bench_texts(mut provider,inputs,2)?
+ assert provider.calls.len()==3 && provider.calls[0]==2 && provider.calls[1]==2 && provider.calls[2]==1
+ assert vectors.len()==5
+ for i in 0..vectors.len() {assert vectors[i][0]==(CLASSIFY_PREFIX.len()+i+1).to_f64()}
+}
+
+test "native batch policy partitions indices without changing unbatched defaults" {
+ let a=Args {settings:config_document("[inference]\nbatch_size=1")?}
+ assert !paired_vectors(a)?
+ for size in ["2","3","64"] {
+  a.settings=config_document(append_suffix("[inference]\nbatch_size=",size))?
+  assert paired_vectors(a)?
+ }
+ for name in ["gemma","mlx","fake","scripted"] {
+  assert embedding_id(name,2048)==index_identity(name,2048,false)
+  assert (index_identity(name,2048,true)!=index_identity(name,2048,false))==(name=="gemma" || name=="mlx")
+ }
+}

@@ -1,0 +1,26 @@
+namespace inference
+test "edge raster colors and TIFF orientation match Pillow RGB" {
+ provide {Image,std.Unsafe} {
+  let raw_associated=std.enc.base64_decode_vec("SUkqAD4AAAB4nO3QwRAAQBADMIUiFGXRin4eN3lEINfsmIM4qINzMAdxUAfnYA7ioA7OwRzEQf86eFIewC4LAAABAwABAAAAIAAAAAEBAwABAAAAIAAAAAIBAwAEAAAAyAAAAAMBAwABAAAACAAAAAYBAwABAAAAAgAAABEBBAABAAAACAAAABUBAwABAAAABAAAABYBAwABAAAAIAAAABcBBAABAAAANgAAABwBAwABAAAAAQAAAFIBAwABAAAAAQAAAAAAAAAIAAgACAAIAA==",.Standard)?
+  let p_associated=decode_image(raw_associated)?
+  assert p_associated.width==32 && p_associated.height==32 && p_associated.rgba[0]==127 && p_associated.rgba[1]==63 && p_associated.rgba[2]==31
+  let raw_cmyk=std.enc.base64_decode_vec("SUkqAEAAAAB4nO3QwRAAQBADMIlCFGIh6k9zHjd5RCDpLczBOaiDOJiDc1AHcTAH56AO4mAOzkH/OniHDyAuAAoAAAEDAAEAAAAgAAAAAQEDAAEAAAAgAAAAAgEDAAQAAAC+AAAAAwEDAAEAAAAIAAAABgEDAAEAAAAFAAAAEQEEAAEAAAAIAAAAFQEDAAEAAAAEAAAAFgEDAAEAAAAgAAAAFwEEAAEAAAA3AAAAHAEDAAEAAAABAAAAAAAAAAgACAAIAAgA",.Standard)?
+  let p_cmyk=decode_image(raw_cmyk)?
+  assert p_cmyk.width==32 && p_cmyk.height==32 && p_cmyk.rgba[0]==161 && p_cmyk.rgba[1]==148 && p_cmyk.rgba[2]==134
+  let raw_gray16=std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAACAAAAAgEAAAAAAGgflrAAAAIklEQVR4nGNgYaAMUqh91IBRA0YNGDVg1IBRA0YNGHwGAAAT7xABguCKjwAAAABJRU5ErkJggg==",.Standard)?
+  let p_gray16=decode_image(raw_gray16)?
+  assert p_gray16.width==32 && p_gray16.height==32 && p_gray16.rgba[0]==255 && p_gray16.rgba[1]==255 && p_gray16.rgba[2]==255
+  let raw_gray_gamma=std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAAAAABWESUoAAAABGdBTUEAAYagMeiWXwAAABZJREFUeJxjaCAAGEYVjCoYVTBSFQAAQgAAHzVLfjcAAAAASUVORK5CYII=",.Standard)?
+  let p_gray_gamma=decode_image(raw_gray_gamma)?
+  assert p_gray_gamma.width==32 && p_gray_gamma.height==32 && p_gray_gamma.rgba[0]==128 && p_gray_gamma.rgba[1]==128 && p_gray_gamma.rgba[2]==128
+  let raw_icc=std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAABWGlDQ1BJQ0MgUHJvZmlsZQAAeJx9kLFLw1AQxr9WpaB1EB0cHDKJQ5SSCro4tBVEcQhVweqUvqapkMZHkiIFN/+Bgv+BCs5uFoc6OjgIopPo5uSk4KLleS+JpCJ6j+N+fO+74zggOW5wbvcDqDu+W1zKK5ulLSX1jAS9IAzm8Zyur0r+rj/j/T703k7LWb///43Biukxqp+UGcZdH0ioxPqezyXvE4+5tBRxS7IV8onkcsjngWe9WCC+JlZYzagQvxCr5R7d6uG63WDRDnL7tOlsrMk5lBNYxA48cNgw0IQCHdk//LOBv4BdcjfhUp+FGnzqyZEiJ5jEy3DAMAOVWEOGUpN3ju53F91PjbWDJ2ChI4S4iLWVDnA2Rydrx9rUPDAyBFy1ueEagdRHmaxWgddTYLgEjN5Qz7ZXzWrh9uk8MPAoxNskkDoEui0hPo6E6B5T8wNw6XwBA6diE8HYWhMAAAA7SURBVHic7dFBEQAwCMTAo5KqqWKRVQnhwy8r4JgJ1fdl01ldjwcG/AEyETIRMhEyETIRMhEyETJRyAcilgGeMbKJpwAAAABJRU5ErkJggg==",.Standard)?
+  let p_icc=decode_image(raw_icc)?
+  assert p_icc.width==32 && p_icc.height==32 && p_icc.rgba[0]==200 && p_icc.rgba[1]==50 && p_icc.rgba[2]==100
+  let raw_orientation=std.enc.base64_decode_vec("SUkqAEgAAAB4nO3QoRHAMAADMW5s7HE6e8fKFAnS3eMHShcVwiAEQiEMQiAUwiAEQiEMQiAUwiAEQiHsGcK/7+r/AGWNaQAACwAAAQMAAQAAACAAAAABAQMAAQAAADAAAAACAQMAAwAAANIAAAADAQMAAQAAAAgAAAAGAQMAAQAAAAIAAAARAQQAAQAAAAgAAAASAQMAAQAAAAYAAAAVAQMAAQAAAAMAAAAWAQMAAQAAADAAAAAXAQQAAQAAAD8AAAAcAQMAAQAAAAEAAAAAAAAACAAIAAgA",.Standard)?
+  let rejected=try {let _=decode_image(raw_orientation)?;false} catch {std.Malformed {..}=>true}
+  assert rejected
+  let raw_rgb16=std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAACAAAAAgEAIAAACsiDHgAAAAVElEQVR4nO3PMRGAMADAwNZCteC6WtBURDA83GXJ/Bnr2veZ/+34AqIBjWhAIxrQiAY0ogGNaEAjGtCIBjSiAY1oQCMa0IgGNKIBjWhAIxrQiDd9APzu+JcILV7oAAAAAElFTkSuQmCC",.Standard)?
+  let p_rgb16=decode_image(raw_rgb16)?
+  assert p_rgb16.width==32 && p_rgb16.height==32 && p_rgb16.rgba[0]==18 && p_rgb16.rgba[1]==171 && p_rgb16.rgba[2]==255
+ }
+}

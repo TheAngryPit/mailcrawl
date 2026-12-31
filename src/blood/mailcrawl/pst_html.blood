@@ -1,0 +1,154 @@
+namespace mailcrawl
+
+priv fn pst_html_space(c:u8) -> bool {c==32 || c==9 || c==10 || c==12 || c==13}
+
+priv fn pst_html_codepage(name:str) -> u64 fails {std.Malformed} {
+    let cs=lower(name.trim())
+    if cs=="iso-2022-jp" {return 50220}
+    if cs=="ascii" || cs=="us-ascii" {return 20127}
+    if cs=="latin1" {return 28591}
+    if cs.starts_with("iso-8859-") {
+        let n=std.num.parse_u64(cs[9..]) ?? fail std.Malformed {at:0}
+        require((n>=1 && n<=9) || n==13 || n==15)?
+        return 28590+n
+    }
+    if cs=="utf-8" || cs=="utf8" {return 65001}
+    if cs=="windows-1252" || cs=="cp1252" {return 1252}
+    if cs=="shift_jis" || cs=="shift-jis" || cs=="windows-31j" {return 932}
+    if cs=="gbk" || cs=="gb2312" {return 936}
+    if cs=="euc-kr" {return 949}
+    if cs=="big5" {return 950}
+    if cs.starts_with("windows-") {
+        let n=std.num.parse_u64(cs[8..]) ?? fail std.Malformed {at:0}
+        let _=pst_charset(n)?
+        return n
+    }
+    fail std.Malformed {at:0}
+}
+
+// Read meta attributes before the body, skipping comments and raw-text elements.
+priv fn pst_html_declared(bytes:[u8]) -> u64 fails {std.Malformed} {
+    let ascii=std.bytes.Bytes.new()
+    for c in bytes[..std.num.min(bytes.len(),1024u64)] {ascii.push_byte(if c<128 {c} else {32})}
+    let text=lower(ascii.to_str()?)
+    let at=0u64
+    while at<text.len() {
+        let start=text.find_from("<",at) ?? break
+        if text[start..].starts_with("<!--") {
+            let end=text.find_from("-->",start+4) ?? return 0
+            at=end+3
+            continue
+        }
+        let end=start+1
+        let quoted=0u8
+        while end<text.len() {
+            let c=text.byte(end)
+            if quoted!=0 {if c==quoted {quoted=0}}
+            else if c==34 || c==39 {quoted=c}
+            else if c==62 {break}
+            end+=1
+        }
+        if end==text.len() {return 0}
+        let tag=text[start+1..end].trim()
+        if tag=="/head" || tag.starts_with("/head ") || tag=="body" || tag.starts_with("body ") {return 0}
+        let tag_end=0u64
+        while tag_end<tag.len() && !pst_html_space(tag.byte(tag_end)) && tag.byte(tag_end)!=47 {tag_end+=1}
+        let name=tag[..tag_end]
+        if name=="script" || name=="style" || name=="title" || name=="textarea" {
+            let close="</$name"
+            let stop=text.find_from(close,end+1) ?? return 0
+            at=stop
+            continue
+        }
+        if tag.starts_with("meta") && tag.len()>4 && pst_html_space(tag.byte(4)) {
+            let i=4u64
+            let direct=""
+            let content=""
+            let equiv=""
+            while i<tag.len() {
+                while i<tag.len() && (pst_html_space(tag.byte(i)) || tag.byte(i)==47) {i+=1}
+                let begin=i
+                while i<tag.len() && !pst_html_space(tag.byte(i)) && tag.byte(i)!=61 && tag.byte(i)!=47 {i+=1}
+                if i==begin {i+=1;continue}
+                let key=tag[begin..i]
+                while i<tag.len() && pst_html_space(tag.byte(i)) {i+=1}
+                if i==tag.len() || tag.byte(i)!=61 {continue}
+                i+=1
+                while i<tag.len() && pst_html_space(tag.byte(i)) {i+=1}
+                let quote=if i<tag.len() && (tag.byte(i)==34 || tag.byte(i)==39) {let q=tag.byte(i);i+=1;q} else {0u8}
+                let first=i
+                while i<tag.len() && (if quote!=0 {tag.byte(i)!=quote} else {!pst_html_space(tag.byte(i)) && tag.byte(i)!=47}) {i+=1}
+                let value=tag[first..i]
+                if quote!=0 && i<tag.len() {i+=1}
+                if key=="charset" && direct=="" {direct=value.clone()}
+                if key=="content" && content=="" {content=value.clone()}
+                if key=="http-equiv" && equiv=="" {equiv=value.clone()}
+            }
+            if direct!="" {return pst_html_codepage(direct)?}
+            if equiv=="content-type" {
+                let marker=content.find("charset=") ?? content.len()
+                if marker<content.len() {
+                    let value=content[marker+8..].trim()
+                    let stop=value.find(";") ?? value.len()
+                    return pst_html_codepage(value[..stop].trim())?
+                }
+            }
+        }
+        at=end+1
+    }
+    0
+}
+
+fn pst_html_text(bytes:[u8],codepage:u64) -> str needs {Unicode} fails {std.Malformed} {
+    let cp=if codepage!=0 {codepage} else {pst_html_declared(bytes)?}
+    let text=if cp==20127 {
+        for b in bytes {require(b<128)?}
+        std.text.from_utf8_slice(bytes)?
+    } else if cp==50220 {
+        let decoded=decode_legacy(bytes,"iso-2022-jp")?
+        require(!decoded.contains("�"))?
+        decoded
+    } else if cp==28591 {charset_text(bytes,"iso-8859-1")?}
+    else if (cp>=28592 && cp<=28599) || cp==28603 || cp==28605 {
+        let n=cp-28590
+        pst_legacy_roundtrip(bytes,"iso-8859-$n")?
+    } else if cp==0 {std.text.from_utf8_slice(bytes)?} else {pst_decode_bytes(bytes,cp)?}
+    basic_html(text)?
+}
+
+test "PST HTML respects explicit and declared encodings" {
+    provide {Unicode} {
+        let latin=[60u8,112u8,62u8,99u8,97u8,102u8,233u8,60u8,47u8,112u8,62u8]
+        assert pst_html_text([27u8,36u8,66u8,36u8,34u8,27u8,40u8,66u8],50220)?=="あ"
+        assert pst_html_text(b"hello",20127)?=="hello"
+        assert pst_html_text([164u8],28605)?=="€"
+        assert pst_html_text([208u8],28599)?=="Ğ"
+        assert pst_html_codepage("iso-8859-15")?==28605
+        assert try {let _=pst_html_text(latin,20127)?;false} catch {std.Malformed {..}=>true}
+        assert pst_html_text(latin,28591)?=="café"
+        assert pst_html_text(latin,1252)?=="café"
+        let declared=std.bytes.Bytes.new()
+        declared.push_str("<meta charset=windows-1252><p>caf")
+        declared.push_byte(233)
+        declared.push_str("</p>")
+        assert pst_html_text(declared,0)?=="café"
+        let header=std.bytes.Bytes.new()
+        header.push_str("<meta http-equiv=content-type content=\"text/html; charset=windows-1252\"><p>caf")
+        header.push_byte(233)
+        header.push_str("</p>")
+        assert pst_html_text(header,0)?=="café"
+        let cyrillic=std.bytes.Bytes.new()
+        cyrillic.push_str("<p>")
+        cyrillic.push_bytes([207u8,240u8,232u8,226u8,229u8,242u8])
+        cyrillic.push_str("</p>")
+        assert pst_html_text(cyrillic,1251)?=="Привет"
+        assert try {let _=pst_html_text([129u8],1252)?;false} catch {std.Malformed {..}=>true}
+        assert try {let _=pst_html_text(latin,0)?;false} catch {std.Malformed {..}=>true}
+        assert try {let _=pst_html_text(latin,42)?;false} catch {std.Malformed {..}=>true}
+        assert try {let _=pst_html_text(b"<meta charset=unknown><p>x</p>",0)?;false} catch {std.Malformed {..}=>true}
+        assert pst_html_text(b"<title><meta charset=unknown></title><p>ok</p>",0)?.contains("ok")
+        assert pst_html_declared(b"<textarea><meta charset=unknown></textarea><meta charset=utf-8>")?==65001
+        assert pst_html_text(b"<!-- <meta charset=unknown> --><p>ok</p>",0)?=="ok"
+        assert pst_html_text(b"<meta charset=unknown><p>ok</p>",65001)?=="ok"
+    }
+}

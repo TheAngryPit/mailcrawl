@@ -1,0 +1,11 @@
+(version 1)
+(deny default)
+(import "system.sb")
+(allow process-exec (literal (param "PROGRAM")))
+(allow file-read* file-map-executable
+    (literal (param "PROGRAM"))
+    (subpath (param "LIBRARY"))
+    (subpath "/usr/lib") (subpath "/System/Library"))
+(allow file-read* (literal (param "INPUT")) (subpath "/dev/fd") (literal "/dev/null"))
+(allow file-read* file-write* (subpath (param "SCRATCH")))
+(allow sysctl-read)

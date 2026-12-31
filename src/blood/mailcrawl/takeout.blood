@@ -1,0 +1,122 @@
+namespace mailcrawl
+
+struct MboxBlock {kind:str="unread",separator:str=""}
+
+fn mbox_block(path:str,offset:u64,mid:str,root:str) -> MboxBlock needs {std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed} {
+    require(root!="" && path.starts_with(append_suffix(root,"/")) && lab_root(path)?==root)?
+    let meta=private_item(path,.File)?
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    require(std.sys.Fs.stat_fd(fd)?==meta && offset<meta.len)?
+    if offset>0 {
+        let span=if offset>65536 {65536} else {offset}
+        let before=std.sys.Fs.read_exact_at(fd,offset-span,span)?
+        require(before[span-1]==10)?
+        let i=span-1
+        while i>0 && before[i-1]==13 {i=i-1}
+        require(i==0 && span==offset || i>0 && before[i-1]==10)?
+    }
+    let bytes=std.sys.Fs.read_exact_at(fd,offset,if meta.len-offset<69632 {meta.len-offset} else {69632})?
+    require(std.sys.Fs.stat_fd(fd)?==meta && private_item(path,.File)?==meta)?
+    let i:u64=0
+    let end=std.bytes.next_line(bytes,mut i)
+    require(end<=4096)?
+    let sep=std.text.from_utf8_lossy(bytes[..end])
+    let actual=id(separator_id(sep))
+    require(actual!="" && actual==mid)?
+    let labels=false
+    while i<bytes.len() && i<65536 {
+        let start=i
+        let here=std.bytes.next_line(bytes,mut i)
+        if here==start {break}
+        if bytes[start]==32 || bytes[start]==9 {continue}
+        let line=std.text.from_utf8_lossy(bytes[start..here])
+        let colon=line.find(":") ?? break
+        let key=lower(line[..colon].trim())
+        if key=="x-gmail-labels" {labels=true;break}
+        if !key.starts_with("x-gm-") && !key.starts_with("x-gmail-") && !key.starts_with("x-google-") {break}
+    }
+    MboxBlock {kind:if labels {"takeout"} else {"plain"},separator:move sep}
+}
+
+fn mbox_facts(raw:str,mid:str,root:str) -> MboxBlock needs {std.sys.Fs,std.os.Libc} {
+    if !raw.starts_with("mbox:") {return MboxBlock {}}
+    let pos:u64=0
+    for i in 5..raw.len() {if raw.byte(i)==35 {pos=i}}
+    if pos<=5 || pos+1==raw.len() || raw.len()-pos>13 {return MboxBlock {}}
+    for i in pos+1..raw.len() {if raw.byte(i)<48 || raw.byte(i)>57 {return MboxBlock {}}}
+    let offset=std.num.parse_u64(raw[pos+1..]) ?? return MboxBlock {}
+    mbox_block(raw[5..pos].clone(),offset,mid,root) ?? MboxBlock {}
+}
+fn drop_orphan_labels(mut db:Connection) needs {SQLite,std.Unsafe} fails {SqlError} {
+    exec(mut db,"DELETE FROM labels WHERE gmail_label_id LIKE 'mbox:%' AND NOT EXISTS (SELECT 1 FROM message_labels ml WHERE ml.account_id=labels.account_id AND ml.gmail_label_id=labels.gmail_label_id)",[])?
+}
+
+fn clean_provisional(mut db:Connection) needs {SQLite,std.Unsafe} fails {SqlError} {
+    exec(mut db,"DELETE FROM message_labels WHERE gmail_label_id LIKE 'mbox:%' AND msg_pk IN (SELECT m.msg_pk FROM messages m JOIN threads t USING(thread_pk) WHERE m.gmail_message_id LIKE 'rfc822:%' OR m.raw_path LIKE 'mbox:%' AND t.gmail_thread_id LIKE 'mbox:%')",[])?
+    drop_orphan_labels(mut db)?
+}
+
+fn verified_labels(mut db:Connection,root:str,map:std.Map<str,str>,apply:bool) -> Vec<str> needs {Unicode,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,std.Malformed} {
+    let found=std.Map.new<str,bool>()
+    let rows=query(mut db,"SELECT json_object('pk',cast(m.msg_pk as text),'old',l.gmail_label_id,'name',l.name,'path',m.raw_path,'mid',m.gmail_message_id) FROM message_labels ml JOIN labels l USING(account_id,gmail_label_id) JOIN messages m USING(msg_pk) WHERE l.gmail_label_id LIKE 'mbox:%' ORDER BY m.msg_pk",[])?
+    let last=""
+    let facts=MboxBlock {}
+    for raw in rows {
+        let row=json_value(raw)?
+        let pk=json_text(row,"pk")
+        let name=json_text(row,"name")
+        let old=json_text(row,"old")
+        if !apply && found.contains_str(name) {continue}
+        if pk!=last {
+            facts=mbox_facts(json_text(row,"path"),json_text(row,"mid"),root)
+            last=pk.clone()
+        }
+        if facts.kind=="unread" {continue}
+        if facts.kind=="takeout" {
+            let target=takeout_id(name,map)?
+            if target=="" || target.starts_with("pseudo:") {found.insert(name.clone(),true);continue}
+            if !apply || target==old {continue}
+            exec(mut db,"INSERT OR IGNORE INTO labels(account_id,gmail_label_id,name,kind,seen_at) SELECT 1,?1,?1,'system',0 WHERE NOT EXISTS (SELECT 1 FROM labels WHERE account_id=1 AND name=?1)",[target.clone()])?
+            if sql(mut db,"SELECT 1 FROM labels WHERE account_id=1 AND gmail_label_id=?",[target.clone()])?=="" {continue}
+            exec(mut db,"INSERT OR IGNORE INTO message_labels(msg_pk,account_id,gmail_label_id,observed_at) SELECT msg_pk,account_id,?,observed_at FROM message_labels WHERE msg_pk=? AND gmail_label_id=?",[target.clone(),pk.clone(),old.clone()])?
+        }
+        if apply {exec(mut db,"DELETE FROM message_labels WHERE msg_pk=? AND gmail_label_id=?",[pk.clone(),old.clone()])?}
+    }
+    if apply {drop_orphan_labels(mut db)?}
+    let names=found.keys()
+    std.sort.sort_by_key(mut names) {n=>n.clone()}
+    move names
+}
+
+fn recover_dates(mut db:Connection,root:str,old:bool) needs {SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError} {
+    if old {exec(mut db,"UPDATE messages SET date_trusted=0 WHERE raw_path IS NULL OR substr(raw_path,1,5)!='mbox:'",[])?}
+    let now=clock_seconds(mut db)?.to_u64()
+    let stmt=mailcrawl.rows.open(db,"SELECT msg_pk,raw_path,gmail_message_id FROM messages WHERE substr(raw_path,1,5)='mbox:' ORDER BY msg_pk")?
+    defer mailcrawl.rows.Cursor.close(move stmt)
+    while stmt.next()? {
+        let facts=mbox_facts(stmt.text(1)?,stmt.text(2)?,root)
+        if facts.kind=="unread" {continue}
+        let r=mbox_receipt(mut db,facts.separator,"",now)?
+        if r.trusted {exec(mut db,"UPDATE messages SET internal_date=?,date_trusted=1 WHERE msg_pk=?",[r.stamp.clone(),stmt.text(0)?])?}
+        else if old {exec(mut db,"UPDATE messages SET date_trusted=0 WHERE msg_pk=?",[stmt.text(0)?])?}
+    }
+}
+fn repair_labels(mut db:Connection,root:str,mapping:std.Map<str,str>,aliases:OwnerAliases,old:bool,empty:bool) -> Vec<str> needs {Unicode,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,std.Malformed} {
+    let digest=mapping_digest(mapping)
+    let current=!old && sql(mut db,"SELECT value FROM cursors WHERE stream='takeout_label_map' AND account_id=1",[])?==digest
+    clean_provisional(mut db)?
+    let names=verified_labels(mut db,root,mapping,!current && !empty)?
+    if !current && !empty {
+        if old {exec(mut db,"UPDATE messages SET is_from_me=EXISTS(SELECT 1 FROM message_labels ml WHERE ml.msg_pk=messages.msg_pk AND ml.gmail_label_id='SENT')",[])?}
+        else {let _=owner_report(mut db,aliases,true)?}
+        recover_dates(mut db,root,old)?
+    }
+    if !current {exec(mut db,"INSERT OR REPLACE INTO cursors(account_id,stream,value,updated_at) SELECT account_id,'takeout_label_map',?,0 FROM accounts",[digest.clone()])?}
+    move names
+}
+
+fn status_labels(mut db:Connection,a:Args,root:str) -> str needs {Unicode,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.Malformed} {
+    let names=verified_labels(mut db,root,takeout_map(a)?,false)?
+    std.text.join(["{\"ok\":true,\"takeout_unmapped\":",std.json.encode(names),"}"],"")
+}

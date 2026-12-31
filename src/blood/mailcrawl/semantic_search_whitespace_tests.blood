@@ -1,0 +1,4 @@
+namespace mailcrawl
+test "search quotes Unicode and control whitespace as separate words" {
+ assert quote_query("alpha beta gamma\u{1c}delta") == "\"alpha\" \"beta\" \"gamma\" \"delta\""
+}

@@ -1,0 +1,320 @@
+namespace mailcrawl
+
+priv struct PstIndex { compact:bool=false, subs:Vec<u64>=[] }
+priv struct PstProperties { data:PstHeap, rows:Vec<u8>, subs:Vec<PstNode> }
+priv struct PstProjection { stream:bool, offset:u64, folders:str, messages:str }
+
+priv fn pst_find_node(nodes:[PstNode],id:u64) -> PstNode fails {std.Malformed} {
+    let lo=0u64
+    let hi=nodes.len()
+    while lo<hi {
+        let mid=(lo+hi)/2
+        if nodes[mid].nid==id {return nodes[mid]}
+        if nodes[mid].nid<id {lo=mid+1} else {hi=mid}
+    }
+    fail std.Malformed {at:id}
+}
+
+priv fn pst_properties(fd:std.os.Fd,mut c:PstNdbCursor,n:PstNode) -> PstProperties needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let data=pst_heap_open(fd,mut c,n.bid)?
+    let rows=pst_pc_rows(data)?
+    PstProperties {data:move data,rows:move rows,subs:pst_subnodes(fd,mut c,n.sub)?}
+}
+
+priv fn pst_entry(pc:PstProperties,key:u64) -> Option<(u64,u64)> fails {std.Malformed} {
+    let lo=0u64
+    let hi=pc.rows.len()/8
+    while lo<hi {
+        let mid=(lo+hi)/2
+        let tag=pst_ndb_le(pc.rows,mid*8,2)?
+        if tag==key {
+            return .Some((pst_ndb_le(pc.rows,mid*8+2,2)?,pst_ndb_le(pc.rows,mid*8+4,4)?))
+        }
+        if tag<key {lo=mid+1} else {hi=mid}
+    }
+    .None
+}
+
+priv fn pst_prop(pc:PstProperties,key:u64,kind:u64) -> Option<u64> fails {std.Malformed} {
+    let .Some(entry)=pst_entry(pc,key)? else {return .None}
+    let (actual,value)=entry
+    require(actual==kind)?
+    .Some(value)
+}
+
+priv fn pst_value(fd:std.os.Fd,mut c:PstNdbCursor,pc:PstProperties,hid:u64) -> Vec<u8> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    if (hid & 31)==0 {return pst_heap_item(pc.data,hid)?}
+    let node=pst_find_node(pc.subs,hid)?
+    require((hid & 31)==31 && node.bid!=0 && node.sub==0)?
+    pst_data(fd,mut c,node.bid,8388608)?
+}
+
+priv fn pst_string(fd:std.os.Fd,mut c:PstNdbCursor,pc:PstProperties,key:u64) -> str needs {Unicode,std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let .Some(entry)=pst_entry(pc,key)? else {return "null"}
+    let (kind,hid)=entry
+    require(kind==31 || kind==30)?
+    if hid==0 {return "null"}
+    let bytes=pst_value(fd,mut c,pc,hid)?
+    let value=if kind==31 {pst_unicode_property(bytes)?} else {
+        pst_string8(bytes,pst_prop(pc,0x3ffd,3)? ?? 0u64)?
+    }
+    std.json.encode(value)
+}
+
+priv fn pst_encoded(bytes:[u8]) -> str {
+    let s="\""
+    std.enc.push_base64(mut s,bytes,bytes.len(),.Standard)
+    s.push("\"")
+    s
+}
+
+priv fn pst_binary(fd:std.os.Fd,mut c:PstNdbCursor,pc:PstProperties,key:u64) -> Vec<u8> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let .Some(hid)=pst_prop(pc,key,258)? else {return []}
+    if hid==0 {return []}
+    pst_value(fd,mut c,pc,hid)?
+}
+
+priv fn pst_body_formats(fd:std.os.Fd,mut c:PstNdbCursor,pc:PstProperties) -> (str,str,str,str) needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let bytes=pst_binary(fd,mut c,pc,0x1013)?
+    let html=if bytes.len()==0 {"null"} else {pst_encoded(bytes)}
+    let packed=pst_binary(fd,mut c,pc,0x1009)?
+    if packed.len()==0 {return (html,"null","null","absent")}
+    let (decoded,status)=pst_rtf_decode(packed)?
+    (html,pst_encoded(decoded),pst_encoded(packed),status)
+}
+
+priv fn pst_object(pc:PstProperties) -> PstNode fails {std.Malformed} {
+    let hid=pst_prop(pc,0x3701,13)? ?? fail std.Malformed {at:0}
+    let obj=pst_heap_item(pc.data,hid)?
+    require(obj.len()==8)?
+    pst_find_node(pc.subs,pst_ndb_le(obj,0,4)?)?
+}
+
+priv fn pst_payload(fd:std.os.Fd,mut c:PstNdbCursor,pc:PstProperties,method:u64,out:std.os.Fd,stream:bool,limit:u64,emit:bool) -> (u64,str,str) needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let binary:Option<u64>=if method==1 {pst_prop(pc,0x3701,258)?} else {.None}
+    let hid=binary ?? 0u64
+    let bid=if method==6 {pst_object(pc)?.bid} else if (hid & 31)!=0 {pst_find_node(pc.subs,hid)?.bid} else {0u64}
+    if stream && bid!=0 {
+        let (size,hash)=pst_write_data(fd,mut c,bid,out,limit,emit)?
+        require(size>0 || (method==1 && (pst_prop(pc,0x0e20,3)? ?? 1u64)==0))?
+        return (size,hash,"null")
+    }
+    let data=if bid!=0 {pst_data(fd,mut c,bid,limit)?} else if hid!=0 {pst_heap_item(pc.data,hid)?} else {Vec.new<u8>()}
+    require(data.len()<=limit)?
+    if data.len()==0 {
+        // AttachSize can include metadata. A present binary property can be empty.
+        require(method==1 && (binary==.Some(0) || (pst_prop(pc,0x0e20,3)? ?? 1u64)==0))?
+    }
+    if stream && emit {std.sys.Fs.write_all(out,data)?}
+    (data.len(),std.enc.hex_32(std.crypto.sha256(data)),if stream {"null"} else {pst_encoded(data)})
+}
+
+priv fn pst_message_json(fd:std.os.Fd,mut c:PstNdbCursor,node:PstNode,folder:u64,parent:u64,slot:u64,depth:u64,path:str,parent_path:str,out:std.os.Fd,stream:bool,mut offset:u64,mut messages:str,mut index:PstIndex) needs {Unicode,std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    require(depth<=8)?
+    if index.compact {index.subs.push(node.sub)}
+    let pc=pst_properties(fd,mut c,node)?
+    let id=node.nid
+    let recipients="null"
+    let ids=Vec.new<u64>()
+    for sub in pc.subs {
+        if sub.nid==0x692 || sub.nid==0x671 {
+            let data=pst_heap_open(fd,mut c,sub.bid)?
+            if sub.nid==0x692 {
+                let codepage=pst_prop(pc,0x3ffd,3)? ?? 0u64
+                recipients=pst_recipients_with_subnodes(fd,mut c,data,sub.sub,codepage)?
+            }
+            else {ids=pst_table_ids_with_subnodes(fd,mut c,data,sub.sub)?}
+        }
+    }
+    require(ids.len()<=1024)?
+    let subject=pst_string(fd,mut c,pc,55)?
+    let body=pst_string(fd,mut c,pc,4096)?
+    let path_json=std.json.encode(path)
+    let parent_path_json=if parent_path.is_empty() {"null"} else {std.json.encode(parent_path)}
+    let (html,rtf,rtf_compressed,rtf_status)=pst_body_formats(fd,mut c,pc)?
+    let headers=pst_string(fd,mut c,pc,0x007d)?
+    let sender_name=pst_string(fd,mut c,pc,0x0c1a)?
+    let sender_email=pst_string(fd,mut c,pc,0x0c1f)?
+    let to=pst_string(fd,mut c,pc,0x0e04)?
+    let cc=pst_string(fd,mut c,pc,0x0e03)?
+    let bcc=pst_string(fd,mut c,pc,0x0e02)?
+    let date="null"
+    if pst_prop(pc,0x0e06,64)? is .Some(hid) {
+        let bytes=pst_heap_item(pc.data,hid)?
+        require(bytes.len()==8)?
+        date=dec(pst_ndb_le(bytes,0,8)?)
+    }
+    if !messages.is_empty() {messages.push(",")}
+    messages.push("{\"folder\":$folder,\"id\":$id,\"path\":$path_json,\"parent_path\":$parent_path_json,\"recipients\":$recipients,\"parent_attachment\":$parent,\"slot\":$slot,\"subject\":$subject,\"body\":$body,\"html_base64\":$html,\"rtf_base64\":$rtf,\"rtf_compressed_base64\":$rtf_compressed,\"rtf_status\":\"$rtf_status\",\"headers\":$headers,\"sender_name\":$sender_name,\"sender_email\":$sender_email,\"to_display\":$to,\"cc_display\":$cc,\"bcc_display\":$bcc,\"delivery_filetime\":$date")
+    if html!="null" && stream {
+        let cp=pst_prop(pc,0x3fde,3)? ?? (pst_prop(pc,0x3ffd,3)? ?? 0u64)
+        if cp!=0 {messages.push(",\"html_codepage\":$cp")}
+    }
+    let rfc822_message_id=pst_string(fd,mut c,pc,0x1035)?
+    if rfc822_message_id!="null" {messages.push(",\"rfc822_message_id\":$rfc822_message_id")}
+    let in_reply_to=pst_string(fd,mut c,pc,0x1042)?
+    if in_reply_to!="null" {messages.push(",\"in_reply_to\":$in_reply_to")}
+    let references_hdr=pst_string(fd,mut c,pc,0x1039)?
+    if references_hdr!="null" {messages.push(",\"references_hdr\":$references_hdr")}
+    messages.push(",\"attachments\":[")
+    let nested_messages=""
+    for i in 0..ids.len() {
+        let part=pst_find_node(pc.subs,ids[i])?
+        require((part.nid & 31)==5)?
+        let props=pst_properties(fd,mut c,part)?
+        let method=pst_prop(props,0x3705,3)? ?? fail std.Malformed {at:0}
+        let short_name=pst_string(fd,mut c,props,0x3704)?
+        let long_name=pst_string(fd,mut c,props,0x3707)?
+        if i>0 {messages.push(",")}
+        let part_id=part.nid
+        messages.push("{\"id\":$part_id,\"slot\":$i,\"method\":$method,")
+        if method==1 || method==6 {
+            let limit=pst_payload_limit(c.size,stream)
+            require(offset<=limit)?
+            let (size,hash,payload)=pst_payload(fd,mut c,props,method,out,stream,limit-offset,!index.compact)?
+            messages.push("\"size\":$size,\"sha256\":\"$hash\",\"payload_base64\":$payload,")
+            if stream {messages.push("\"payload_offset\":$offset,")}
+            offset+=size
+        } else {
+            messages.push("\"size\":null,\"sha256\":null,\"payload_base64\":null,")
+            if method==5 {
+                let child=pst_object(props)?
+                pst_message_json(fd,mut c,child,folder,part_id,0,depth+1,"$path/$i",path,out,stream,mut offset,mut nested_messages,mut index)?
+            } else {require(method==2 || method==3 || method==4 || method==7)?}
+        }
+        messages.push("\"short_name\":$short_name,\"long_name\":$long_name")
+        if method==2 || method==3 || method==4 || method==7 {
+            let long_path=pst_string(fd,mut c,props,0x370d)?
+            let reference=if long_path=="null" {pst_string(fd,mut c,props,0x3708)?} else {long_path}
+            messages.push(",\"reference_path\":$reference")
+        }
+        messages.push("}")
+        require(!stream || messages.len()+nested_messages.len()<=16777216)?
+    }
+    messages.push("]}")
+    if !nested_messages.is_empty() {messages.push(","); messages.push(nested_messages)}
+}
+
+priv fn pst_folder_json(fd:std.os.Fd,mut c:PstNdbCursor,nodes:[PstNode],node:PstNode,parent:u64,depth:u64,out:std.os.Fd,mut result:PstProjection) needs {Unicode,std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    require(depth<=64)?
+    let id=node.nid
+    let name=if parent==0 {"null"} else {let props=pst_properties(fd,mut c,node)?; pst_string(fd,mut c,props,0x3001)?}
+    let count=0u64
+    for child in nodes {
+        if child.parent==id && (child.nid & 31)==4 {
+            let index=PstIndex {}
+            pst_message_json(fd,mut c,child,id,0,count,0,"$id/$count","",out,result.stream,mut result.offset,mut result.messages,mut index)?
+            count+=1
+            require(!result.stream || result.messages.len()+result.folders.len()<=16777216)?
+        }
+    }
+    if !result.folders.is_empty() {result.folders.push(",")}
+    result.folders.push("{\"id\":$id,\"parent\":$parent,\"name\":$name,\"messages\":$count}")
+    for child in nodes {
+        let kind=child.nid & 31
+        if child.parent==id && child.nid!=id && (kind==2 || kind==3) {
+            pst_folder_json(fd,mut c,nodes,child,id,depth+1,out,mut result)?
+        }
+    }
+}
+
+fn pst_read(directory:str,source:str,scratch:str,stream:bool) -> str needs {Unicode,std.sys.Fs,std.os.Libc} fails {std.Malformed,std.sys.IoError} {
+    require(lab_root(source)?==lab_root(directory)?)?
+    let size=private_item(source,.File)?.len
+    require(size<=1073741824 && (stream || size<=40000000))?
+    let name=staging_name(join_path(scratch,"snapshot"))
+    let writer=create_private(name)?
+    defer std.sys.Fs.close_quiet(move writer)
+    let reader=try {std.sys.Fs.open(name,.ReadNonBlockNoFollow)?} catch {e=>{unlink_owned(name);fail e}}
+    defer std.sys.Fs.close_quiet(move reader)
+    std.sys.Fs.remove(name)?
+    require(std.sys.Fs.stat_fd(reader)?==std.sys.Fs.stat_fd(writer)?)?
+    let digest=pst_snapshot(source,writer,size)?
+    let allowed=digest=="4a2b1c87b7db2455370e8c253e41f00f54014f9f942e8fea0d4387e6e58abb4d" ||
+         digest=="bf5c90abb584ac154fae47c40acc4d01cafa7af74ce8bf147c2402073733157d" ||
+         digest=="fb1777b0311e6cc0286f7c40adae22ebb6649703726d73a740751b553a964291" ||
+         digest=="fcc2f84ae1c83502d50403854f4af9abdb8d3285d19811aaae72b7e579b8f5ca" ||
+         digest=="fd9671b07c497c6aa9b81463be08013c6c6d7dc63c2f72a4356e526d9986602e" ||
+         digest=="764a1bbc4bc99610600a25b51b6b1879f4959e5886c0439b11eb8ec97631be8c" ||
+         digest=="bb17237c82c944d0eee882cf3e809040645f3061b3f9223259a9460b7d58a95e" ||
+         digest=="f6dd36bba7943fcf8d6c68efcf2444712e08c28c6bac82f7ecad376714cdc349" ||
+         digest=="264157cf5ef3fdd2d1d7e6865b14e35962deb10f7a1431fe2e13b5eca5a061d8" ||
+         digest=="00e8f0c38f5fd6a712fcbbb772a0d05dcdd299407cafaa5fa50962091e74f0e0" ||
+         digest=="3c9a521fe8cd4f2b871b838f378185ee7f2e50d2232fd93a83431bd2290b1fb5" ||
+         digest=="651e9e103420abe6003e38237647a30df5e36d1664ca1ee3067a523be575709f" ||
+         digest=="35068e76fe0a512ab7e0311f594f85722363d1855a96970f7a5efacf221ec87f" ||
+         digest=="5b7b3fb7c5884c60789ca1e8308023264074750c6f0ce5184de2b36226c9a467" ||
+         digest=="593698c60a5f0db6ec9af0a4c28ece11cfd3ccf725f9169758c3a07c45ffe0f7" ||
+         digest=="f962fb63113761cce39b2060c5202f47aa30ceffc925d6e260cdb9326dca1c7c" ||
+         digest=="37adc4826e4c8a7ea0b44397b8bb5abf8d5137acaa1e474810090b9db50201a4" ||
+         digest=="302799761bdf4fc918375044d12d4fdd94186584516a8d873ccfbb8a37155991" ||
+         digest=="d2873f4b60eac80d762f4ab16e5848c1ae0b8cc11b74de51754d418d670af6cc" ||
+         digest=="b53c90c042ce071258d94d9d389fe50c3238f4ae2369124ce2d1c9524c0b7f79" ||
+         digest=="56d4381af478909a94b81b5f5c497bd46b925ba059cea6c078e4e31b517fe69e" ||
+         digest=="d3667129faeb4446059a46125c64c543e99872ddd431ecec07ad7101795a12fc" ||
+         digest=="88d897330c9482d51087c6d8f9f807f03bbbaa8281b20db1a8febd66c7a5fb6a" ||
+         digest=="b8b7853328dac83173ad47979e130b6961d228769d23c1e54f0e561e2b5dbb1d" ||
+         digest=="3a35b21f2f0b3aa331b20ed6a796d5f3507f449f0727ad8964d1c3ced36f70a1" ||
+         digest=="d9ba0716a6c315360882778e33a4a57c2f6cd6cda1a4e20d202170185e124565" ||
+         digest=="48cd50a3a0ab6622d3d0841e3e1a7070ff7903ac50bd728b221f1f5d1e4d2d15" ||
+         digest=="2f382db086861eafd6b619282749ce8322d2eb07525cb331eec4e3224ec65c28" ||
+         digest=="a86281b69a337fc35dfb0308ea945db6cb86f3124da02a08947a67e2838af725" ||
+         digest=="1b65f60eadcfe29a1a98261b6bbbaf12b6cf1d34e58dd37ca2f475010ae46703" ||
+         digest=="2554391875d1b916cf1f8b70a9ab13adc49d4721351465613a1b1517555999b2" ||
+         digest=="07b14679cd716f7a9378ccb914d06e016d469f0b3070a883460ff73bb31dcc88" ||
+         digest=="e1d0847d69279ae2b57a0af8beafc88204dd9c2981257230bbd7bbb8d41ea6fc" ||
+         digest=="7f568444be6ca9ca57e578979cd885f824b804e7a1c4fbc959d7f3f3a374b53c" ||
+         digest=="ec541e1e2bdc7b74cff8cf7d316a3568460ceb54d13b1ea6bb5de061f3eb687c" ||
+         digest=="a9dd19df908c2ddfd6fa0a9eed8da259af4a9739aeaa330561687219ffd00a7a" ||
+         digest=="ca42c574475aff22edaec848bbe7bb385bd291bab776b78f8aca7ebc6c7378f9" ||
+         digest=="e0dad09888fedd4e5e94ec854618d8d31292460118d356aed351ae69887597cd" ||
+         digest=="5a9a92fed97fe240f61d42cf397155ca2e768985805a2b0f7a4e12a56a73584b" ||
+         digest=="0c2a68006c64c448edfb51172bcc59fae3a11e12857cfadc56c0bded6c025510" ||
+         digest=="b6b5275afb37d278b16917b498962c90e85d4f320bc31503e022a2b395715e54" ||
+         digest=="cbfb04116868c09671e3692525ea947a03299ff0ed55a63773083d92e3797ff1" ||
+         digest=="e912b64e6eb0c82c3791eaf0d979233881b7a6a540e63fe3f4c306102cc8efbc" ||
+         digest=="98c1bd6fcd71204c0c5a13694968ef1feb5a814f237491116b321e8bd1fd9b09" ||
+         digest=="98a3c29fee88bd2eedc5e655b6e99184115b7ef8f6d48556a2e520415be28c35" ||
+         digest=="fae9114f910e449ca6ec8f75847655bd7dc573dbee9e322d6da81112a196bc81" ||
+         digest=="6d2fec5319b1abdaaf4c27a0478afa246d7bfd1f77334115f5b82fe22e858230" ||
+         digest=="cb184f82f990a5125f72f6119c99e1bf58f648b518f5c4fec009aa1fc5d43cc2" ||
+         digest=="418348e4f66e12103e42c35718fa8d0eddbcd98c0a3c7cf98803e19a13de395c" ||
+         digest=="b7bb0b51b6805867a1dec8e8a6bee95ff38b32a97350091557f23c3233147da0" ||
+         digest=="9f5c662599fd69d4a3085cbc7163694efc4d553b50861511b7407cbd12acfe28" ||
+         digest=="9b12efe804ce25a7a6712e9235a344dc79da5a8376ba51e97d6094c048802d66" ||
+         digest=="12cb10acdad888c221fbf1716fe37594d9f47eea0dc6fb636da2b505a13a0813" ||
+         digest=="5feddaa3c98875b9d128995071b3b299c2861b316543bb45e35c6a6385f8e15f" ||
+         digest=="909c850d2853efda73df4e6f0542b7a13760e67f5c1c153b7ce561bacb13646d" ||
+         digest=="59d59036d367a1886193fc3ffb9e28bde08a80db592257abc9227d609050ecf1" ||
+         digest=="10c839db8bc95f04699437ebbd28e463ed979ac939d7aa07fb9f0a7ccc0743b0" ||
+         digest=="4185c3b6913966f6207b6b772c83d09f99a7e6d6a7f29ef7cd42c069c17fd588" ||
+         digest=="c8cb872b681c79bcdb00d81cb3a2ad98ad60be2f4382c72dae4f3c9549941abc" ||
+         digest=="801bab7dd81398a643fdfd8592e7e68eef5f846d982cfa7025cdfa4f1f911934" ||
+         digest=="b72efebedd8cc039b727af1fd14aa7eb1120419a6c7af520117d9f9c11990a90" ||
+         (stream && (digest=="104c2fbefaf35f4bf4010184299fa073435a595e86eb54bce897d20c433a5342" ||
+                     digest=="07bd4483e84ffcd434989002da929e89c55df3279cf8bc7359b3cc470a2e5fd9" ||
+                     digest=="9b6c15df6e46275156484a134a005143e5775d7094e8bd3190435dda022e6645" ||
+                     digest=="f58f670ac99e7735a8389c5474d534c04bbb4d3f18512522bfda018e23a09da6" ||
+                     digest=="661f13a4dc742c067e279db4b750dee7595e40c23a68426b4f48e5943cde9ddd"))
+    require(allowed)?
+    let out=create_private(join_path(scratch,"payloads"))?
+    defer std.sys.Fs.close_quiet(move out)
+    let c=pst_ndb_open(reader,size)?
+    let nodes=Vec.new<PstNode>()
+    let folder_count=0u64
+    while true {
+        let .Some(n)=pst_node_next(reader,mut c)? else {break}
+        let kind=n.nid & 31
+        if kind<2 || kind>4 {continue}
+        if kind!=4 {folder_count+=1}
+        nodes.push(n)
+        require(folder_count<=4096 && nodes.len()-folder_count<=4096)?
+    }
+    let result=PstProjection {stream:stream,offset:0,folders:"",messages:""}
+    pst_folder_json(reader,mut c,nodes,pst_find_node(nodes,290)?,0,0,out,mut result)?
+    let folders=result.folders
+    let messages=result.messages
+    let json="{\"sha256\":\"$digest\",\"folders\":[$folders],\"messages\":[$messages],\"coverage\":\"recipient_rows_partial_no_mime\"}\n"
+    require(json.len()<=134217728 && (!stream || json.len()<=16777216))?
+    json
+}

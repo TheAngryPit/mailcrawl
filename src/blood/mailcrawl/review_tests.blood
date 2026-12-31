@@ -1,0 +1,95 @@
+namespace mailcrawl
+
+test "a human row rolls back the full review batch and override cannot replace it" {
+    provide {SQLite,std.Unsafe} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        seed_decisions(mut db)?
+        transaction(mut db) {mut tx=>
+            let row=lookup_decision(mut tx,"2")?
+            let _=store_decision(mut tx,row,Decision {origin:"human",next_state:"reply",lane:"imbox",rule_id:"human"},1)?
+        }?
+        let denied=try {
+            transaction(mut db) {mut tx=>
+                for id in ["1","2"] {
+                    let choice=ReviewChoice {tid:id.clone(),state:"action",lane:"imbox",detail:"source"}
+                    let _=apply_review(mut tx,mut choice,1736121600,true)?
+                }
+            }?
+            false
+        } catch {Failure {detail,..}=>detail=="a human decision stays",_=>?}
+        assert denied
+        assert lookup_decision(mut db,"1")?.current.id==0
+        assert lookup_decision(mut db,"2")?.current.origin=="human"
+    }
+}
+
+test "a marked closure stays queued until kept or revived and undo restores its evidence" {
+    provide {SQLite,std.Unsafe,Unicode} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        seed_decisions(mut db)?
+        let now=1767225600i64
+        let args=Args {cmd:"review",action:"queue",account:"personal",flags:[Flag {key:"state",value:"screener"}]}
+        let event=json_value("{\"time_closure\":{\"lane\":\"paper_trail\",\"state\":\"reference\"},\"time_reason\":[\"last activity is old\"]}")?
+        exec(mut db,"UPDATE messages SET subject='à'||char(173,8238,8204,847,917505)||' vista',body_text='untrusted'||char(27,65039) WHERE thread_pk=1",[])?
+        transaction(mut db) {mut tx=>
+            let row=lookup_decision(mut tx,"1")?
+            let _=store_decision(mut tx,row,Decision {origin:"rule",rule_id:"5",next_state:"reference",source_detail:"time",lane:"paper_trail",evidence:[event.clone()]},now)?
+        }?
+        let before=review_queue(mut db,args,now)?
+        assert before.items.len()==1
+        let item=before.items[0]
+        assert json_text(item,"state")=="needs_review"
+        let mail=json_part(json_part(item,"time_closure"),"untrusted")
+        assert json_text(mail,"subject")=="à vista"
+        assert json_text(mail,"excerpt")=="untrusted"
+        let old=sql(mut db,"SELECT evidence FROM decisions",[])?
+        let action=parse_review(json_value("{\"thread_id\":\"1\",\"source_detail\":\"fixture\",\"action\":\"revive\",\"reason\":\"follow up\",\"kind\":\"opportunity\",\"state\":\"reply\"}")?)?
+        transaction(mut db) {mut tx=>
+            let result=apply_review(mut tx,mut action,now,false)?
+            require(truth(json_part(result,"changed")))?
+            let repeated=apply_review(mut tx,mut action,now,false)?
+            require(!truth(json_part(repeated,"changed")))?
+        }?
+        assert review_queue(mut db,args,now)?.items.is_empty()
+        let undo=Args {cmd:"review",action:"undo",account:"personal",flags:[Flag {key:"thread",value:"1"},Flag {key:"as-of",value:"1767225600"}]}
+        let _=review_undo(mut db,undo)?
+        assert sql(mut db,"SELECT evidence FROM decisions WHERE superseded_by IS NULL",[])?==old
+        assert review_queue(mut db,args,now)?.items.len()==1
+    }
+}
+
+test "review selection paginates without gaps, preserves arrays and skips undecided images" {
+    provide {SQLite,std.Unsafe,Unicode} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        seed_decisions(mut db)?
+        exec(mut db,"UPDATE threads SET image_only=1 WHERE thread_pk=1",[])?
+        exec(mut db,"WITH RECURSIVE n(i) AS (SELECT 5 UNION ALL SELECT i+1 FROM n WHERE i<277) INSERT INTO threads(thread_pk,account_id,gmail_thread_id) SELECT i,1,'t-'||i FROM n",[])?
+        exec(mut db,"INSERT INTO messages(account_id,gmail_message_id,thread_pk,subject,body_text,raw_sha256,provenance_hash,imported_at,door,internal_date) SELECT 1,gmail_thread_id,thread_pk,'synthetic',gmail_thread_id,'h','h',1,'owner-export',1736035200 FROM threads WHERE thread_pk>4",[])?
+        let args=Args {cmd:"review",action:"queue",account:"personal",flags:[Flag {key:"limit",value:"260"}]}
+        let page=review_queue(mut db,args,1736121600)?
+        assert page.items.len()==260
+        assert json_text(page.items[0],"thread_id")=="2"
+        for i in 3..260 {
+            let item=page.items[i]
+            let key=append_suffix("t-",dec(i+2))
+            assert json_text(item,"thread_id")==key
+            assert json_text(json_part(item,"untrusted"),"text")==key
+            assert json_part(item,"jev") is .List {..}
+            assert json_part(json_part(item,"untrusted"),"images") is .List {..}
+        }
+    }
+}
+
+test "only the selected local model can assign a decision to the requested thread" {
+    assert review_endpoint("http://127.0.0.1:4891/v1/?hint=omit",4891)?=="http://127.0.0.1:4891/v1/chat/completions"
+    for endpoint in ["https://example.com/v1","http://127.0.0.1:4892/v1","http://127.0.0.1:4891@example.com","http://localhost:48910/v1","http://127.0.0.1:4891/ \n"] {
+        assert try {let _=review_endpoint(endpoint,4891)?;false} catch {Failure {..}=>true}
+    }
+    let raw=json_value("{\"choices\":[{\"message\":{\"content\":\"{\\\"thread_id\\\":\\\"other\\\",\\\"state\\\":\\\"reply\\\",\\\"lane\\\":\\\"imbox\\\",\\\"origin\\\":\\\"human\\\"}\"}}]}")?
+    let choice=review_reply(raw,"expected","fixture")?
+    assert choice.tid=="expected" && choice.detail=="fixture" && choice.action=="set"
+    assert review_draft(choice,1).origin=="model"
+}

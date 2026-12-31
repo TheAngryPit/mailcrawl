@@ -1,0 +1,286 @@
+namespace mailcrawl
+
+shareable extern service SQLite {
+    fn backup_init(dest:u64, @ptr schema_dest:[u8], source:u64, @ptr schema_source:[u8]) -> u64 = "sqlite3_backup_init"
+    fn backup_step(job:u64, pages:i32) -> i32 = "sqlite3_backup_step"
+    fn backup_finish(job:u64) -> i32 = "sqlite3_backup_finish"
+    fn error_code(db:u64) -> i32 = "sqlite3_errcode"
+    fn schema(db:u64, @ptr script:[u8], callback:u64, arg:u64, error:u64) -> i32 = "sqlite3_exec"
+    fn open(@ptr path: [u8], @ptr mut out: [u64], flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    fn close(db: u64) -> i32 = "sqlite3_close"
+    fn compile(db: u64, @ptr sql: [u8], length: i32, @ptr mut out: [u64], @ptr mut tail: [u64]) -> i32 = "sqlite3_prepare_v2"
+    fn finalize(s: u64) -> i32 = "sqlite3_finalize"
+    fn bind(s: u64, pos: i32, @ptr text: [u8], len: i32, copier: i64) -> i32 = "sqlite3_bind_text"
+    fn bind_blob(s: u64, pos: i32, @ptr bytes: [u8], len: i32, copier: i64) -> i32 = "sqlite3_bind_blob"
+    fn count(s: u64) -> i32 = "sqlite3_bind_parameter_count"
+    fn step(s: u64) -> i32 = "sqlite3_step"
+    fn bytes(s: u64, i: i32) -> i32 = "sqlite3_column_bytes"
+    fn text(s: u64, i: i32) -> u64 = "sqlite3_column_text"
+    fn blob(s:u64,i:i32) -> u64 = "sqlite3_column_blob"
+    fn busy(s:u64) -> i32 = "sqlite3_stmt_busy"
+    fn reset(s: u64) -> i32 = "sqlite3_reset"
+    fn clear(s: u64) -> i32 = "sqlite3_clear_bindings"
+    fn timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn autocommit(db: u64) -> i32 = "sqlite3_get_autocommit"
+    fn threadsafe() -> i32 = "sqlite3_threadsafe"
+}
+
+linear struct Connection { db: u64, cache: mailcrawl.rows.Cache, poisoned:bool=false, vectors:bool=false, account:str="", email:str="", time_parser:Option<TimeScanner>=.None }
+@derive(Copy)
+struct SqlError { code: i32 }
+
+fn ok(rc: i32) fails { SqlError } {
+    if rc != 0 { fail SqlError { code: rc } }
+}
+
+fn connect(path: str, create: bool, wait_ms: i32) -> Connection needs { SQLite } fails { SqlError } {
+    open_database(path,if create {6} else {2},wait_ms)?
+}
+
+fn open_database(path:str, access:i32, wait_ms:i32) -> Connection needs { SQLite } fails { SqlError } {
+    if SQLite.threadsafe() == 0 || path.is_empty() || path.contains("\0") || wait_ms < 0 { fail SqlError { code: 21 } }
+    let bytes = std.bytes.of_str(path)
+    bytes.push(0)
+    let out = [0u64;1]
+    let flags: i32 = 0x01010000 | access
+    let rc = SQLite.open(bytes, mut out, flags, 0)
+    if rc != 0 {
+        if out[0] != 0 { let _ = SQLite.close(out[0]) }
+        fail SqlError { code: rc }
+    }
+    let timeout = SQLite.timeout(out[0], wait_ms)
+    if timeout != 0 {
+        let _ = SQLite.close(out[0])
+        fail SqlError { code: timeout }
+    }
+    Connection { db: out[0], cache: mailcrawl.rows.Cache.new() }
+}
+
+fn close(move conn: Connection) needs { SQLite } {
+    let Connection { db, cache, .. } = move conn
+    mailcrawl.rows.Cache.close(move cache)
+    let rc = SQLite.close(db)
+    assert rc == 0
+}
+
+fn batch(mut db:Connection, script:str) needs {SQLite} fails {SqlError} {
+    if script.contains("\0") || db.poisoned {fail SqlError {code:21}}
+    let b=std.bytes.of_str(script)
+    b.push(0)
+    ok(SQLite.schema(db.db,b,0,0,0))?
+}
+
+fn query(mut conn: Connection, sql: str, values: [str]) -> Vec<str> needs { SQLite, std.Unsafe } fails { SqlError } {
+    mailcrawl.rows.bound_rows(mut conn,sql,[],values)?
+}
+
+fn blob_query(mut conn:Connection, sql:str, blob:[u8], values:[str]) -> Vec<str> needs { SQLite, std.Unsafe } fails { SqlError } {
+    if blob.len()==0 || blob.len()>2147483647 {fail SqlError {code:18}}
+    mailcrawl.rows.bound_rows(mut conn,sql,blob,values)?
+}
+
+fn exec(mut conn: Connection, sql: str, values: [str]) needs { SQLite, std.Unsafe } fails { SqlError } {
+    let _ = query(mut conn,sql,values)?
+}
+
+fn rollback(mut conn: Connection) needs { SQLite, std.Unsafe } {
+    if SQLite.autocommit(conn.db) == 0 {
+        try {exec(mut conn,"ROLLBACK",[])?} catch {SqlError {..} => {conn.poisoned=true}}
+    }
+}
+
+fn transaction(mut conn: Connection, write: (mut Connection) -> () from { write } fails E) needs { SQLite, std.Unsafe } fails { SqlError, E } {
+    if SQLite.autocommit(conn.db) == 0 { fail SqlError { code: 21 } }
+    exec(mut conn,"BEGIN IMMEDIATE",[])?
+    errdefer rollback(mut conn)
+    write(mut conn)?
+    exec(mut conn,"COMMIT",[])?
+}
+
+fn sql(mut db:Connection, statement:str, params:[str]) -> str needs {SQLite,std.Unsafe} fails {SqlError} {
+    let rows=query(mut db,statement,params)?
+    if rows.len()>1 {fail SqlError {code:20}}
+    rows.try_pop() ?? ""
+}
+
+namespace mailcrawl.rows
+
+priv struct Entry {sql:str,handle:u64}
+pub linear enum Cache {Ready {entries:Vec<Entry>,next:u64}}
+
+priv fn Cache.new() -> Cache {.Ready {entries:[],next:0}}
+
+priv fn Cache.close(move cache:Cache) needs {mailcrawl.SQLite} {
+    match move cache {.Ready {entries,..}=>{
+        for entry in entries {let _=mailcrawl.SQLite.finalize(entry.handle)}
+    }}
+}
+
+priv fn lookup(cache:Cache,sql:str) -> u64 needs {mailcrawl.SQLite} {
+    match cache {.Ready {entries,..}=>{
+        for entry in entries {
+            if entry.sql==sql && mailcrawl.SQLite.busy(entry.handle)==0 {return entry.handle}
+        }
+    }}
+    0
+}
+
+priv fn keep(mut cache:Cache,move entry:Entry) needs {mailcrawl.SQLite} fails {mailcrawl.SqlError} {
+    let old=std.mem.replace<Cache>(mut cache,Cache.new())
+    let stored=false
+    let updated:Cache=match move old {.Ready {entries,next}=>{
+        let slots=move entries
+        let index=next
+        if slots.len()<64 {
+            slots.push(move entry)
+            stored=true
+        } else {
+            for _ in 0..64 {
+                if mailcrawl.SQLite.busy(slots[index].handle)==0 {
+                    let _=mailcrawl.SQLite.finalize(slots[index].handle)
+                    slots[index]=move entry
+                    stored=true
+                    index=(index+1)%64
+                    break
+                }
+                index=(index+1)%64
+            }
+        }
+        Cache.Ready {entries:move slots,next:index}
+    }}
+    let empty=std.mem.replace<Cache>(mut cache,move updated)
+    Cache.close(move empty)
+    if !stored {fail mailcrawl.SqlError {code:5}}
+}
+
+priv fn prepare_statement(conn:mailcrawl.Connection,sql:str) -> u64 needs {mailcrawl.SQLite,std.Unsafe} fails {mailcrawl.SqlError} {
+    if conn.poisoned || sql.is_empty() || sql.len()>=2147483647 || sql.contains("\0") {fail mailcrawl.SqlError {code:21}}
+    let bytes=std.bytes.of_str(sql)
+    bytes.push(0)
+    compile_sql(conn.db,bytes)?
+}
+
+priv fn prepare(mut conn: mailcrawl.Connection, sql: str) -> u64 needs { mailcrawl.SQLite, std.Unsafe } fails { mailcrawl.SqlError } {
+    if conn.poisoned || sql.is_empty() || sql.len() >= 2147483647 || sql.contains("\0") { fail mailcrawl.SqlError { code: 21 } }
+    let cached=lookup(conn.cache,sql)
+    if cached!=0 {return cached}
+    let prepared=prepare_statement(conn,sql)?
+    errdefer {let _=mailcrawl.SQLite.finalize(prepared)}
+    keep(mut conn.cache,Entry {sql:sql.clone(),handle:prepared})?
+    prepared
+}
+
+priv fn recycle(stmt: u64) needs { mailcrawl.SQLite } {
+    let _ = mailcrawl.SQLite.reset(stmt)
+    let _ = mailcrawl.SQLite.clear(stmt)
+}
+
+priv fn field_text(stmt:u64, i:i32) -> str needs {mailcrawl.SQLite,std.Unsafe} fails {mailcrawl.SqlError} {
+    let address=mailcrawl.SQLite.text(stmt,i)
+    if address==0 {fail mailcrawl.SqlError {code:20}}
+    let ptr=std.ffi.Ptr.from_raw<u8>(address)
+    let count=mailcrawl.SQLite.bytes(stmt,i)
+    if count<0 {fail mailcrawl.SqlError {code:20}}
+    let size=count.to_u64()
+    let text=std.bytes.Bytes.with_capacity(size)
+    for n in 0..size {text.push_byte(ptr.read_at(n))}
+    try {std.bytes.Bytes.into_str(move text)?} catch { _=>fail mailcrawl.SqlError {code:20} }
+}
+
+priv fn bind_text(stmt:u64,index:i32,value:str) needs {mailcrawl.SQLite} fails {mailcrawl.SqlError} {
+    if value.len()>2147483647 {fail mailcrawl.SqlError {code:18}}
+    let bytes=std.bytes.of_str(value)
+    bytes.push(0)
+    mailcrawl.ok(mailcrawl.SQLite.bind(stmt,index,bytes,value.len().to_i32(),-1))?
+}
+
+pub fn bound_rows(mut conn:mailcrawl.Connection, sql:str, first:[u8], values:[str]) -> Vec<str> needs { mailcrawl.SQLite, std.Unsafe } fails { mailcrawl.SqlError } {
+    let stmt = prepare(mut conn,sql)?
+    defer recycle(stmt)
+    let offset=if first.is_empty() {0u64} else {1u64}
+    if mailcrawl.SQLite.count(stmt).to_u64() != values.len()+offset { fail mailcrawl.SqlError { code: 25 } }
+    if offset==1 {mailcrawl.ok(mailcrawl.SQLite.bind_blob(stmt,1,first,first.len().to_i32(),-1))?}
+    for i in 0..values.len() {
+        bind_text(stmt,(offset+i+1).to_i32(),values[i])?
+    }
+    let rows = Vec.new<str>()
+    while true {
+        let code = mailcrawl.SQLite.step(stmt)
+        if code == 101 { break }
+        if code != 100 { fail mailcrawl.SqlError { code } }
+        rows.push(field_text(stmt,0)?)
+    }
+    move rows
+}
+
+priv fn compile_sql(db: u64, bytes: [u8]) -> u64 needs { mailcrawl.SQLite, std.Unsafe } fails { mailcrawl.SqlError } {
+    let out = [0u64;1]
+    let tail = [0u64;1]
+    mailcrawl.ok(mailcrawl.SQLite.compile(db, bytes, bytes.len().to_i32(), mut out, mut tail))?
+    if out[0] == 0 { fail mailcrawl.SqlError { code: 21 } }
+    if tail[0] == 0 || std.ffi.Ptr.from_raw<u8>(tail[0]).read() != 0 {
+        let _ = mailcrawl.SQLite.finalize(out[0])
+        fail mailcrawl.SqlError { code: 21 }
+    }
+    out[0]
+}
+
+pub linear enum Cursor { Statement {handle:u64} }
+
+pub linear enum Cached { Bound {handle:u64} }
+
+priv fn Cached.release(move rows:Cached) needs {mailcrawl.SQLite} {
+    match move rows {.Bound {handle}=>recycle(handle)}
+}
+
+pub fn Cached.next(rows:Cached) -> bool needs {mailcrawl.SQLite} fails {mailcrawl.SqlError} {
+    match rows {.Bound {handle}=>step(handle)?}
+}
+
+pub fn Cached.text(rows:Cached,column:i32) -> str needs {mailcrawl.SQLite,std.Unsafe} fails {mailcrawl.SqlError} {
+    match rows {.Bound {handle}=>field_text(handle,column)?}
+}
+
+pub fn read<R: ?Discard>(mut conn:mailcrawl.Connection,sql:str,key:str,
+    visit:(Cached,Option<mailcrawl.TimeScanner>) -> R from {visit} fails E) -> R
+    needs {mailcrawl.SQLite,std.Unsafe} fails {mailcrawl.SqlError,E} {
+    if key.len()>2147483647 {fail mailcrawl.SqlError {code:18}}
+    let stmt=prepare(mut conn,sql)?
+    let reader:Cached=.Bound {handle:stmt}
+    defer Cached.release(move reader)
+    if mailcrawl.SQLite.count(stmt)!=1 {fail mailcrawl.SqlError {code:25}}
+    mailcrawl.ok(mailcrawl.SQLite.bind(stmt,1,key,key.len().to_i32(),-1))?
+    visit(reader,conn.time_parser)?
+}
+
+pub fn open(conn:mailcrawl.Connection,sql:str) -> Cursor needs {mailcrawl.SQLite,std.Unsafe} fails {mailcrawl.SqlError} {
+    .Statement {handle:prepare_statement(conn,sql)?}
+}
+
+priv fn Cursor.handle(c:Cursor) -> u64 {
+    match c {.Statement {handle}=>handle}
+}
+
+pub fn Cursor.close(move c:Cursor) needs {mailcrawl.SQLite} {
+    match move c {.Statement {handle}=>{let _=mailcrawl.SQLite.finalize(handle)}}
+}
+
+pub fn Cursor.bind(c:Cursor,index:i32,value:str) needs {mailcrawl.SQLite} fails {mailcrawl.SqlError} {
+    bind_text(c.handle(),index,value)?
+}
+
+pub fn Cursor.next(c:Cursor) -> bool needs {mailcrawl.SQLite} fails {mailcrawl.SqlError} {
+    step(c.handle())?
+}
+
+priv fn step(handle:u64) -> bool needs {mailcrawl.SQLite} fails {mailcrawl.SqlError} {
+    match mailcrawl.SQLite.step(handle) {
+        100=>true,
+        101=>false,
+        code=>fail mailcrawl.SqlError {code}
+    }
+}
+
+pub fn Cursor.text(c:Cursor,column:i32) -> str needs {mailcrawl.SQLite,std.Unsafe} fails {mailcrawl.SqlError} {
+    field_text(c.handle(),column)?
+}

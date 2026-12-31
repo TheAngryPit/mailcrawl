@@ -1,0 +1,76 @@
+namespace mailcrawl
+linear struct BenchWorker {child:std.sys.IoChild,load_ns:u64}
+@derive(Copy)
+struct BenchStats {load_ns:u64,text_ns:u64,image_ns:u64,rss_bytes:u64}
+fn bench_read(mut child:std.sys.IoChild,expected:u64) -> std.bytes.Bytes fails {std.Malformed,std.sys.IoError} {
+ let out=std.bytes.Bytes.with_capacity(expected+5)
+ while out.len()<5 {require(child.read_stdout_within(mut out,120000000000)?>0)?}
+ let v=out.view_of()
+ let n=v[1].to_u64()*16777216+v[2].to_u64()*65536+v[3].to_u64()*256+v[4].to_u64()
+ require(v[0]==0 && n==expected && out.len()<=n+5)?
+ while out.len()<n+5 {require(child.read_stdout_within(mut out,120000000000)?>0 && out.len()<=n+5)?}
+ move out
+}
+fn bench_u64(buf:[u8],offset:u64) -> u64 {
+ let x=0u64
+ for i in 0..8 {x=x | (buf[offset+i].to_u64()<<(i*8))}
+ x
+}
+fn bench_open(name:str,model:str,max_tokens:u64) -> BenchWorker needs {std.sys.Process} fails {std.Malformed,std.sys.IoError} {
+ require(name=="fake" || name=="scripted" || name=="mlx" || name=="gemma")?
+ let cmd=std.sys.command(std.sys.Process.self_path()?)
+ std.sys.arg(mut cmd,BENCH_CHILD_ARG)
+ cmd.env=.Some(["PATH=/nonexistent","HF_HUB_OFFLINE=1",std.text.join(["MAILCRAWL_BENCH_PROVIDER=",name.clone()],""),std.text.join(["MAILCRAWL_MLX_MODEL=",model.clone()],""),std.text.join(["MAILCRAWL_BENCH_MAXTOKENS=",dec(max_tokens)],"")])
+ cmd.cwd="/"
+ std.sys.timeout(mut cmd,3600000000000)
+ let opt=std.sys.SpawnOptions.piped();opt.stderr=.Null
+ let child=std.sys.spawn_io(cmd,opt)?
+ errdefer std.sys.IoChild.abort(move child)
+ let ready=bench_read(mut child,8)?
+ BenchWorker {child:move child,load_ns:bench_u64(ready,5)}
+}
+impl VectorProvider for BenchWorker {
+ fn text_rows(mut worker:Self,texts:[str]) -> Vec<Vec<f64>> fails {std.Malformed,std.sys.IoError} {
+  if texts.len()==1 {
+   return inference.exchange(mut worker.child,0,texts[0],1)? ?? fail std.Malformed {at:0}
+  }
+  let batch=inference.pack_texts(texts)?
+  inference.exchange(mut worker.child,inference.TEXT_BATCH,batch,texts.len())? ?? fail std.Malformed {at:0}
+ }
+ fn image_row(mut worker:Self,bytes:[u8]) -> Option<Vec<f64>> fails {std.Malformed,std.sys.IoError} {
+  let .Some(rows)=inference.exchange(mut worker.child,1,bytes,1)? else {return .None}
+  rows.try_pop()
+ }
+}
+fn bench_stop_exchange(mut child:std.sys.IoChild,load_ns:u64) -> BenchStats fails {std.Malformed,std.sys.IoError} {
+ child.write_all([2u8,0,0,0,0])?
+ let result=bench_read(mut child,24)?
+ BenchStats {load_ns,text_ns:bench_u64(result,5),image_ns:bench_u64(result,13),rss_bytes:bench_u64(result,21)}
+}
+fn bench_stop(move worker:BenchWorker) -> BenchStats needs {std.sys.Process} fails {std.Malformed,std.sys.IoError} {
+ let BenchWorker {child,load_ns}=move worker
+ let stats=try {bench_stop_exchange(mut child,load_ns)?} catch {
+  std.Malformed {at}=>{std.sys.IoChild.abort(move child);fail std.Malformed {at}},
+  std.sys.IoError {..}=>{std.sys.IoChild.abort(move child);fail std.Malformed {at:0}}
+ }
+ let status=std.sys.IoChild.close_exit(move child)?
+ require(status==std.sys.Exit.Code {code:0})?
+ stats
+}
+fn bench_abort(move worker:BenchWorker) needs {std.sys.Process} {let BenchWorker {child,load_ns:_}=move worker;std.sys.IoChild.abort(move child)}
+fn bench_truncate(text:str,max_tokens:u64) -> str {
+ let byte=0u64
+ let chars=0u64
+ let limit=max_tokens*4
+ while byte<text.len() && chars<limit {let cp=std.text.decode_char(text,byte);byte=byte+cp.len;chars=chars+1}
+ let end=byte
+ let at=0u64
+ let words=0u64
+ while at<end && words<max_tokens {
+  while at<end {let cp=std.text.decode_char(text,at);if !(std.text.is_whitespace(cp.c) || cp.c>=28 && cp.c<=31) {break};at=at+cp.len}
+  if at>=end {break}
+  while at<end {let cp=std.text.decode_char(text,at);if std.text.is_whitespace(cp.c) || cp.c>=28 && cp.c<=31 {break};at=at+cp.len}
+  words=words+1
+ }
+ if at==text.len() {text.clone()} else {text[..at].clone()}
+}

@@ -1,0 +1,44 @@
+namespace inference
+priv extern service QuantTest {
+ fn set_path(@ptr path:[u8]) -> i32 = "mlx_metal_set_metallib_path"
+ fn new_vec() -> u64 = "mlx_vector_array_new"
+ fn size(v:u64) -> u64 = "mlx_vector_array_size"
+ fn get(@ptr mut out:[u64],v:u64,index:u64) -> i32 = "mlx_vector_array_get"
+ fn quant(@ptr mut out:[u64],w:u64,group:u64,bits:u64,@ptr mode:[u8],global:u64,stream:u64) -> i32 = "mlx_quantize"
+}
+test "arm64 affine quantization binds optional C records and matches known results" {
+ provide {MLX,QuantTest,std.Unsafe,std.sys.Host} {
+  if !quant_platform() {return}
+  if std.sys.Env.var_non_empty("MAILCRAWL_TEST_METALLIB") is .Some(path) {
+   let data=std.bytes.of_str(path)
+   data.push(0)
+   assert QuantTest.set_path(data)==0
+  }
+  assert quant_version()
+  assert !quant_version_eq("0.0.0")
+  let stream=MLX.cpu_stream();defer {let _=MLX.stream_free(stream)}
+  let weights=Vec<f32>.new();let x=Vec<f32>.new()
+  for i in 0..128 {weights.push((i.to_f32()-63.0)/63.0)}
+  for i in 0..64 {x.push((i.to_f32()-31.0)/31.0)}
+  let w=MLX.data_floats(weights,[2i32,64],2,10);defer {let _=MLX.free(w)}
+  let input=MLX.data_floats(x,[1i32,64],2,10);defer {let _=MLX.free(input)}
+  let quant=[QuantTest.new_vec()];defer {let _=MLX.vectors_free(quant[0])}
+  let group=QUANT_GROUP64;let bits=QUANT_BITS8
+  assert QuantTest.quant(mut quant,w,group,bits,"affine\0",0,stream)==0
+  assert QuantTest.size(quant[0])==3
+  let q=[MLX.empty()];let scales=[MLX.empty()];let biases=[MLX.empty()]
+  defer {let _=MLX.free(q[0]);let _=MLX.free(scales[0]);let _=MLX.free(biases[0])}
+  assert QuantTest.get(mut q,quant[0],0)==0 && QuantTest.get(mut scales,quant[0],1)==0 && QuantTest.get(mut biases,quant[0],2)==0
+  let deq=[MLX.empty()];defer {let _=MLX.free(deq[0])}
+  assert MLX.dequant(mut deq,q[0],scales[0],biases[0],group,bits,"affine\0",0,4294967306u64,stream)==0
+  let out=[MLX.empty()];defer {let _=MLX.free(out[0])}
+  assert MLX.qmm(mut out,input,q[0],scales[0],biases[0],true,group,bits,"affine\0",stream)==0
+  assert MLX.eval(out[0])==0 && MLX.eval(deq[0])==0
+  let op=std.ffi.Ptr<f32>.from_raw(MLX.data_f32(out[0]));let dp=std.ffi.Ptr<f32>.from_raw(MLX.data_f32(deq[0]))
+  assert !op.is_null() && !dp.is_null()
+  assert (op.read_at(0)-10.673627853393555).abs()<0.00001
+  assert (op.read_at(1)-11.72157096862793).abs()<0.00001
+  assert (dp.read_at(0)+1.0).abs()<0.00001
+  assert (dp.read_at(1)+0.9843137264251709).abs()<0.00001
+ }
+}

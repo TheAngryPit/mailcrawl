@@ -1,0 +1,136 @@
+namespace mailcrawl
+
+priv fn pst_lab_archive(dir:str,source:str,compact:bool,native:bool) -> str needs {Publish,Unicode,std.sys.Fs,std.os.Libc,SQLite,std.Unsafe} fails {std.Malformed,std.sys.IoError,SqlError} {
+    let root=lab_root(dir)?
+    let account=root.ends_with("/.mailcrawl-native") && dir.ends_with(".db")
+    require((if account {native} else {root.starts_with("/private/tmp/mailcrawl-p10.")}) && lab_root(source)?==root)?
+    let home=if account {folder_of(dir)?} else {dir.clone()}
+    if account {profile_active(root,folder_of(dir)?)?}
+    private_dir(if account {folder_of(dir)?} else {dir.clone()})?
+    let size=private_item(source,.File)?.len
+    require(pst_archive_size(size))?
+    let path=if account {dir.clone()} else {account_path(dir,"pstlab")}
+    require(path!=source && lab_root(path)?==root)?
+    let _=private_item(path,.File)?
+    guard_files(path,false,false)?
+    let db=connect(path,false,5000)?
+    defer close(move db)
+    options(mut db,true)?
+    if !account {
+        db.account="pstlab"
+        db.email="pstlab@example.com"
+    }
+    verify_account(mut db)?
+    if account {require(path==account_path(folder_of(path)?,db.account))?}
+    let snapshot=staging_name(join_path(home,"snapshot"))
+    let writer=create_private(snapshot)?
+    defer std.sys.Fs.close_quiet(move writer)
+    let reader=try {std.sys.Fs.open(snapshot,.ReadNonBlockNoFollow)?} catch {e=>{unlink_owned(snapshot);fail e}}
+    defer std.sys.Fs.close_quiet(move reader)
+    std.sys.Fs.remove(snapshot)?
+    require(std.sys.Fs.stat_fd(reader)?==std.sys.Fs.stat_fd(writer)?)?
+    let digest=pst_snapshot(source,writer,size)?
+    let payloads=staging_name(join_path(home,"parts"))
+    let out=create_private(payloads)?
+    defer std.sys.Fs.close_quiet(move out)
+    let parts=try {std.sys.Fs.open(payloads,.ReadNonBlockNoFollow)?} catch {e=>{unlink_owned(payloads);fail e}}
+    defer std.sys.Fs.close_quiet(move parts)
+    std.sys.Fs.remove(payloads)?
+    require(std.sys.Fs.stat_fd(parts)?==std.sys.Fs.stat_fd(out)?)?
+    let store=Store {home:home.clone()}
+    transaction(mut db) {mut tx =>
+        batch(mut tx,"CREATE TABLE IF NOT EXISTS pst_sources(digest TEXT PRIMARY KEY,report TEXT NOT NULL); CREATE TABLE IF NOT EXISTS pst_chunks(source TEXT NOT NULL REFERENCES pst_sources(digest),kind TEXT NOT NULL,offset_bytes INTEGER NOT NULL,content BLOB NOT NULL,PRIMARY KEY(source,kind,offset_bytes)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS pst_folders(source TEXT NOT NULL REFERENCES pst_sources(digest),nid INTEGER NOT NULL,parent INTEGER NOT NULL,name TEXT NOT NULL,PRIMARY KEY(source,nid)) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS pst_parent ON pst_folders(source,parent);")?
+        if compact && !account {
+            batch(mut tx,"CREATE TABLE IF NOT EXISTS pst_records(msg_pk INTEGER PRIMARY KEY REFERENCES messages(msg_pk) ON DELETE CASCADE,content BLOB NOT NULL CHECK(length(content) BETWEEN 5 AND 16777221))")?
+        }
+        let started=sql(mut tx,"SELECT unixepoch()",[])?
+        let prior=sql(mut tx,"SELECT report FROM pst_sources WHERE digest=?",[digest.clone()])?
+        let replay=prior!=""
+        if !replay {
+            exec(mut tx,"INSERT INTO pst_sources VALUES(?,'{}')",[digest.clone()])?
+            watch_changes(mut tx)?
+        }
+        let report=pst_archive_rows(mut tx,reader,size,digest,out,parts,replay,compact,account)?
+        if native {raw_save(mut tx,mut store,reader,0,size,digest,"pst")?}
+        if !replay && mcr_table(mut tx,"mcr_gmail")? {
+            let affected=query(mut tx,"SELECT DISTINCT trim(trim(rfc822_message_id),'<>') FROM messages WHERE gmail_message_id GLOB 'pst:'||?||'/*' AND rfc822_message_id IS NOT NULL AND trim(trim(rfc822_message_id),'<>') IN (SELECT mid FROM mcr_gmail)",[digest.clone()])?
+            for mid in affected {mcr_reconcile(mut tx,mid)?}
+        }
+        if !compact {pst_copy_range(mut tx,reader,digest,"original",0,size,digest,replay)?}
+        require(sql(mut tx,"SELECT coalesce(sum(length(content)),0) FROM pst_chunks WHERE source=? AND kind='original'",[digest.clone()])?==dec(if compact {0u64} else {size}))?
+        if replay {require(prior==report)?} else {
+            let count=json_integer(json_value(report)?,"messages",0).to_u64()
+            let counts=Counts {source:"pst",n_seen:count,n_new:count}
+            let _=finish_intake(mut tx,counts,started,digest,report)?
+            exec(mut tx,"UPDATE pst_sources SET report=? WHERE digest=?",[report.clone(),digest.clone()])?
+        }
+    }?
+    sql(mut db,"SELECT report FROM pst_sources WHERE digest=?",[digest.clone()])?
+}
+
+priv fn pst_archive_rows(mut db:Connection,reader:std.os.Fd,size:u64,digest:str,out:std.os.Fd,parts:std.os.Fd,replay:bool,compact:bool,account:bool) -> str needs {Unicode,std.sys.Fs,SQLite,std.Unsafe} fails {std.Malformed,std.sys.IoError,SqlError} {
+    let c=pst_ndb_open(reader,size)?
+    let slots=Map.new<u64,u64>()
+    let parents=Vec.new<u64>()
+    let folders=0u64
+    let messages=0u64
+    let attachments=0u64
+    let offset=0u64
+    while true {
+        let .Some(n)=pst_node_next(reader,mut c)? else {break}
+        let kind=n.nid & 31
+        if kind==2 || kind==3 {
+            folders+=1
+            require(folders<=100000)?
+            let name=if n.nid==290 {"null"} else {let pc=pst_properties(reader,mut c,n)?; pst_string(reader,mut c,pc,0x3001)?}
+            let values=[digest.clone(),dec(n.nid),dec(n.parent),name.clone()]
+            if replay {
+                require(sql(mut db,"SELECT count(*) FROM pst_folders WHERE source=? AND nid=? AND parent=? AND name=?",values)?=="1")?
+            } else {exec(mut db,"INSERT INTO pst_folders VALUES(?,?,?,?)",values)?}
+        }
+        if kind!=4 {continue}
+        let folder=n.parent
+        let slot=slots.get(folder) ?? 0u64
+        if slot==0 {
+            require(parents.len()<100000)?
+            parents.push(folder)
+        }
+        slots.insert(folder,slot+1)
+        let index=PstIndex {compact:compact}
+        let raw=""
+        let start=offset
+        pst_message_json(reader,mut c,n,folder,0,slot,0,"$folder/$slot","",out,true,mut offset,mut raw,mut index)?
+        require(raw.len()<=16777216)?
+        let data="[$raw]"
+        let rows=query(mut db,"SELECT value FROM json_each(?)",[data.clone()])?
+        require(rows.len()<=2000000-messages)?
+        require(!compact || index.subs.len()==rows.len())?
+        for i in 0..rows.len() {
+            let sub=if compact {index.subs[i]} else {0u64}
+            pst_archive_message(mut db,digest,rows[i],replay,compact,sub,size,account)?
+            messages+=1
+        }
+        let positions=query(mut db,"SELECT a.value FROM json_each(?) m,json_each(m.value,'$.attachments') a ORDER BY a.value->>'payload_offset',a.value->>'size'",[data.clone()])?
+        require(positions.len()<=2000000-attachments)?
+        for item in positions {
+            attachments+=1
+            let part=json_value(item)?
+            let at=json_integer(part,"payload_offset",-1)
+            if at<0 {continue}
+            let length=json_integer(part,"size",-1)
+            require(at==start.to_i64() && length>=0 && length.to_u64()<=offset-start)?
+            if !compact {pst_copy_range(mut db,parts,digest,"payloads",start,length.to_u64(),json_text(part,"sha256"),replay)?}
+            start+=length.to_u64()
+        }
+        require(start==offset)?
+    }
+    for folder in parents {
+        require(sql(mut db,"SELECT count(*) FROM pst_folders WHERE source=? AND nid=?",[digest.clone(),dec(folder)])?=="1")?
+    }
+    require(sql(mut db,"SELECT count(*) FROM pst_folders WHERE source=?",[digest.clone()])?==dec(folders))?
+    let stored=if compact {0u64} else {offset}
+    require(messages>0 && folders>0 && std.sys.Fs.stat_fd(parts)?.len==stored)?
+    require(sql(mut db,"SELECT coalesce(sum(length(content)),0) FROM pst_chunks WHERE source=? AND kind='payloads'",[digest.clone()])?==dec(stored))?
+    require(sql(mut db,"WITH RECURSIVE tree(id,depth) AS (SELECT nid,0 FROM pst_folders WHERE source=?1 AND nid=290 UNION ALL SELECT f.nid,t.depth+1 FROM tree t JOIN pst_folders f ON f.source=?1 AND f.parent=t.id WHERE f.nid!=290 AND t.depth<64) SELECT count(*) FROM tree",[digest.clone()])?==dec(folders))?
+    "{\"sha256\":\"$digest\",\"folders\":$folders,\"messages\":$messages,\"attachments\":$attachments,\"payload_bytes\":$offset}"
+}

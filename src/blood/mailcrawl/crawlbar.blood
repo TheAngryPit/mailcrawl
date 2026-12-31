@@ -1,0 +1,112 @@
+namespace mailcrawl
+
+struct Binding {account:str, space:str, source:str}
+fn namespace_ok(name:str) -> bool {
+    let parts=std.text.split(name,".")
+    if parts.len()<2 || parts.len()>7 || parts[0]!="tools" {return false}
+    for i in 1..parts.len() {
+        let p=lower(parts[i])
+        if p=="" || p.len()>64 {return false}
+        for j in 0..p.len() {
+            let c=p.byte(j)
+            if !(c>=97 && c<=122 || j>0 && (c>=48 && c<=57 || c==45 || c==95)) {return false}
+        }
+    }
+    !(name=="tools.google.api.gmail" || name.starts_with("tools.google.api.gmail."))
+}
+
+fn binding(account:str,space:str) -> Binding fails {Failure,std.Malformed} {
+    if !namespace_ok(space) {fail invalid("executor namespace must look like tools.<app> with safe names")}
+    if account.trim()=="" {fail invalid("sync requires an Executor account")}
+    let elements:Vec<str>=[space.clone(),account.clone()]
+    let source=std.enc.hex_32(std.crypto.sha256(sorted_json(std.json.encode(elements))?))
+    Binding {account:account.clone(),space:space.clone(),source}
+}
+
+fn bar_binding(a:Args) -> Binding fails {Failure,std.Malformed} {
+    let profiles=section(a.settings,"crawlbar")?
+    let row=profiles.get_table(a.account) ?? fail invalid("configure the selected account's CrawlBar sync in MailCrawl first")
+    let uid=row.get_str("executor_account") ?? fail invalid("CrawlBar sync needs executor_account and executor_namespace")
+    let space=row.get_str("executor_namespace") ?? fail invalid("CrawlBar sync needs executor_account and executor_namespace")
+    binding(uid,space)?
+}
+
+fn app_command(a:Args,action:str) -> crawlkit.control.Command {
+    let argv:Vec<str>=["mailcrawl","--json","--home",a.home.clone()]
+    if action=="sync" {argv.push("--config");argv.push(a.config.clone())}
+    argv.push("crawlbar")
+    argv.push(if action=="sync" {"refresh"} else {action.clone()})
+    argv.push("--account")
+    argv.push(a.account.clone())
+    if action=="search" {argv.push("--")}
+    crawlkit.control.Command {argv:.Some(move argv),json:true,mutates:action=="sync"}
+}
+
+fn actions_enabled(a:Args) -> Vec<str> {
+    let names:Vec<str>=["status","doctor"]
+    if has(a,"enable-search") {names.push("search")}
+    if has(a,"enable-sync") {names.push("sync")}
+    move names
+}
+
+fn control_manifest(a:Args) -> str fails {std.Malformed} {
+    let m=crawlkit.control.new_manifest("mailcrawl","MailCrawl","mailcrawl")
+    m.description="Mail archive. Status reads local counts. Gmail access is read-only."
+    m.branding=crawlkit.control.Branding {symbol_name:"envelope",accent_color:"#2678CD"}
+    m.privacy=crawlkit.control.Privacy {contains_private_messages:true,local_only_scopes:["sqlite"]}
+    let names=actions_enabled(a)
+    for action in names {m.commands.insert(action.clone(),app_command(a,action))}
+    m.capabilities=move names
+    let doc=json_value(crawlkit.control.manifest_json(m))?
+    std.json.encode(updated_value(doc,"status_requires_secrets",.Bool {value:false}))
+}
+
+fn clock_seconds(mut db:Connection) -> i64 needs {SQLite,std.Unsafe} fails {SqlError} {
+    std.num.parse_i64(sql(mut db,"SELECT unixepoch()",[])?) ?? fail SqlError {code:20}
+}
+
+struct ConfirmedCursor {value:str="",through:i64=0}
+
+fn read_confirmed(row:std.json.Value,now:i64,expected:str) -> ConfirmedCursor fails {Failure} {
+    if json_part(row,"account").is_null() {
+        if expected!="" {fail invalid("complete the first sync with mailcrawl sync --since before enabling refresh")}
+        return ConfirmedCursor {}
+    }
+    let raw=json_text(row,"value")
+    let saved=json_value(raw) ?? fail unsupported()
+    let through=json_integer(saved,"through",0)
+    let since=json_integer(saved,"since",0)
+    let source=json_text(saved,"source")
+    if since<=0 || since>=through || through>now || through!=json_integer(row,"time",0) || source=="" {fail unsupported()}
+    if expected!="" && source!=expected {fail invalid("sync connection differs from the original connection")}
+    ConfirmedCursor {value:move raw,through}
+}
+
+fn confirmed_refresh(mut db:Connection,now:i64,expected:str) -> str needs {SQLite,std.Unsafe} fails {SqlError,Failure} {
+    let raw=sql(mut db,"SELECT json_object('account',account_id,'value',value,'time',updated_at) FROM cursors JOIN accounts USING(account_id) WHERE stream='gmail-mcp-sync'",[])?
+    let row=if raw=="" {std.json.Value.Null} else {json_value(raw) ?? fail unsupported()}
+    read_confirmed(row,now,expected)?.value.clone()
+}
+
+fn control_status(mut db:Connection,at:i64,expected:str) -> str needs {SQLite,std.Unsafe,std.sys.Clock} fails {SqlError,Failure,std.Malformed} {
+    let statement="WITH stamp AS (SELECT coalesce(nullif(?1,'0')+0,unixepoch()) AS now), totals AS (SELECT (SELECT count(*) FROM accounts CROSS JOIN messages USING(account_id)) AS m,(SELECT count(*) FROM accounts CROSS JOIN threads USING(account_id)) AS t), synced AS (SELECT account_id,value,updated_at FROM cursors JOIN accounts USING(account_id) WHERE stream='gmail-mcp-sync') SELECT json_object('account',account_id,'value',value,'time',updated_at,'last',strftime('%Y-%m-%dT%H:%M:%SZ',updated_at,'unixepoch'),'now',now,'generated',strftime('%Y-%m-%dT%H:%M:%SZ',now,'unixepoch'),'messages',m,'threads',t,'summary',printf('%,d messages · %,d conversations',m,t)) FROM stamp CROSS JOIN totals LEFT JOIN synced ON true"
+    let raw=sql(mut db,statement,[std.text.show(at)])?
+    let row=json_value(raw) ?? fail unsupported()
+    let now=json_integer(row,"now",0)
+    let c=read_confirmed(row,now,expected)?
+    let s=crawlkit.control.new_status("mailcrawl",json_text(row,"summary"))
+    s.generated_at=json_text(row,"generated")
+    s.counts.push(crawlkit.control.new_count("messages","Messages",json_integer(row,"messages",0)))
+    s.counts.push(crawlkit.control.new_count("threads","Conversations",json_integer(row,"threads",0)))
+    if c.through>0 {
+        let age=now-c.through
+        s.state=if age>1800 {"stale"} else {"current"}
+        s.last_sync_at=json_text(row,"last")
+        s.freshness=.Some(crawlkit.control.Freshness {status:s.state.clone(),age_seconds:age,stale_after_seconds:1800})
+    }
+    let encoded=crawlkit.control.status_json(s)
+    if c.through==0 || c.through!=now {return encoded}
+    let doc=json_value(encoded)?
+    let freshness=updated_value(json_part(doc,"freshness"),"age_seconds",json_value("0")?)
+    std.json.encode(updated_value(doc,"freshness",freshness))
+}

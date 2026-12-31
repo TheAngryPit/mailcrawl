@@ -1,0 +1,87 @@
+namespace mailcrawl
+
+@derive(std.Json)
+struct Receipt {stamp:str="0",trusted:bool=false}
+
+fn zone_text(zone:str) -> str {
+    match lower(zone) {
+        "ut" => "+0000", "utc" => "+0000", "gmt" => "+0000", "z" => "+0000",
+        "ast" => "-0400", "adt" => "-0300", "est" => "-0500", "edt" => "-0400",
+        "cst" => "-0600", "cdt" => "-0500", "mst" => "-0700", "mdt" => "-0600",
+        "pst" => "-0800", "pdt" => "-0700",
+        _ => zone.clone()
+    }
+}
+
+fn mail_time(mut db:Connection,text:str) -> u64 needs {SQLite,std.Unsafe} fails {SqlError} {
+    let v=text.trim()
+    if v=="" {return 0}
+    let number=std.num.parse_u64(v) ?? 0
+    if number>0 {return number}
+    let words=std.text.split_whitespace(v.replace(","," "))
+    let off:u64=if words.len()>0 && contains_word("mon tue wed thu fri sat sun",lower(words[0])) {1} else {0}
+    if words.len()<off+4 {return 0}
+    let month_first=(std.num.parse_u64(words[off]) ?? 0)==0
+    let day=std.num.parse_u64(words[off+if month_first {1} else {0}]) ?? 0
+    let name=lower(words[off+if month_first {0} else {1}])
+    let month:u64=1
+    for m in std.text.split_whitespace("jan feb mar apr may jun jul aug sep oct nov dec") {
+        if m==name {break}
+        month=month+1
+    }
+    if day==0 || day>31 || month>12 {return 0}
+    let time_first=words[off+2].contains(":")
+    let clock=words[off+if time_first {2} else {3}]
+    let zone_first=time_first && (words[off+3].starts_with("+") || words[off+3].starts_with("-") || (std.num.parse_u64(words[off+3]) ?? 0)==0)
+    if zone_first && words.len()<off+5 {return 0}
+    let year=std.num.parse_u64(words[off+if !time_first {2} else if zone_first {4} else {3}]) ?? 0
+    if year<69 {year=year+2000} else if year<100 {year=year+1900}
+    if year<1970 || year>9999 {return 0}
+    let zone=if zone_first {zone_text(words[off+3])} else if words.len()>off+4 {zone_text(words[off+4])} else {""}
+    let offset:i64=0
+    let local=true
+    if zone.len()==5 && (zone.starts_with("+") || zone.starts_with("-")) {
+        for i in 1..5 {if zone.byte(i)<48 || zone.byte(i)>57 {return 0}}
+        let h=std.num.parse_u64(zone[1..3]) ?? 24
+        let m=std.num.parse_u64(zone[3..5]) ?? 60
+        if h>=24 || m>=60 {return 0}
+        offset=(h*3600+m*60).to_i64()
+        if zone.starts_with("-") {offset=0-offset}
+        local=zone=="-0000"
+    }
+    let parts=std.text.split(clock,":")
+    if parts.len()!=2 && parts.len()!=3 {return 0}
+    let hour=std.num.parse_u64(parts[0]) ?? 24
+    let minute=std.num.parse_u64(parts[1]) ?? 60
+    let second=if parts.len()==3 {std.num.parse_u64(parts[2]) ?? 60} else {0}
+    if hour>=24 || minute>=60 || second>=60 {return 0}
+    let date=sql(mut db,"WITH d(s) AS (SELECT printf('%04d-%02d-%02d %02d:%02d:%02d',?1,?2,?3,?4,?5,?6)) SELECT CASE WHEN datetime(s)=s THEN unixepoch(s,?7) ELSE 0 END FROM d",[dec(year),dec(month),dec(day),dec(hour),dec(minute),dec(second),if local {"utc"} else {"+0 seconds"}])?
+    let seconds=std.num.parse_i64(date) ?? 0
+    if seconds<=0 || seconds<=offset {return 0}
+    (seconds-offset).to_u64()
+}
+fn mbox_receipt(mut db:Connection,sep:str,header:str,now:u64) -> Receipt needs {SQLite,std.Unsafe} fails {SqlError} {
+    let words=std.text.split_whitespace(sep)
+    let stamp:u64=0
+    if words.len()>2 {let rest=Vec.new<str>();for i in 2..words.len() {rest.push(words[i].clone())};stamp=mail_time(mut db,std.text.join(rest," "))?}
+    let trusted=stamp>0
+    if !trusted {stamp=mail_time(mut db,header)?}
+    Receipt {stamp:dec(if stamp>now {now} else {stamp}),trusted}
+}
+
+test "receipt takes precedence, handles both timezone orders and clamps future headers" {
+    provide {SQLite,std.Unsafe} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        let received=mbox_receipt(mut db,"From 999@xxx Fri Jan 02 11:00:00 +0100 2026","Thu, 01 Jan 2026 09:00:00 +0000",1790000000)?
+        assert received.trusted && received.stamp=="1767348000"
+        assert mail_time(mut db,"Sat Jun 06 08:00:00 +0000 2021")?==1622966400
+        assert mail_time(mut db,"Sun, 6 Jun 2021 09:00:00 +0100")?==1622966400
+        assert mail_time(mut db,"Fri Jan 02 05:00:00 2026 EST")?==1767348000
+        assert mail_time(mut db,"Fri, 02 Jan 2026 10:00 GMT")?==1767348000
+        assert mail_time(mut db,"Sat, 31 Apr 2026 10:00 GMT")?==0
+        let inferred=mbox_receipt(mut db,"From nobody bad","Fri, 02 Jan 2026 10:00:00 +0000",100)?
+        assert !inferred.trusted && inferred.stamp=="100"
+        assert mbox_receipt(mut db,"From nobody bad","",100)?.stamp=="0"
+    }
+}
