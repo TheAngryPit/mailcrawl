@@ -1,0 +1,31 @@
+namespace mailcrawl
+
+priv fn raw_pack(input:[u8]) -> Vec<u8> fails {std.Malformed} {
+    if input.len()>262144 {fail std.Malformed {at:input.len()}}
+    let compressed=std.compress.zstd.compress(input)
+    let out=std.bytes.Bytes.new()
+    out.push_str("MCR1")
+    if compressed.len()<input.len() {
+        out.push_byte(1)
+        out.push_bytes(compressed)
+    } else {
+        out.push_byte(0)
+        out.push_bytes(input)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn raw_unpack(data:[u8]) -> Vec<u8> fails {std.Malformed} {
+    if data.len()<5 || data.len()>262149 {fail std.Malformed {at:data.len()}}
+    if data[0]!=77 || data[1]!=67 || data[2]!=82 || data[3]!=49 {fail std.Malformed {at:0}}
+    let payload=data[5..data.len()]
+    if data[4]==0 {
+        let out=std.bytes.Bytes.new()
+        out.push_bytes(payload)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if data[4]!=1 {fail std.Malformed {at:4}}
+    let (_,frame_len)=std.compress.zstd.scan_frame(payload) ?? fail std.Malformed {at:5}
+    if frame_len!=payload.len() {fail std.Malformed {at:5+frame_len}}
+    std.compress.zstd.decompress(payload,262144) ?? fail std.Malformed {at:5}
+}

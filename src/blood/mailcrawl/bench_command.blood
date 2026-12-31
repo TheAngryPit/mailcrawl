@@ -1,0 +1,67 @@
+namespace mailcrawl
+fn bench_copy(mut source:Connection,path:str,measured:Vec<BenchMeasured>) needs {SQLite,VecExtension,std.Unsafe,std.sys.Fs} fails {SqlError,std.sys.IoError,Failure} {
+ let fd=create_private(path)?
+ errdefer remove_stage(path)
+ std.sys.Fs.close(move fd)?
+ let dest=connect(path,false,5000)?
+ defer close(move dest)
+ options(mut dest,true)?
+ semantic_register(mut dest)?
+ copy_database(mut source,mut dest)?
+ exec(mut dest,"CREATE TABLE bench_vectors(embedder TEXT NOT NULL,kind TEXT NOT NULL,item_key TEXT NOT NULL,dim INTEGER NOT NULL,vector TEXT NOT NULL,PRIMARY KEY(embedder,kind,item_key))",[])?
+ exec(mut dest,"BEGIN IMMEDIATE",[])?
+ errdefer rollback(mut dest)
+ for i in 0..measured.len() {
+  let label=std.text.join([measured[i].name.clone(),"#",dec(i)],"")
+  for n in 0..measured[i].items.len() {
+   let v=measured[i].items[n]
+   exec(mut dest,"INSERT INTO bench_vectors(embedder,kind,item_key,dim,vector) VALUES(?,'item',?,cast(? AS integer),?)",[label.clone(),dec(n),dec(v.len()),std.json.encode(v)])?
+  }
+ }
+ exec(mut dest,"COMMIT",[])?
+}
+fn bench_names(raw:str) -> Vec<str> {
+ let names=Vec<str>.new()
+ for part in std.text.split(raw,",") {
+  let name=trim_spaces(part)
+  if name!="" {names.push(move name)}
+ }
+ move names
+}
+fn bench_run(mut db:Connection,a:Args,path:str,models:ModelPaths) -> str needs {SQLite,VecExtension,std.Unsafe,std.sys.Fs,std.os.Libc,std.sys.Process} fails {SqlError,std.Malformed,std.sys.IoError,Failure} {
+ let sample=std.num.parse_u64(get(a,"sample")) ?? 0
+ if sample<1 {fail invalid("sample needs a positive count")}
+ let names=bench_names(get(a,"embedders"))
+ if names.is_empty() {fail invalid("bench needs an embedder")}
+ for name in names {if name!="fake" && name!="scripted" && name!="mlx" && name!="gemma" {fail invalid("benchmark embedder is not supported in this local build")}}
+ let truth=flag(a,"truth","decisions")
+ if truth!="decisions" && truth!="labels" {fail invalid("truth is decisions or labels")}
+ let inference_cfg=section(a.settings,"inference")?
+ let max=if inference_cfg.get("max_tokens") is .Some(_) {inference_cfg.get_int("max_tokens") ?? fail invalid("max_tokens needs a positive count")} else {2048}
+ let batch=if inference_cfg.get("batch_size") is .Some(_) {inference_cfg.get_int("batch_size") ?? fail invalid("batch_size needs a positive count")} else {1}
+ if max<1 || batch<1 {fail invalid("embedding limits need positive counts")}
+ let max_tokens=if max>1000000 {1000000u64} else {max.to_u64()}
+ if (names.contains("mlx") || names.contains("gemma")) && max_tokens>8192 {fail invalid("native model supports at most 8192 tokens")}
+ let before=private_hash(path)?
+ let rows=bench_rows(mut db)?
+ let labels=Map<u64,BenchLabels>.new()
+ if truth=="labels" {
+  let taxonomy_path=flag(a,"taxonomy",if a.environment_taxonomy!="" {a.environment_taxonomy.clone()} else {a.settings.get_str("taxonomy") ?? ""})
+  if taxonomy_path=="" && lab_location(a.user_home) {
+   let local=join_path(a.user_home,".config/mailcrawl/taxonomy.json")
+   if std.sys.Fs.exists(local)? {taxonomy_path=local}
+  }
+  if taxonomy_path=="" {fail invalid("labels truth needs a taxonomy")}
+  labels=bench_labels(mut db,read_taxonomy(a)?)?
+ }
+ let chosen=if truth=="labels" {bench_select_labels(rows,sample,labels)} else {bench_select(rows,sample)}
+ let inputs=bench_inputs(mut db,chosen,a.home)?
+ if private_hash(path)?!=before {fail invalid("bench source database changed")}
+ let measured=Vec<BenchMeasured>.new()
+ for name in names {measured.push(bench_measure(name,model_location(models,name),inputs,max_tokens,batch.to_u64())?)}
+ let target=staging_name(join_path(a.home,"mailcrawl-bench"))
+ bench_copy(mut db,target,measured)?
+ errdefer remove_stage(target)
+ if private_hash(path)?!=before {fail invalid("bench source database changed")}
+ bench_report(mut db,a,sample,truth,inputs,labels,measured,target)?
+}

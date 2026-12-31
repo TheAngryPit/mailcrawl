@@ -1,0 +1,81 @@
+namespace inference
+
+// The closure borrows weights and a fixed layout until its owning session evicts it.
+fn drop_forward(compiled:u64,context:u64) needs {MLX} {
+ if compiled!=0 {let _=MLX.closure_free(compiled)}
+ if context!=0 {MLX.free_ctx(context)}
+}
+
+@c_fn("inference_forward")
+pub fn trace_forward(out:u64,args:u64,ctx:u64) -> i32 {
+ provide {MLX,std.Unsafe} {
+  try {trace_text(out,args,ctx)?;0i32} catch {std.Malformed {..}=>1i32}
+ }
+}
+
+priv fn trace_text(out:u64,args:u64,ctx:u64) needs {MLX,std.Unsafe} fails {std.Malformed} {
+ require(ctx!=0 && out!=0 && args!=0)?
+ let p=std.ffi.Ptr<u64>.from_raw(ctx)
+ let n=p.read_at(2)
+ require(n>0 && n<=MAX_ROWS)?
+ let layout=Layout {}
+ let lengths=Vec<u64>.new()
+ for i in 0..n {
+  let len=p.read_at(i+3)
+  layout=layout.add(len) ?? fail std.Malformed {at:0}
+  lengths.push(len)
+ }
+ let graph=Graph.open(p.read_at(0),p.read_at(1),true)
+ defer Graph.close(move graph)
+ graph.tracing=true
+ let x=[MLX.empty()]
+ let code=MLX.vector_get(mut x,args,0)
+ let token=graph.track(x[0])
+ require(code==0)?
+ let result=graph.forward_tokens(token,layout,lengths.view_of())?
+ require(MLX.vector_set(out,result)==0)?
+}
+
+fn same_shape(saved:[u64],lengths:[u64]) -> bool {
+ if saved.len()!=lengths.len() {return false}
+ for i in 0..saved.len() {if saved[i]!=lengths[i] {return false}}
+ true
+}
+
+fn Session.compiled_forward(mut s:Session,mut graph:Graph,ids:[i32],layout:Layout,lengths:[u64]) -> u64 needs {MLX,std.Unsafe} fails {std.Malformed} {
+ require(s.mode==.Mlx8 && lengths.len()==layout.rows && layout.rows>0 && layout.rows<=MAX_ROWS && ids.len()==layout.width*layout.rows)?
+ checkpoint()?
+ if s.compiled==0 || !same_shape(s.shape.view_of(),lengths) {
+  drop_forward(s.compiled,s.context)
+  s.compiled=0
+  s.context=MLX.alloc_ctx((3+layout.rows)*8)
+  require(s.context!=0)?
+  let p=std.ffi.MutPtr<u64>.from_raw(s.context)
+  p.write_at(0,s.stream)
+  p.write_at(1,s.weights)
+  p.write_at(2,layout.rows)
+  s.shape.clear()
+  for i in 0..layout.rows {p.write_at(i+3,lengths[i]);s.shape.push(lengths[i])}
+  let source=MLX.closure_make(MLX.forward_symbol(),s.context,0)
+  require(source!=0)?
+  defer {let _=MLX.closure_free(source)}
+  let compiled=[0u64]
+  let status=MLX.compile(mut compiled,source,false)
+  s.compiled=compiled[0]
+  require(status==0 && s.compiled!=0)?
+ }
+ let token=graph.indices(ids,[layout.rows.to_i32(),layout.width.to_i32()])
+ let args=MLX.vectors([token],1)
+ require(args!=0)?
+ defer {let _=MLX.vectors_free(args)}
+ let out=[0u64]
+ let status=MLX.apply(mut out,s.compiled,args)
+ defer {if out[0]!=0 {let _=MLX.vectors_free(out[0])}}
+ require(status==0 && out[0]!=0)?
+ let row=[MLX.empty()]
+ let code=MLX.vector_get(mut row,out[0],0)
+ let result=graph.track(row[0])
+ require(code==0)?
+ checkpoint()?
+ result
+}

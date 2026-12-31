@@ -1,0 +1,40 @@
+namespace mailcrawl
+
+priv fn profile_tables(mut db:Connection) needs {SQLite,std.Unsafe} fails {SqlError} {
+    if mcr_table(mut db,"mailcrawl_mcr2")? {return}
+    mcr2_tables(mut db)?
+    batch(mut db,"CREATE TABLE mailcrawl_mcr2(version INTEGER PRIMARY KEY CHECK(version=2)); INSERT INTO mailcrawl_mcr2 VALUES(2); CREATE INDEX profile_digest ON messages(raw_sha256);")?
+}
+
+priv fn profile_store(mut db:Connection,mid:str,digest:str,kind:str,bytes:[u8]) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,std.sys.IoError} {
+    if sql(mut db,"SELECT raw_sha256 FROM messages WHERE account_id=1 AND gmail_message_id=?",[mid.clone()])?!=digest {return}
+    profile_tables(mut db)?
+    let saved=mcr2_put(mut db,append_suffix("mail:",digest),kind,bytes)?
+    require(saved==digest)?
+}
+
+priv fn profile_prune(mut db:Connection) needs {SQLite,std.Unsafe} fails {SqlError} {
+    batch(mut db,"DELETE FROM origins WHERE NOT EXISTS(SELECT 1 FROM messages WHERE raw_sha256=origins.item); DELETE FROM parts WHERE NOT EXISTS(SELECT 1 FROM messages WHERE raw_sha256=parts.item); DELETE FROM items WHERE NOT EXISTS(SELECT 1 FROM messages WHERE raw_sha256=items.id); WITH RECURSIVE refs(id,rest) AS (SELECT substr(blocks,1,64),substr(blocks,65) FROM parts UNION ALL SELECT substr(rest,1,64),substr(rest,65) FROM refs WHERE rest<>'') DELETE FROM chunks WHERE id NOT IN (SELECT id FROM refs);")?
+}
+
+priv fn profile_show(mut db:Connection,id:str) -> str needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let card=sql(mut db,"SELECT json_object('untrusted',json('true'),'item',raw_sha256,'subject',coalesce(subject,''),'sender',coalesce(from_hdr,''),'body',coalesce(body_text_raw,body_text,''),'form',raw_form) FROM messages WHERE raw_sha256=? ORDER BY msg_pk LIMIT 1",[id.clone()])?
+    require(card!="")?
+    let stored=mcr_table(mut db,"mailcrawl_mcr2")? && sql(mut db,"SELECT 1 FROM items WHERE id=?",[id.clone()])?=="1"
+    let parts=if stored {mcr2_list(mut db,id)?} else {"[]"}
+    let files=profile_pst_files(mut db,id)?
+    sql(mut db,"SELECT json_set(?, '$.attachments',json(?),'$.stored',json(?),'$.pst_files',json(?))",[card.clone(),parts.clone(),if stored {"true"} else {"false"},files.clone()])?
+}
+
+priv fn profile_search(mut db:Connection,q:str,open:bool) -> str needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    require(q.len()>0 && q.len()<=1024)?
+    let term=quote_query(q)
+    require(term!="")?
+    let result=sql(mut db,"SELECT json_object('untrusted',json('true'),'hits',json_group_array(json_object('item',raw_sha256,'subject',subject,'sender',from_hdr))) FROM (SELECT m.raw_sha256,substr(m.subject,1,512) subject,substr(m.from_hdr,1,512) from_hdr FROM msg_fts JOIN messages m ON m.msg_pk=msg_fts.rowid WHERE msg_fts MATCH ? ORDER BY rank,m.msg_pk LIMIT 50)",[term.clone()])?
+    if open {
+        let v=json_value(result)?
+        let .List {items}=json_part(v,"hits") else {fail std.Malformed {at:0}}
+        if items.len()==1 {return profile_show(mut db,json_text(items.get(0),"item"))?}
+    }
+    move result
+}

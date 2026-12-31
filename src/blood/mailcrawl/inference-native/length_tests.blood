@@ -1,0 +1,21 @@
+namespace inference
+
+test "length order is stable and can restore input order" {
+ let order=length_order([100u64,1,2,100,2])
+ assert order==[1u64,2,4,0,3]
+ let inverse=Vec.filled(order.len(),0u64)
+ for i in 0..order.len() {inverse[order[i]]=i}
+ assert inverse==[3u64,0,1,4,2]
+ assert length_order([]).len()==0
+ assert length_order([7u64])==[0u64]
+}
+
+test "length grouping splits disparate rows and respects layout limits" {
+ let first=Layout {}.add(10) ?? fail std.Malformed {at:0}
+ assert !length_split(first,10)
+ assert length_split(first,11)
+ let full=Layout {}.add(4096) ?? fail std.Malformed {at:0}
+ let two=full.add(4096) ?? fail std.Malformed {at:0}
+ assert length_split(two,4096)
+ assert !length_split(Layout {},8192)
+}

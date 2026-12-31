@@ -1,0 +1,8 @@
+namespace embedding_helper
+pub fn main() needs {std.sys.Stdio,std.sys.Env,std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+ provide {inference.MLX,std.Unsafe} {
+  let args=std.os.args()
+  if args.len()!=1 || args[0]!=inference.EMBED_CHILD {fail std.Malformed {at:0}}
+  inference.embedding_child()?
+ }
+}

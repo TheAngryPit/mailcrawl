@@ -1,0 +1,8 @@
+Package {
+ name: "pst_native"
+ entry: "pst_native.main"
+ ffi: Ffi {
+  symbols: ["libpff_*", "open", "read", "write", "mkstemp", "link", "unlink", "lseek", "close"]
+  common: Link { lib_dirs: ["vendor/lib"], libs: ["pff"] }
+ }
+}

@@ -1,0 +1,47 @@
+namespace mailcrawl
+test "nearest decision excludes time-closed and stale neighbours" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=connect(":memory:",true,0)?
+  defer close(move db)
+  batch(mut db,schema_v18())?
+  semantic_register(mut db)?
+  semantic_create_dim(mut db,768)?
+  exec(mut db,"INSERT INTO accounts(account_id,alias,email_hash,created_at) VALUES(1,'personal','x',1)",[])?
+  for n in 1..=2 {
+   let v=dec(n)
+   exec(mut db,"INSERT INTO threads(thread_pk,account_id,gmail_thread_id) VALUES(?,1,?)",[v.clone(),v.clone()])?
+   exec(mut db,"INSERT INTO messages(msg_pk,account_id,gmail_message_id,thread_pk,subject,body_text,raw_sha256,provenance_hash,imported_at,door) VALUES(?,1,?,?, 'fixture','body','h','h',1,'owner-export')",[v.clone(),v.clone(),v.clone()])?
+  }
+  exec(mut db,"INSERT INTO decisions(thread_pk,next_state,lane,source,origin,source_detail,rule_id,rules_version,evidence,created_at) VALUES(2,'reference','paper_trail','rule','rule','rules','test','v1','[]',1)",[])?
+  let rows=pending_fixture(mut db)?
+  let vector=Vec.filled(768,0.0f64)
+  vector[0]=1.0
+  for row in rows {semantic_put(mut db,row,vector,vector,"text",0)?}
+  semantic_catalog_dim(mut db,768)?
+  let chosen=semantic_neighbour(mut db,1)?
+  assert chosen is .Some(_)
+  if chosen is .Some(n) {assert json_text(n.decision,"next_state")=="reference"}
+  exec(mut db,"UPDATE decisions SET evidence='[{\"time_closure\":{}}]' WHERE thread_pk=2",[])?
+  semantic_catalog_dim(mut db,768)?
+  assert semantic_neighbour(mut db,1)? is .None
+  exec(mut db,"UPDATE decisions SET evidence='[]' WHERE thread_pk=2",[])?
+  exec(mut db,"UPDATE threads SET image_only=1 WHERE thread_pk=2",[])?
+  semantic_catalog_dim(mut db,768)?
+  assert semantic_neighbour(mut db,1)? is .None
+ }
+}
+
+test "nearest decision rechecks expiration after the catalog was built" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  semantic_prepare_dim(mut db,FAKE_FINGERPRINT,false,768)?
+  exec(mut db,"INSERT INTO decisions(thread_pk,next_state,lane,source,origin,source_detail,rule_id,rules_version,evidence,created_at) VALUES(2,'reference','paper_trail','rule','rule','rules','test','v1','[]',1)",[])?
+  let vector=bench_scripted("synthetic")
+  for item in pending_fixture(mut db)? {semantic_put(mut db,item,vector,vector,"text",0)?}
+  semantic_catalog_dim(mut db,768)?
+  assert semantic_neighbour(mut db,1)? is .Some(_)
+  exec(mut db,"UPDATE threads SET derived_expires_at_ms=1 WHERE thread_pk=2",[])?
+  assert semantic_neighbour(mut db,1)? is .None
+ }
+}

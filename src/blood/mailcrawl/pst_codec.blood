@@ -1,0 +1,80 @@
+namespace mailcrawl
+
+priv fn pst_pack(raw:str) -> Vec<u8> fails {std.Malformed} {
+    if raw.len()>16777216 {fail std.Malformed {at:raw.len()}}
+    let input=std.bytes.of_str(raw)
+    let compressed=std.compress.zstd.compress(input)
+    let out=std.bytes.Bytes.new()
+    out.push_str("PST1")
+    if compressed.len()<input.len() {
+        out.push_byte(1)
+        out.push_bytes(compressed)
+    } else {
+        out.push_byte(0)
+        out.push_bytes(input)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pst_unpack(data:[u8]) -> str fails {std.Malformed} {
+    if data.len()<5 || data[0]!=80 || data[1]!=83 || data[2]!=84 || data[3]!=49 {fail std.Malformed {at:0}}
+    let payload=data[5..data.len()]
+    if data[4]==0 {
+        if payload.len()>16777216 {fail std.Malformed {at:5}}
+        return std.text.from_utf8_slice(payload)?
+    }
+    if data[4]!=1 {fail std.Malformed {at:4}}
+    let (_,frame_len)=std.compress.zstd.scan_frame(payload) ?? fail std.Malformed {at:5}
+    if frame_len!=payload.len() {fail std.Malformed {at:5+frame_len}}
+    let decoded=std.compress.zstd.decompress(payload,16777216) ?? fail std.Malformed {at:5}
+    std.text.from_utf8(decoded)?
+}
+
+test "PST codec preserves raw and compressed synthetic records" {
+    for raw in ["", "hello", "Olá 🐝 mail@example.com", "mail@example.com mail@example.com mail@example.com mail@example.com mail@example.com mail@example.com"] {
+        let packed=pst_pack(raw)?
+        assert pst_unpack(packed)?==raw
+    }
+    assert pst_pack("hi")?[4]==0
+    assert pst_pack("mail@example.com mail@example.com mail@example.com mail@example.com mail@example.com mail@example.com")?[4]==1
+}
+
+priv fn pst_codec_rejected(data:[u8]) -> bool {
+    let result:Option<str>=try pst_unpack(data)
+    result is .None
+}
+
+test "PST codec rejects malformed frames and invalid UTF-8" {
+    assert pst_codec_rejected([80u8,83,84,49])
+    assert pst_codec_rejected([80u8,83,84,49,2])
+    assert pst_codec_rejected([80u8,83,84,49,0,255])
+    assert pst_codec_rejected([80u8,83,84,49,1,1,2,3])
+    assert pst_codec_rejected([0u8,83,84,49,0])
+    let packed=pst_pack("mail@example.com mail@example.com mail@example.com mail@example.com mail@example.com mail@example.com")?
+    packed.push(0)
+    let trailing:Option<str>=try pst_unpack(packed)
+    assert trailing is .None
+    let bad_text=std.compress.zstd.compress([255u8])
+    let frame=std.bytes.Bytes.new()
+    frame.push_str("PST1")
+    frame.push_byte(1)
+    frame.push_bytes(bad_text)
+    assert pst_codec_rejected(frame.view_of())
+}
+
+test "PST codec enforces its decoded size bound" {
+    let raw="a"
+    for _ in 0..24 {raw.push(raw.clone())}
+    assert raw.len()==16777216
+    let packed=pst_pack(raw)?
+    assert pst_unpack(packed)?==raw
+    raw.push("a")
+    let too_large:Option<Vec<u8>>=try pst_pack(raw)
+    assert too_large is .None
+    let encoded=std.compress.zstd.compress(std.bytes.of_str(raw))
+    let frame=std.bytes.Bytes.new()
+    frame.push_str("PST1")
+    frame.push_byte(1)
+    frame.push_bytes(encoded)
+    assert pst_codec_rejected(frame.view_of())
+}

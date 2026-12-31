@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 OpenClaw Foundation
+// Derived from knowledge-source-ingest gmail-normalize.mjs, pinned at 4db56b1.
+// License text: testdata/contracts/knowledge-4db56b1/LICENSE.
+namespace mailcrawl
+
+struct KnowledgeNormalized {triage:str,messages:str}
+struct KNMessage {
+    id:str,at:str,labels:Vec<str>,from:Address,to:Vec<str>,cc:Vec<str>,subject:str,
+    owner:bool,calendar:bool,list:bool,automated:bool,content:str,removed:u64,rfc:str,reply:str,attachments:Vec<str>
+}
+
+fn kn_lower(text:str) -> str needs {Unicode} fails {std.Malformed} {
+    let src=std.utf16.utf8_to_utf16(text)
+    require(src.len()<2147483647)?
+    let err=[0i32;1]
+    let probe=[0u16;1]
+    let size=Unicode.to_lower(mut probe,0,src,src.len().to_i32(),"root\0",mut err)
+    require(size>=0 && size<2147483647 && (err[0]<=0 || err[0]==15))?
+    let dest=Vec.filled<u16>(size.to_u64()+1,0)
+    err[0]=0
+    let used=Unicode.to_lower(mut dest,size+1,src,src.len().to_i32(),"root\0",mut err)
+    require(used==size && err[0]<=0)?
+    std.utf16.utf16_to_utf8_strict(dest[..size.to_u64()])?
+}
+
+fn kn_units_key(text:str) -> str {
+    let out=std.bytes.Bytes.new()
+    for unit in std.utf16.utf8_to_utf16(text) {out.push_hex(unit.to_u64(),4,.Lower)}
+    out.to_str() ?? ""
+}
+
+fn kn_space(c:u32) -> bool {
+    (c>=9 && c<=13) || c==32 || c==160 || c==5760 || (c>=8192 && c<=8202) || c==8232 || c==8233 || c==8239 || c==8287 || c==12288 || c==0xfeff
+}
+fn kn_start(s:str) -> u64 {
+    let i=0u64
+    while i<s.len() && kn_space(std.text.scalar_at(s,i)) {i=i+std.text.scalar_len(s.byte(i))}
+    i
+}
+fn kn_end(s:str,left:u64) -> u64 {
+    let i=s.len()
+    while i>left {
+        let prev=s.floor_char_boundary(i-1)
+        if !kn_space(std.text.scalar_at(s,prev)) {break}
+        i=prev
+    }
+    i
+}
+fn kn_trim(s:str) -> str {
+    let start=kn_start(s)
+    s[start..kn_end(s,start)].clone()
+}
+fn kn_word(c:u8) -> bool {
+    c>=65 && c<=90 || c>=97 && c<=122 || c>=48 && c<=57 || c==95
+}
+fn kn_on(s:str) -> bool {
+    s.starts_with("On") && (s.len()==2 || !kn_word(s.byte(2)))
+}
+fn kn_wrote(s:str) -> bool {
+    s.ends_with("wrote:") && (s.len()==6 || !kn_word(s.byte(s.len()-7)))
+}
+fn kn_quoted(lines:Vec<str>,index:u64) -> bool {
+    let i=index
+    while i<lines.len() {
+        let start=kn_start(lines[i])
+        if start<lines[i].len() {return lines[i][start..].starts_with(">")}
+        i=i+1
+    }
+    false
+}
+fn kn_quotes(text:str) -> (str,u64) {
+    let lines=std.text.split(port(text),"\n")
+    let kept=Vec.new<str>()
+    let removed=0u64
+    let i=0u64
+    while i<lines.len() {
+        let line=lines[i]
+        let begin=kn_start(line)
+        if line[begin..].starts_with(">") {removed=removed+1;i=i+1;continue}
+        if kn_on(line[begin..]) {
+            let trimmed=line[..kn_end(line,begin)]
+            let next=if i+1<lines.len() {lines[i+1][..kn_end(lines[i+1],0)].clone()} else {""}
+            if !trimmed.contains("\u{2028}") && !trimmed.contains("\u{2029}") && kn_wrote(trimmed) && kn_quoted(lines,i+1) {
+                removed=removed+1
+                i=i+1
+                continue
+            }
+            if kn_wrote(next) && kn_quoted(lines,i+2) {
+                removed=removed+2
+                i=i+2
+                continue
+            }
+        }
+        kept.push(line.clone())
+        i=i+1
+    }
+    let body=std.text.join(kept,"\n")
+    let start=0u64
+    while start<body.len() && body.byte(start)==10 {start=start+1}
+    (body[start..kn_end(body,start)].clone(),removed)
+}
+
+fn kn_address_pattern() -> regex.Matcher fails {std.Malformed} {
+    let ws="\t\n\u{b}\u{c}\r \u{a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"
+    pattern(std.text.join(["(?:\"([^\"]*)\"|([^,<>\"]*?))[",ws.clone(),"]*<([^<>",ws.clone(),"]+@[^<>",ws.clone(),"]+)>|([^",ws.clone(),",<>\"]+@[^",ws.clone(),",<>\"]+)"],""))?
+}
+fn kn_first(re:regex.Matcher,text:str) -> Address needs {Unicode} fails {std.Malformed} {
+    let parts=mailbox_parts(re,text)
+    let email=kn_lower(parts.email)?
+    let name=kn_trim(parts.name)
+    Address {name:if kn_lower(name)?==email {""} else {move name},email}
+}
+fn kn_recipients(re:regex.Matcher,text:str) -> Vec<str> needs {Unicode} fails {std.Malformed} {
+    let found=Vec.new<str>()
+    let list=RecipientList {}
+    while true {
+        let email=next_email(mut list,re,text)
+        if email=="" {break}
+        found.push(kn_lower(email)?)
+    }
+    move found
+}
+
+fn kn_pad(n:u64,width:u64) -> str {
+    let text=dec(n)
+    while text.len()<width {text=std.text.join(["0",text],"")}
+    move text
+}
+fn kn_stamp_values(stamp:str,rfc_date:str) -> str fails {Failure} {
+    let ms=std.num.parse_i64(stamp) ?? fail invalid("message has no supported time")
+    let days=ms/86400000
+    let remainder=ms%86400000
+    if remainder<0 {days=days-1;remainder=remainder+86400000}
+    if days<std.time.CIVIL_MIN_DAY || days>std.time.CIVIL_MAX_DAY {fail invalid("message has no supported time")}
+    let date=std.time.civil_from_days(days)
+    if date.year<0 || date.year>9999 {fail invalid("message has no supported time")}
+    let hour=remainder/3600000
+    let minute=(remainder%3600000)/60000
+    let second=(remainder%60000)/1000
+    let millis=remainder%1000
+    let day=std.time.format_date(date)
+    let clock=std.text.join([kn_pad(hour.to_u64(),2),":",kn_pad(minute.to_u64(),2),":",kn_pad(second.to_u64(),2)],"")
+    if ms<=0 {
+        if millis!=0 {fail invalid("message has no supported time")}
+        let expected=std.text.join([std.time.weekday_short(std.time.weekday(date)),", ",day[8..10].clone()," ",std.time.month_short(date.month)," ",day[..4].clone()," ",clock.clone()," +0000"],"")
+        if rfc_date!=expected {fail invalid("message has no supported time")}
+        if date.year<100 {
+            let year=if date.year<50 {date.year+2000} else {date.year+1900}
+            day=std.time.format_date(std.time.date(year,date.month,date.day) ?? fail invalid("message has no supported time"))
+        }
+    }
+    std.text.join([day,"T",clock,".",kn_pad(millis.to_u64(),3),"Z"],"")
+}
+
+fn kn_calendar(subject:str) -> bool {
+    for prefix in ["Invitation","Updated invitation","Accepted","Declined","Tentative","Canceled event","Cancelled event","Invitation from Google Calendar"] {
+        if !subject.starts_with(prefix) {continue}
+        let tail=subject[prefix.len()..]
+        if tail.starts_with(":") {return true}
+        if tail.starts_with(" (") {
+            let close=tail.find("):") ?? tail.len()
+            if close<tail.len() {
+                let inside=tail[2..close]
+                if !inside.contains("\n") && !inside.contains("\r") && !inside.contains("\u{2028}") && !inside.contains("\u{2029}") {return true}
+            }
+        }
+    }
+    false
+}
+
+fn kn_read_header(msg:ReadMail,name:str) -> str {
+    for h in msg.headers {if std.text.lower(h.name)==name {return kn_trim(h.value)}}
+    ""
+}
+
+fn kn_read(msg:ReadMail,re:ReadPatterns,addr_re:regex.Matcher) -> KNMessage needs {Unicode} fails {Failure,std.Malformed} {
+    let at=kn_stamp_values(msg.sent,kn_trim(msg.rfc_date))?
+    let sender=kn_first(addr_re,kn_trim(msg.sender))?
+    let reply_to=kn_lower(reply_email(addr_re,kn_trim(msg.reply_to)))?
+    let subject=kn_trim(msg.subject)
+    let files=Vec.new<str>()
+    let calendar=kn_calendar(subject)
+    let calendar_method=pattern("\\bmethod=\\s*\"?(?:request|reply|cancel|publish|counter|declinecounter|refresh|add)\\b")?
+    for file in msg.files {
+        if file.name!="" {files.push(file.name.clone())}
+        let ctype=std.text.lower(file.mime)
+        if ctype.contains("text/calendar") && (regex.find(calendar_method,ctype) is .Some(_)) {calendar=true}
+    }
+    let body=if msg.body.starts_with("\u{feff}") {msg.body[3..].clone()} else {msg.body.clone()}
+    let (content,removed)=kn_quotes(body)
+    let precedence=std.text.lower(kn_read_header(msg,"precedence"))
+    KNMessage {id:msg.mid.clone(),at,labels:msg.labels.clone(),from:sender.clone(),to:kn_recipients(addr_re,kn_trim(msg.recipient))?,cc:kn_recipients(addr_re,kn_trim(msg.cc))?,subject,
+      owner:msg.mine==1,calendar,
+      list:kn_read_header(msg,"list-id")!="" || kn_read_header(msg,"list-unsubscribe")!="" || precedence=="bulk" || precedence=="list" || precedence=="junk",
+      automated:is_bot(re.bot,sender.email) || is_bot(re.bot,reply_to),content,removed,
+      rfc:kn_trim(msg.rfc),reply:kn_trim(msg.reply),attachments:move files}
+}
+
+fn kn_percent(s:str) -> str {
+    let out=std.bytes.Bytes.new()
+    let hex="0123456789ABCDEF"
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if c>=65 && c<=90 || c>=97 && c<=122 || c>=48 && c<=57 || c==45 || c==95 || c==46 || c==33 || c==126 || c==42 || c==39 || c==40 || c==41 {out.push_byte(c)}
+        else {out.push_byte(37);out.push_byte(hex.byte((c/16).to_u64()));out.push_byte(hex.byte((c%16).to_u64()))}
+    }
+    out.to_str() ?? ""
+}
+
+fn kn_questions() -> str {"{\"ingest\":{\"type\":\"boolean\",\"instructions\":\"Should the owner's knowledge base remember something from this email thread? The owner is the mailbox owner; messages marked by_owner are theirs.\",\"criteria\":{\"true\":\"The thread holds something worth remembering about the owner's work or relationships: a decision; a commitment, request or open question in either direction (something the owner promised or asked for, or someone waiting on the owner); news about a person, company or project the owner works with; an introduction; or plans and dates agreed with a person.\",\"false\":\"The thread is routine or transactional: a receipt, order, shipping or account notice; a newsletter, announcement or marketing; an automated alert or report; a calendar notice without discussion; or a pleasantry with nothing to act on or remember.\"}},\"kind\":{\"type\":\"choice\",\"instructions\":\"What is this email thread mainly about?\",\"criteria\":{\"commitment\":\"Someone promises, requests or asks for something, in either direction, or follows up on it\",\"decision\":\"A decision is made, announced or asked for\",\"relationship\":\"An introduction, a new contact, or news about a person\",\"project\":\"News, plans or status of a project, company or deal\",\"scheduling\":\"Arranging a meeting or a time, with nothing else of substance\",\"routine\":\"Receipts, notices, alerts, newsletters and other automated or routine mail\"}}}"}
+
+fn kn_excerpt(text:str) -> str {
+    let out=""
+    let pending=false
+    let at=0u64
+    while at<text.len() {
+        let c=std.text.scalar_at(text,at)
+        let next=at+std.text.scalar_len(text.byte(at))
+        if kn_space(c) {if !out.is_empty() {pending=true}}
+        else {if pending {out.push(" ");pending=false};out.push(text[at..next])}
+        at=next
+    }
+    let i=0u64
+    let units=0u64
+    while i<out.len() && units<300 {
+        let c=std.text.scalar_at(out,i)
+        let n=if c>65535 {2u64} else {1u64}
+        if units+n>300 {
+            let prefix=std.json.encode(out[..i])
+            let encoded=std.bytes.Bytes.new()
+            encoded.push_str(prefix[..prefix.len()-1])
+            encoded.push_str("\\u")
+            encoded.push_hex(55296+(c.to_u64()-65536)/1024,4,.Lower)
+            encoded.push_str("…\"")
+            return encoded.to_str() ?? "\"\""
+        }
+        units=units+n
+        i=i+std.text.scalar_len(out.byte(i))
+    }
+    if i<out.len() {return std.json.encode(std.text.join([out[..i].clone(),"…"],""))}
+    std.json.encode(out)
+}
+
+fn knowledge_normalized(tid:str,history:str,account:str,parsed:Vec<KNMessage>) -> KnowledgeNormalized needs {Unicode} fails {Failure,std.Malformed} {
+    let order=Vec.new<u64>()
+    let ids=Vec.new<str>()
+    for i in 0..parsed.len() {order.push(i);ids.push(parsed[i].id.clone())}
+    let err=[0i32;1]
+    let collator=Unicode.collator_open("en_US\0",mut err)
+    require(collator!=0 && err[0]<=0)?
+    defer Unicode.collator_close(collator)
+    order.sort_by {a,b=>
+        if parsed[a].at<parsed[b].at {.Less}
+        else if parsed[a].at>parsed[b].at {.Greater}
+        else {
+            let x=parsed[a].id
+            let y=parsed[b].id
+            let error=[0i32;1]
+            require(x.len()<2147483647 && y.len()<2147483647)?
+            let cmp=Unicode.collator_compare(collator,x,x.len().to_i32(),y,y.len().to_i32(),mut error)
+            require(error[0]<=0)?
+            if cmp<0 {.Less} else if cmp>0 {.Greater} else {.Equal}
+        }
+    }?
+    std.sort.sort_by_key(mut ids) {s=>kn_units_key(s)}
+    let digest=std.enc.hex_32(std.crypto.sha256(std.text.join(ids,"\n")))
+    let refs=Map.new<str,str>()
+    for i in order {let m=parsed[i];if m.rfc!="" {refs.insert(m.rfc.clone(),m.id.clone())}}
+    let lines=Vec.new<str>()
+    let subject=""
+    let owner_wrote=false
+    let inbound=0u64
+    let all_spam=true
+    let all_calendar=true
+    let all_list=true
+    let all_bot=true
+    let all_bulk=true
+    let labels=Vec.new<str>()
+    let snippets=Vec.new<str>()
+    for i in order {
+        let m=parsed[i]
+        if subject=="" && m.subject!="" {subject=m.subject.clone()}
+        if m.owner && !m.calendar && kn_trim(m.content)!="" {owner_wrote=true}
+        if !included(m.labels,"SPAM") && !included(m.labels,"TRASH") {all_spam=false}
+        if !m.owner {
+            inbound=inbound+1
+            all_calendar=all_calendar && m.calendar
+            all_list=all_list && m.list
+            all_bot=all_bot && m.automated
+            all_bulk=all_bulk && (included(m.labels,"CATEGORY_PROMOTIONS") || included(m.labels,"CATEGORY_SOCIAL") || included(m.labels,"CATEGORY_FORUMS"))
+        }
+        for label in m.labels {
+            if label.starts_with("CATEGORY_") || label=="IMPORTANT" || label=="STARRED" {
+                if !included(labels,label) {labels.push(label.clone())}
+            }
+        }
+        let id=if m.from.email=="" {"unknown"} else {m.from.email.clone()}
+        let parent=refs.get(m.reply) ?? ""
+        let doc=KnowledgeMessage {account:account.clone(),gmail_thread_id:tid.clone(),message_id:m.id.clone(),author_id:id.clone(),author_name:if m.from.name=="" {id.clone()} else {m.from.name.clone()},author_bot:if m.automated {1} else {0},by_owner:if m.owner {1} else {0},to:m.to.clone(),cc:m.cc.clone(),subject:m.subject.clone(),message_type:if m.calendar {"calendar"} else {"email"},created_at:m.at.clone(),content:m.content.clone(),quoted_lines_removed:m.removed,reply_to_message_id:if parent=="" {.None} else {.Some(join_path(tid,parent))},has_attachments:if m.attachments.is_empty() {0} else {1},attachments:if m.attachments.is_empty() {.None} else {.Some(std.text.join(m.attachments,"|"))},labels:m.labels.clone()}
+        let hash=std.enc.hex_32(std.crypto.sha256(canonical_message(doc)))
+        lines.push(std.json.encode(KnowledgeRow {id:join_path(tid,m.id),occurred_at:m.at.clone(),payload:move doc,sha256:hash}))
+        let from=if m.from.name=="" {m.from.email.clone()} else {std.text.join([m.from.name.clone()," <",m.from.email.clone(),">"],"")}
+        snippets.push(std.text.join(["{\"from\":",std.json.encode(from),",\"by_owner\":",if m.owner {"true"} else {"false"},",\"owner_in_to\":",if included(m.to,account) {"true"} else {"false"},",\"date\":",std.json.encode(m.at[..10]),",\"text\":",kn_excerpt(m.content),"}"],""))
+    }
+    std.sort.sort_by_key(mut labels) {s=>kn_units_key(s)}
+    let prefilter=if order.is_empty() {"no-mail"} else if all_spam {"spam-or-trash"} else if owner_wrote {""} else if inbound==0 {"no-mail"} else if all_calendar {"calendar-notice"} else if all_list {"list-mail"} else if all_bot {"automated-sender"} else if all_bulk {"bulk-category"} else {""}
+    let newest:Option<str>=if order.is_empty() {.None} else {.Some(parsed[order[order.len()-1]].id.clone())}
+    let newest_at:Option<str>=if order.is_empty() {.None} else {.Some(parsed[order[order.len()-1]].at.clone())}
+    let out=std.bytes.Bytes.new()
+    out.push_str("{\"thread_id\":");out.push_str(std.json.encode(tid))
+    if history!="" {out.push_str(",\"history_id\":");out.push_str(std.json.encode(history))}
+    out.push_str(",\"messages_digest\":");out.push_str(std.json.encode(digest[..16]))
+    out.push_str(",\"newest_message_id\":");out.push_str(std.json.encode(newest))
+    out.push_str(",\"newest_at\":");out.push_str(std.json.encode(newest_at))
+    out.push_str(",\"message_count\":");out.push_str(dec(order.len()))
+    out.push_str(",\"subject\":");out.push_str(std.json.encode(subject))
+    out.push_str(",\"owner_wrote\":");out.push_str(if owner_wrote {"true"} else {"false"})
+    out.push_str(",\"link\":");out.push_str(std.json.encode(std.text.join(["https://mail.google.com/mail/?authuser=",kn_percent(account),"#all/",tid.clone()],"")))
+    out.push_str(",\"prefilter\":");out.push_str(if prefilter=="" {"null"} else {std.json.encode(prefilter)})
+    if prefilter=="" {
+        out.push_str(",\"rubric\":\"learn-from-mail-1\",\"decision\":{\"contractVersion\":2,\"state\":{\"type\":\"json\",\"value\":{\"subject\":")
+        out.push_str(std.json.encode(subject));out.push_str(",\"message_count\":");out.push_str(dec(order.len()))
+        out.push_str(",\"owner_wrote\":");out.push_str(if owner_wrote {"true"} else {"false"})
+        out.push_str(",\"labels\":");out.push_str(std.json.encode(labels));out.push_str(",\"messages\":[")
+        let start=if snippets.len()>3 {snippets.len()-3} else {0}
+        for i in start..snippets.len() {if i>start {out.push_str(",")};out.push_str(snippets[i])}
+        out.push_str("]}},\"questions\":");out.push_str(kn_questions());out.push_str("}")
+    }
+    out.push_str("}")
+    let messages=if lines.is_empty() {""} else {std.text.join([std.text.join(lines,"\n"),"\n"],"")}
+    KnowledgeNormalized {triage:out.to_str()?,messages}
+}

@@ -1,0 +1,16 @@
+namespace mailcrawl
+
+// Only the first 1.5 GiB can be mapped. SQLite reads later pages normally.
+// Keep the setting connection-local and respect an existing mapping.
+priv fn segment_map_limit(current:u64) -> u64 {
+ if current==0 {1610612736} else {current}
+}
+
+priv fn segment_map(mut db:Connection) needs {SQLite,std.Unsafe} fails {SqlError} {
+ let previous=sql(mut db,"PRAGMA main.mmap_size",[])?
+ let current=std.num.parse_u64(previous) ?? return
+ let limit=segment_map_limit(current)
+ if current!=limit {
+  let _=sql(mut db,std.text.join(["PRAGMA main.mmap_size=",dec(limit)],""),[])?
+ }
+}

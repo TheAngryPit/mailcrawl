@@ -1,0 +1,18 @@
+namespace inference
+test "token limits keep both special tokens and honor character budgets" {
+ let ids:Vec<i32>=[2,10,11,12,1]
+ assert truncate_tokens(ids,1)==[2i32,10,11,12,1]
+ assert truncate_tokens(ids,2)==[2i32,1]
+ assert truncate_tokens(ids,4)==[2i32,10,11,1]
+ assert truncate_tokens(ids,9)==ids
+ assert clip_limit("task: classification | query: synthetic urgent reply",2)=="task: cl"
+ assert clip_limit("á b  c d",2)=="á b"
+}
+test "Gemma image token cap follows the text runtime while MLX remains independent" {
+ assert image_truncation(.Gemma,false,8,260)?==false
+ assert image_truncation(.Mlx,true,8,260)?==false
+ let rejected=try {let _=image_truncation(.Gemma,true,262,260)?;false} catch {std.Malformed {..}=>true}
+ assert rejected
+ assert image_truncation(.Gemma,true,263,260)?
+ assert !image_truncation(.Gemma,true,264,260)?
+}

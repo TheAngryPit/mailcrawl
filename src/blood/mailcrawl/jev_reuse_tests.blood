@@ -1,0 +1,43 @@
+namespace mailcrawl
+
+fn jev_previous_pk(mut db:Connection,tid:str) -> Option<str> needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+ let row=lookup_decision(mut db,tid)?
+ if !can_infer(mut db,row)? {return .None}
+ .Some(sql(mut db,"SELECT thread_pk FROM threads WHERE gmail_thread_id=?",[tid.clone()])?)
+}
+
+test "Jev reuses the decision row while retaining missing and closed thread behavior" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  assert jev_previous_pk(mut db,"1")?==jev_ready_pk(mut db,"1")?
+  exec(mut db,"INSERT INTO decisions(thread_pk,next_state,lane,source,origin,source_detail,rule_id,rules_version,evidence,created_at) VALUES(1,'resolved','imbox','human','human','human','manual','v1','[]',1)",[])?
+  assert jev_previous_pk(mut db,"1")? is .None
+  assert jev_ready_pk(mut db,"1")? is .None
+  let old_missing=try {let _=jev_previous_pk(mut db,"missing")?;false} catch {Failure {..}=>true,_=>?}
+  let new_missing=try {let _=jev_ready_pk(mut db,"missing")?;false} catch {Failure {..}=>true,_=>?}
+  assert old_missing && new_missing
+  exec(mut db,"UPDATE decisions SET superseded_by=decision_id WHERE thread_pk=1",[])?
+  assert jev_previous_pk(mut db,"1")?==jev_ready_pk(mut db,"1")?
+  for key in ["0","-1","9223372036854775807"] {
+   exec(mut db,"INSERT INTO threads(thread_pk,account_id,gmail_thread_id) VALUES(?,1,?)",[key.clone(),key.clone()])?
+   assert jev_previous_pk(mut db,key)?==jev_ready_pk(mut db,key)?
+  }
+  exec(mut db,"INSERT INTO accounts(account_id,alias,email_hash,created_at) VALUES(2,'other','x',1)",[])?
+  exec(mut db,"INSERT INTO threads(thread_pk,account_id,gmail_thread_id) VALUES(3,2,'1')",[])?
+  let old_duplicate=try {let _=jev_previous_pk(mut db,"1")?;false} catch {SqlError {code}=>code==20,_=>?}
+  let new_duplicate=try {let _=jev_ready_pk(mut db,"1")?;false} catch {SqlError {code}=>code==20,_=>?}
+  assert old_duplicate && new_duplicate
+ }
+}
+
+test "Jev keeps cache and decisions untouched on an expired source" {
+ provide {SQLite,VecExtension,std.Unsafe,Unicode,std.sys.Clock.Fixed,http.Client.Stub(http.ClientStubConfig.empty())} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  exec(mut db,"UPDATE threads SET derived_expires_at_ms=1 WHERE thread_pk=1",[])?
+  let a=Args {cmd:"jev",account:"personal",settings:config_document("[inference]\njev-battery=true")?,flags:[Flag {key:"thread",value:"1"},Flag {key:"as-of",value:"1700000000"}]}
+  let _=jev_run(mut db,a,.None)?
+  assert sql(mut db,"SELECT count(*) FROM jev_answers",[])?=="0"
+ }
+}

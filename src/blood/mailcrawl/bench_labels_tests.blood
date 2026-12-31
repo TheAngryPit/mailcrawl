@@ -1,0 +1,21 @@
+namespace mailcrawl
+test "label truth sampling selects rare hierarchical paths" {
+ let rows:Vec<BenchRow>=[BenchRow {pk:1,image_only:false,has_images:false,human:"",body:"",title:""},BenchRow {pk:2,image_only:false,has_images:false,human:"",body:"",title:""},BenchRow {pk:3,image_only:false,has_images:false,human:"",body:"",title:""}]
+ let labels=Map<u64,BenchLabels>.new()
+ labels.insert(1,BenchLabels {paths:["work/team"],categories:["work"]})
+ labels.insert(2,BenchLabels {paths:["work/team"],categories:["work"]})
+ labels.insert(3,BenchLabels {paths:["personal/family"],categories:["personal"]})
+ let picked=bench_select_labels(rows,2,labels)
+ assert picked.len()==2 && picked[0].pk==3 && picked[1].pk==1
+ assert bench_path(" / Work / Team / ")=="Work/Team"
+}
+test "label metrics count overlaps, jaccard, vote and recall" {
+ let rows:Vec<BenchVector>=[BenchVector {pk:1,human:"",vector:[1.0,0.0]},BenchVector {pk:2,human:"",vector:[0.9,0.1]},BenchVector {pk:3,human:"",vector:[0.0,1.0]}]
+ let labels=Map<u64,BenchLabels>.new()
+ labels.insert(1,BenchLabels {paths:["work/team"],categories:["work"]})
+ labels.insert(2,BenchLabels {paths:["work/team"],categories:["work"]})
+ labels.insert(3,BenchLabels {paths:["personal/family"],categories:["personal"]})
+ let score=bench_label_score(rows,labels,0)
+ assert score.compared==3 && score.overlap_at_1==.Some(2.0/3.0) && score.jaccard_at_1==.Some(2.0/3.0)
+ assert score.vote_f1_at_10==.Some(0.0)
+}

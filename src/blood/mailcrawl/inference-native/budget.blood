@@ -1,0 +1,33 @@
+namespace inference
+
+pub const BUSY:u64=18446744073709551601
+pub const PAUSED:u64=18446744073709551602
+pub const BUDGET:u64=3221225472
+const CACHE:u64=33554432
+const ALLOCATOR:u64=2147483648
+
+pub fn admits(level:i32,parent:u64,worker:u64) -> bool {
+ level==1 && parent>0 && worker>0 && parent<BUDGET && worker<BUDGET-parent
+}
+
+fn footprint(pid:i32) -> u64 needs {MLX} {
+ // Darwin rusage_info_v2: UUID, seven counters, then ri_phys_footprint.
+ let info=[0u64;32]
+ if pid<=1 || MLX.usage(pid,2,mut info)!=0 {return 0}
+ info[9]
+}
+
+fn checkpoint() needs {MLX} fails {std.Malformed} {
+ let level=[0i32]
+ let size=[4u64]
+ if MLX.sysctl("kern.memorystatus_vm_pressure_level\0",mut level,mut size,0,0)!=0 || size[0]!=4 ||
+    !admits(level[0],footprint(MLX.parent_pid()),footprint(MLX.self_pid())) {
+  fail std.Malformed {at:PAUSED}
+ }
+}
+
+fn configure_budget() needs {MLX} fails {std.Malformed} {
+ let previous=[0u64]
+ require(MLX.set_memory_limit(mut previous,ALLOCATOR)==0)?
+ require(MLX.set_cache_limit(mut previous,CACHE)==0)?
+}

@@ -1,0 +1,21 @@
+namespace mailcrawl
+test "benchmark sampling reserves images then balances human labels" {
+ let rows:Vec<BenchRow>=[BenchRow {pk:1,image_only:false,has_images:false,human:"action",body:"",title:""},BenchRow {pk:2,image_only:false,has_images:false,human:"action",body:"",title:""},BenchRow {pk:3,image_only:false,has_images:false,human:"reply",body:"",title:""},BenchRow {pk:4,image_only:true,has_images:true,human:"",body:"",title:""}]
+ let picked=bench_select(rows,3)
+ assert picked.len()==3 && picked[0].pk==4 && picked[1].pk==1 && picked[2].pk==3
+}
+test "benchmark scores cosine, human accuracy and overlap with stable ties" {
+ let rows:Vec<BenchVector>=[BenchVector {pk:1,human:"reply",vector:[1.0,0.0]},BenchVector {pk:2,human:"reply",vector:[0.9,0.1]},BenchVector {pk:3,human:"action",vector:[0.0,1.0]}]
+ assert bench_neighbors(rows,0,false,2)==[2u64,3u64]
+ let (compared,matched)=bench_accuracy(rows)
+ assert compared==3 && matched==2
+ assert bench_overlap(rows,rows)==1.0
+}
+test "benchmark reads selection metadata without changing the source" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  let rows=bench_rows(mut db)?
+  assert rows.len()==2 && rows[0].pk==1 && rows[0].body==""
+ }
+}

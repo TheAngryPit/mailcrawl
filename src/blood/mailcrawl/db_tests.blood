@@ -1,0 +1,146 @@
+namespace mailcrawl
+test "open isolated" {
+    provide { SQLite, std.Unsafe } {
+        let conn = connect(":memory:",true,0)?
+        defer close(move conn)
+        let rows = query(mut conn, "SELECT ?", ["olá"])?
+        assert rows[0] == "olá"
+    }
+}
+
+shareable extern service ThreadId {
+    fn current() -> u64 = "pthread_self"
+}
+
+priv fn isolated_query(value:str,first:bool,gate:std.sync.Atomic<u64>) -> u64 needs {SQLite,ThreadId,std.Unsafe,std.sys.Clock} fails {SqlError} {
+    let conn=connect(":memory:",true,0)?
+    defer close(move conn)
+    exec(mut conn,"CREATE TABLE sample(value TEXT)",[])?
+    exec(mut conn,"INSERT INTO sample VALUES(?)",[value.clone()])?
+    if first {
+        gate.store(1,.Release)
+        await_phase(gate,2)?
+    } else {
+        await_phase(gate,1)?
+        gate.store(2,.Release)
+    }
+    let rows=query(mut conn,"SELECT value FROM sample",[])?
+    if rows.len()!=1 || rows[0]!=value {fail SqlError {code:-106}}
+    ThreadId.current()
+}
+
+test "parallel on real threads" {
+    provide { SQLite, std.Unsafe, ThreadId, std.tasks.PoolTasks, std.sys.Host } {
+        let gate=std.sync.Atomic.new<u64>(0)
+        let (a,b)=all {isolated_query("alpha",true,gate)?,isolated_query("beta",false,gate)?}
+        assert a != 0 && b != 0 && a != b
+    }
+}
+
+test "duplicate leaves no rows and reuses statement" {
+    provide { SQLite, std.Unsafe } {
+        let conn = connect(":memory:",true,0)?
+        defer close(move conn)
+        exec(mut conn,"CREATE TABLE test (v TEXT UNIQUE)",[])?
+        let rc = try {
+            transaction(mut conn) { mut db =>
+                exec(mut db, "INSERT INTO test VALUES(?)", ["a"])?
+                exec(mut db, "INSERT INTO test VALUES(?)", ["a"])?
+            }?
+            0
+        } catch { SqlError {code} => code }
+        assert rc == 19
+        assert query(mut conn,"SELECT count(*) FROM test",[])?[0] == "0"
+    }
+}
+
+test "Blood initializes an empty schema 18 archive and reopens it read-only" {
+    provide { Publish,SQLite, std.Unsafe, std.sys.Host } {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let home=dir.join("home")?
+        std.sys.Fs.create_dir_mode(home,448)?
+        create_archive(home,"personal","owner@example.com")?
+        let db=open_database(account_path(home,"personal"),1,0)?
+        defer close(move db)
+        options(mut db,false)?
+        verify_account(mut db)?
+        assert sql(mut db,"PRAGMA integrity_check",[])?=="ok"
+        let rc=try {exec(mut db,"UPDATE accounts SET alias='other'",[])?;0} catch {SqlError {code} => code}
+        assert rc==8
+    }
+}
+
+test "failed statements and eviction leave bindings private and reusable" {
+    provide { SQLite, std.Unsafe } {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        for q in ["SELECT 1;SELECT 2","SELECT null","SELECT CAST(x'80' AS TEXT)","SELECT 2\0x","SELECT ?","not sql"] {
+            let rc=try {exec(mut db,q,[])?;0} catch {SqlError {code} => code}
+            assert rc!=0
+        }
+        for i in 0..192 {
+            let q=std.text.join(["SELECT ? AS item",dec(i)],"")
+            assert sql(mut db,q,["olá\0x"])?=="olá\0x"
+            assert sql(mut db,q,[""])?==""
+        }
+        assert db.cache.len()==64
+        assert sql(mut db,"SELECT ?",["again"])?=="again"
+    }
+}
+
+test "deferred foreign key error rolls back failed commit and allows a retry" {
+    provide { SQLite, std.Unsafe } {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        options(mut db,true)?
+        exec(mut db,"CREATE TABLE parent(id TEXT PRIMARY KEY)",[])?
+        exec(mut db,"CREATE TABLE child(p TEXT REFERENCES parent DEFERRABLE INITIALLY DEFERRED)",[])?
+        let rc=try {
+            transaction(mut db) {mut tx => exec(mut tx,"INSERT INTO child VALUES(?)",["id"])?}?
+            0
+        } catch {SqlError {code} => code}
+        assert rc==19
+        assert sql(mut db,"SELECT count(*) FROM child",[])?=="0"
+        transaction(mut db) {mut tx =>
+            exec(mut tx,"INSERT INTO child VALUES(?)",["id"])?
+            exec(mut tx,"INSERT INTO parent VALUES(?)",["id"])?
+        }?
+        assert sql(mut db,"SELECT count(*) FROM child",[])?=="1"
+    }
+}
+
+test "SQLite text stays owned and validates UTF-8 across sizes and reuse" {
+    provide { SQLite, std.Unsafe } {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        for size in [0u64,1,23,24,63,64,65,4096,1048576] {
+            let bytes=std.bytes.Bytes.with_capacity(size)
+            for _ in 0..size {bytes.push_byte(97)}
+            let value=bytes.to_str()?
+            let retained=sql(mut db,"SELECT ?",[value.clone()])?
+            assert sql(mut db,"SELECT ?",["replacement"])?=="replacement"
+            assert retained==value
+        }
+        for value in ["a\0b","é🐝x","abcdefghijklmnopqrstuvé🐝"] {
+            let retained=sql(mut db,"SELECT ?",[value.clone()])?
+            assert sql(mut db,"SELECT ?",["other"])?=="other"
+            assert retained==value
+        }
+        for q in ["SELECT NULL","SELECT CAST(x'80' AS TEXT)","SELECT CAST(x'c328' AS TEXT)","SELECT CAST(x'f09f90' AS TEXT)"] {
+            let code=try {let _=sql(mut db,q,[])?;0} catch {SqlError {code}=>code}
+            assert code==20
+        }
+    }
+}
+
+test "scalar query preserves empty and multiple row behavior" {
+    provide { SQLite, std.Unsafe } {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        assert sql(mut db,"SELECT 'unused' WHERE 0",[])?==""
+        let code=try {let _=sql(mut db,"SELECT 'one' UNION ALL SELECT 'two'",[])?;0} catch {SqlError {code}=>code}
+        assert code==20
+        assert sql(mut db,"SELECT ?",["a\0b"])?=="a\0b"
+    }
+}

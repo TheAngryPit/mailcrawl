@@ -1,0 +1,91 @@
+namespace mailcrawl
+
+fn await_phase(gate: std.sync.Atomic<u64>, phase: u64) needs { std.sys.Clock } fails { SqlError } {
+    let start = std.sys.Clock.now()
+    while gate.load(.Acquire) < phase {
+        if std.sys.Clock.now() - start > 5000000000 { fail SqlError {code: -100} }
+    }
+}
+
+fn held_writer(path: str, gate: std.sync.Atomic<u64>) -> u64 needs { SQLite, ThreadId, std.Unsafe, std.sys.Clock } fails {SqlError} {
+    let db = connect(path,false,0)?
+    defer close(move db)
+    let id = ThreadId.current()
+    exec(mut db,"BEGIN IMMEDIATE",[])?
+    exec(mut db,"INSERT INTO writes VALUES(?, ?)",["pending","writer"])?
+    gate.store(1,.Release)
+    await_phase(gate,2)?
+    exec(mut db,"ROLLBACK",[])?
+    gate.store(3,.Release)
+    await_phase(gate,4)?
+    let seen = query(mut db,"SELECT value FROM writes ORDER BY id",[])?
+    if seen.len() != 1 || seen[0] != "reader" { fail SqlError {code:-101} }
+    id
+}
+
+fn observer(path: str, gate: std.sync.Atomic<u64>) -> u64 needs { SQLite, ThreadId, std.Unsafe, std.sys.Clock } fails {SqlError} {
+    await_phase(gate,1)?
+    let id = ThreadId.current()
+    let db = connect(path,false,0)?
+    defer close(move db)
+    if query(mut db,"SELECT count(*) FROM writes",[])?[0] != "0" { fail SqlError {code:-102} }
+    let busy = try { exec(mut db,"BEGIN IMMEDIATE",[])?; 0 } catch { SqlError { code } => code }
+    if busy != 5 { fail SqlError {code:-103} }
+    gate.store(2,.Release)
+    await_phase(gate,3)?
+    transaction(mut db) { mut tx =>
+        exec(mut tx,"INSERT INTO writes VALUES(?, ?)",["committed","reader"])?
+    }?
+    gate.store(4,.Release)
+    id
+}
+
+test "simultaneous WAL reader cannot see pending write and retries after rollback" {
+    provide { SQLite, ThreadId, std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("concurrency.db")?
+        let db = connect(path,true,5000)?
+        defer close(move db)
+        let mode = query(mut db,"PRAGMA journal_mode=WAL",[])?
+        assert mode[0] == "wal"
+        exec(mut db,"CREATE TABLE writes(id TEXT PRIMARY KEY, value TEXT NOT NULL)",[])?
+        let gate = std.sync.Atomic.new<u64>(0)
+        let (a,b) = all { held_writer(path,gate)?, observer(path,gate)? }
+        assert a != 0 && b != 0 && a != b
+        assert query(mut db,"PRAGMA integrity_check",[])?[0] == "ok"
+        assert query(mut db,"SELECT id FROM writes",[])?[0] == "committed"
+    }
+}
+
+fn writer(path: str, owner: str) -> u64 needs { SQLite, ThreadId, std.Unsafe } fails {SqlError} {
+    let db = connect(path,false,10000)?
+    defer close(move db)
+    for i in 0..100 {
+        let marker = std.text.join([owner.clone(),std.text.show(i)],"-")
+        transaction(mut db) { mut tx =>
+            exec(mut tx,"INSERT INTO writes VALUES(?, ?)",[marker.clone(),owner.clone()])?
+            let echo = query(mut tx,"SELECT value FROM writes WHERE id=?",[marker.clone()])?
+            if echo.len()!=1 || echo[0]!=owner { fail SqlError { code:-104 } }
+        }?
+    }
+    if db.cache.len()!=4 { fail SqlError {code:-105} }
+    ThreadId.current()
+}
+
+test "four independent writers use private statement caches on the same WAL" {
+    provide { SQLite, ThreadId, std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("stress.db")?
+        let db = connect(path,true,5000)?
+        defer close(move db)
+        exec(mut db,"PRAGMA journal_mode=WAL",[])?
+        exec(mut db,"CREATE TABLE writes(id TEXT PRIMARY KEY, value TEXT NOT NULL)",[])?
+        let (a,b,c,d) = all { writer(path,"A")?,writer(path,"B")?,writer(path,"C")?,writer(path,"D")? }
+        assert a != b && a != c && a != d && b != c && b != d && c != d
+        assert query(mut db,"SELECT count(*) FROM writes",[])?[0]=="400"
+        assert query(mut db,"SELECT count(*) FROM writes WHERE substr(id,1,1)!=value",[])?[0]=="0"
+        assert query(mut db,"PRAGMA integrity_check",[])?[0]=="ok"
+    }
+}

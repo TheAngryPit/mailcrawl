@@ -1,0 +1,80 @@
+namespace mailcrawl
+
+priv fn pst_original_body(row:std.json.Value) -> (str,bool) needs {Unicode} fails {std.Malformed} {
+    let body=json_text(row,"body")
+    let html=json_text(row,"html_base64")
+    let rtf=json_text(row,"rtf_base64")
+    let rich=body=="" && (html!="" || rtf!="")
+    let source=if rich {pst_rich_text(json_value(std.text.join(["{\"html\":",std.json.encode(html),",\"rtf\":",std.json.encode(rtf),",\"html_codepage\":",dec(json_integer(row,"html_codepage",0).to_u64()),"}"],""))?)?} else {body.clone()}
+    (move source,rich)
+}
+
+fn pst_archive_message(mut db:Connection,digest:str,raw:str,replay:bool,compact:bool,sub:u64,source_size:u64,account:bool) needs {Unicode,SQLite,std.Unsafe} fails {SqlError,std.Malformed,std.sys.IoError} {
+    let row=json_value(raw)?
+    let path=json_text(row,"path")
+    require(digest.len()==64 && path!="" && db.account!="")?
+    require(sql(mut db,"SELECT ?1 NOT GLOB '*[^0-9a-f]*' AND ?2 NOT GLOB '*[^0-9/]*' AND ?2 NOT LIKE '/%' AND ?2 NOT LIKE '%/' AND ?2 NOT LIKE '%//%'",[digest.clone(),path.clone()])?=="1")?
+    let id=std.text.join(["pst:",digest.clone(),"/",path.clone()],"")
+    let key=std.text.join(["pst:",db.account.clone(),"/",digest.clone(),"/",path.clone()],"")
+    let hash=std.enc.hex_32(std.crypto.sha256(raw))
+    let prov=std.enc.hex_32(std.crypto.sha256(std.text.join(["pst",db.account.clone(),id.clone(),hash.clone()],"\n")))
+    let length=raw.len()
+    let stored=if compact {"{\"pst_record\":1,\"sub\":$sub,\"length\":$length,\"source_size\":$source_size}"} else {raw.clone()}
+    let subject=json_text(row,"subject")
+    let (source,rich)=pst_original_body(row)?
+    let clean=body_clean(source)
+    let email=json_text(row,"sender_email")
+    let name=json_text(row,"sender_name")
+    let sender=if email=="" {name.clone()} else if name=="" {email.clone()} else {std.text.join([name.clone()," <",email.clone(),">"],"")}
+    let existing=sql(mut db,"SELECT msg_pk FROM messages WHERE account_id=1 AND gmail_message_id=?",[id.clone()])?
+    if replay {
+        require(existing!="")?
+        if compact {require(pst_restore(mut db,existing)?==raw)?}
+        let matchrow=sql(mut db,std.text.join([
+            "SELECT count(*) FROM messages m JOIN threads t ON t.thread_pk=m.thread_pk LEFT JOIN senders s ON s.sender_id=m.sender_id ",
+            "WHERE m.msg_pk=?1 AND m.raw_json=?11 AND m.raw_sha256=?3 AND m.provenance_hash=?4 AND m.archive_key=?5 ",
+            "AND m.door='owner-export' AND m.raw_form='record' AND m.raw_path IS NULL AND m.text_rule=1 AND m.date_trusted=coalesce(json_extract(?2,'$.delivery_filetime')>=116444736000000000,0) AND t.gmail_thread_id=?6 ",
+            "AND m.subject IS json_extract(?2,'$.subject') AND m.body_text_raw IS json_extract(?2,'$.body') ",
+            "AND m.body_text IS CASE WHEN json_type(?2,'$.body')='text' OR ?10='1' THEN ?7 ELSE NULL END ",
+            "AND m.from_hdr IS nullif(?8,'') AND m.to_hdr IS json_extract(?2,'$.to_display') ",
+            "AND m.cc_hdr IS json_extract(?2,'$.cc_display') AND m.bcc_hdr IS json_extract(?2,'$.bcc_display') ",
+            "AND m.rfc822_message_id IS json_extract(?2,'$.rfc822_message_id') AND m.in_reply_to IS json_extract(?2,'$.in_reply_to') AND m.references_hdr IS json_extract(?2,'$.references_hdr') ",
+            "AND m.internal_date IS CASE WHEN json_extract(?2,'$.delivery_filetime')>=116444736000000000 THEN (json_extract(?2,'$.delivery_filetime')-116444736000000000)/10000000 ELSE NULL END ",
+            "AND (CASE WHEN ?9='' THEN m.sender_id IS NULL ELSE s.address_norm=?9 END)"
+        ],""),[existing.clone(),raw.clone(),hash.clone(),prov.clone(),key.clone(),id.clone(),clean.clone(),sender.clone(),if simple_address(email) {lower(email)} else {""},bool_param(rich),stored.clone()])?
+        require(matchrow=="1")?
+        let attachments=sql(mut db,std.text.join([
+            "SELECT (SELECT count(*) FROM attachments WHERE msg_pk=?1)=json_array_length(?2,'$.attachments') AND NOT EXISTS (",
+            "SELECT 1 FROM json_each(?2,'$.attachments') j LEFT JOIN attachments a ON a.msg_pk=?1 AND a.gmail_attachment_id='pst:'||json_extract(j.value,'$.id') ",
+            "WHERE a.att_pk IS NULL OR a.filename IS NOT coalesce(json_extract(j.value,'$.long_name'),json_extract(j.value,'$.short_name')) ",
+            "OR a.size_bytes IS NOT json_extract(j.value,'$.size') OR a.file_sha256 IS NOT json_extract(j.value,'$.sha256') ",
+            "OR a.stored_path IS NOT NULL OR a.extract_status!='skipped' OR a.extract_method!='pst_projection')"
+        ],""),[existing.clone(),raw.clone()])?
+        require(attachments=="1")?
+        return
+    }
+    require(existing=="" && sql(mut db,"SELECT json_type(?,'$.attachments')='array'",[raw.clone()])?=="1")?
+    let tid=ensure_thread(mut db,id)?
+    let sid=if simple_address(email) {ensure_sender(mut db,Address {email:lower(email),name:name.clone()})?} else {""}
+    let pk=sql(mut db,std.text.join([
+        "INSERT INTO messages(account_id,gmail_message_id,thread_pk,internal_date,rfc822_message_id,in_reply_to,references_hdr,sender_id,from_hdr,to_hdr,cc_hdr,bcc_hdr,subject,body_text_raw,body_text,text_rule,date_trusted,raw_sha256,raw_json,provenance_hash,imported_at,door,archive_key,raw_form) ",
+        "VALUES(1,?1,?2,CASE WHEN json_extract(?3,'$.delivery_filetime')>=116444736000000000 THEN (json_extract(?3,'$.delivery_filetime')-116444736000000000)/10000000 ELSE NULL END,",
+        "json_extract(?3,'$.rfc822_message_id'),json_extract(?3,'$.in_reply_to'),json_extract(?3,'$.references_hdr'),nullif(?4,''),nullif(?5,''),",
+        "json_extract(?3,'$.to_display'),json_extract(?3,'$.cc_display'),json_extract(?3,'$.bcc_display'),json_extract(?3,'$.subject'),json_extract(?3,'$.body'),",
+        "CASE WHEN json_type(?3,'$.body')='text' OR ?10='1' THEN ?6 ELSE NULL END,1,coalesce(json_extract(?3,'$.delivery_filetime')>=116444736000000000,0),?7,?11,?8,unixepoch(),'owner-export',?9,'record') RETURNING msg_pk"
+    ],""),[id.clone(),tid.clone(),raw.clone(),sid.clone(),sender.clone(),clean.clone(),hash.clone(),prov.clone(),key.clone(),bool_param(rich),stored.clone()])?
+    require(pk!="")?
+    if account {
+        require(compact)?
+        profile_store(mut db,id,hash,"record",std.bytes.of_str(raw))?
+    } else if compact {
+        let packed=pst_pack(raw)?
+        let _=blob_query(mut db,"INSERT INTO pst_records(content,msg_pk) VALUES(?,?)",packed,[pk.clone()])?
+    }
+    exec(mut db,std.text.join([
+        "INSERT INTO attachments(msg_pk,filename,size_bytes,gmail_attachment_id,file_sha256,extract_status,extract_method,parser_version) ",
+        "SELECT ?1,coalesce(json_extract(value,'$.long_name'),json_extract(value,'$.short_name')),json_extract(value,'$.size'),",
+        "'pst:'||json_extract(value,'$.id'),json_extract(value,'$.sha256'),'skipped','pst_projection','pst-lab' FROM json_each(?2,'$.attachments')"
+    ],""),[pk.clone(),raw.clone()])?
+    write_search(mut db,pk,subject,clean,sender,"")?
+}

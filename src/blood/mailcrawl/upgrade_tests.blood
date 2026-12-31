@@ -1,0 +1,84 @@
+namespace mailcrawl
+
+fn historical_archive(home:str) -> str needs {Publish,SQLite,std.Unsafe,std.sys.Fs} fails {SqlError,std.sys.IoError,std.Malformed} {
+    std.sys.Fs.create_dir_mode(home,448)?
+    create_archive(home,"team-2","archive@example.com")?
+    let path=account_path(home,"team-2")
+    let db=connect(path,false,0)?
+    defer close(move db)
+    batch(mut db,"DROP TRIGGER messages_form_insert; DROP TRIGGER messages_form_update; ALTER TABLE messages DROP COLUMN raw_form; PRAGMA user_version=16; INSERT INTO cursors VALUES(1,'gmail-mcp-sync','keep',44); INSERT INTO threads(account_id,gmail_thread_id) VALUES(1,'synthetic'); INSERT INTO messages(account_id,gmail_message_id,thread_pk,raw_sha256,provenance_hash,imported_at,door) VALUES(1,'message-1',1,'digest','test',100,'owner-export');")?
+    path.clone()
+}
+
+test "rehearsal leaves the source intact and repeated opens preserve a single recoverable snapshot" {
+    provide { Unicode,Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc } {
+        let temp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let home=temp.join("archive")?
+        let path=historical_archive(home)?
+        let before=private_hash(path)?
+        let source=open_database(path,1,1000)?
+        defer close(move source)
+        options(mut source,false)?
+        rehearse(mut source,path,"team-2")?
+        assert private_hash(path)?==before
+        assert selected_version(mut source,"team-2")?==16
+        assert backup_names(home,"team-2")?.is_empty()
+        let db=connect(path,false,1000)?
+        defer close(move db)
+        options(mut db,true)?
+        for i in 0..2 {
+            upgrade_live(mut db,path,home,"team-2")?
+            assert selected_version(mut db,"team-2")?==18
+            assert sql(mut db,"SELECT value FROM cursors WHERE stream='gmail-mcp-sync'",[])?=="keep"
+            assert sql(mut db,"SELECT raw_form FROM messages",[])?=="mime"
+            assert sql(mut db,"PRAGMA foreign_keys",[])?=="1"
+            assert sql(mut db,"PRAGMA legacy_alter_table",[])?=="0"
+            assert backup_names(home,"team-2")?.len()==1
+        }
+        let name=backup_names(home,"team-2")?[0].clone()
+        let info=parse_backup("team-2",name) ?? fail std.Malformed {at:0}
+        let backup=join_path(join_path(home,".mailcrawl-backups"),name)
+        assert private_hash(backup)?==info.digest
+        assert verify_copy(backup,"team-2","archive@example.com")?==16
+        assert try {let _=verify_copy(backup,"team-2","wrong@example.com")?;false} catch {Failure {status:2,..}=>true,_=>?}
+        assert parse_backup("team",name) is .None
+        assert parse_backup("team-2",append_suffix("../",name)) is .None
+    }
+}
+
+test "late migration failure rolls back schema and reuses the same connection" {
+    provide { Unicode,Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc } {
+        let temp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let home=temp.join("archive")?
+        let path=historical_archive(home)?
+        let db=connect(path,false,1000)?
+        defer close(move db)
+        options(mut db,true)?
+        exec(mut db,"CREATE TABLE accounts_v18(conflict)",[])?
+        let refused=try {upgrade_live(mut db,path,home,"team-2")?;false} catch {SqlError {..}=>true,_=>?}
+        assert refused
+        assert selected_version(mut db,"team-2")?==16
+        assert !column_exists(mut db,"messages","raw_form")?
+        assert SQLite.autocommit(db.db)!=0 && !db.poisoned
+        assert sql(mut db,"PRAGMA foreign_keys",[])?=="1"
+        assert sql(mut db,"PRAGMA legacy_alter_table",[])?=="0"
+        exec(mut db,"DROP TABLE accounts_v18",[])?
+        upgrade_live(mut db,path,home,"team-2")?
+        assert selected_version(mut db,"team-2")?==18
+    }
+}
+
+test "CLI binds one canonical account, distinguishes modes and accepts literal dashed queries" {
+    let a=arguments(["--db","/lab","init","--accounts","pessoal, Personal","--email=owner@example.com"])?
+    assert a.account=="personal" && !a.json
+    let query_args=arguments(["--home","/lab","crawlbar","search","--account","team-2","--","--quoted"])?
+    assert query_args.value=="--quoted"
+    let conflict=try {let _=arguments(["--home","/lab","upgrade","--account","team-2","--check","--list-backups"])?;false} catch {ArgumentError {..}=>true,_=>?}
+    assert conflict
+    for name in ["..","db/v2","test@host","-invalid","bad:alias",""] {
+        let bad=try {let _=canonical(name)?;false} catch {std.Malformed {..}=>true}
+        assert bad
+    }
+}

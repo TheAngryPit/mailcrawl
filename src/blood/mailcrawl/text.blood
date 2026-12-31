@@ -1,0 +1,85 @@
+namespace mailcrawl
+priv fn compact(s:str) -> str {
+    let v=s.clone()
+    while v.contains("\n\n\n") {v=v.replace("\n\n\n","\n\n")}
+    trim_spaces(v)
+}
+priv fn space_start(text:str) -> u64 {
+    let left=0u64
+    while left<text.len() && pyspace(std.text.scalar_at(text,left)) {
+        left=left+std.text.scalar_len(text.byte(left))
+    }
+    left
+}
+
+priv fn space_end(text:str,left:u64) -> u64 {
+    let right=text.len()
+    while right>left {
+        let prev=text.floor_char_boundary(right-1)
+        if !pyspace(std.text.scalar_at(text,prev)) {break}
+        right=prev
+    }
+    right
+}
+
+fn trim_spaces(text:str) -> str {
+    let left=space_start(text)
+    text[left..space_end(text,left)].clone()
+}
+
+priv fn subject_clean(s:str) -> str {
+    let words=Vec.new<str>()
+    let start=0u64
+    let at=0u64
+    while at<s.len() {
+        let next=at+std.text.scalar_len(s.byte(at))
+        if pyspace(std.text.scalar_at(s,at)) {
+            if at>start {words.push(s[start..at].clone())}
+            start=next
+        }
+        at=next
+    }
+    if at>start {words.push(s[start..at].clone())}
+    let text=std.text.join(words," ")
+    let pos=0u64
+    while pos<text.len() {
+        let stop=pos
+        while stop<text.len() && stop-pos<4 && text.byte(stop)!=58 && text.byte(stop)!=32 {
+            stop=stop+std.text.scalar_len(text.byte(stop))
+        }
+        let key=lower(text[pos..stop])
+        if key!="re" && key!="fw" && key!="fwd" {break}
+        if stop<text.len() && text.byte(stop)==32 {stop=stop+1}
+        if stop>=text.len() || text.byte(stop)!=58 {break}
+        pos=stop+1
+        if pos<text.len() && text.byte(pos)==32 {pos=pos+1}
+    }
+    text[pos..].clone()
+}
+
+priv fn body_clean(s:str) -> str {
+    let kept:Vec<str>=[]
+    let lines=if s.contains("\r") {std.text.split(port(s),"\n")} else {std.text.split(s,"\n")}
+    let i:u64=0
+    while i<lines.len() {
+        let line=lines[i].clone()
+        let stripped=trim_spaces(line)
+        let v=lower(stripped)
+        if line=="-- " || stripped=="-----Original Message-----" ||
+           (v.len()>"on  wrote:".len() && v.starts_with("on ") && v.ends_with(" wrote:")) ||
+           (v.len()>"em  escreveu:".len() && v.starts_with("em ") && v.ends_with(" escreveu:")) {break}
+        if v.starts_with("from:") || v.starts_with("de:") {
+            let j=i+1
+            let hit=false
+            while j<lines.len() && j<=i+8 {
+                let later=lower(trim_spaces(lines[j]))
+                if later.starts_with("sent:") || later.starts_with("enviada:") {hit=true; break}
+                j=j+1
+            }
+            if hit {break}
+        }
+        if !v.starts_with(">") {kept.push(line.clone())}
+        i=i+1
+    }
+    compact(std.text.join(kept,"\n"))
+}

@@ -1,0 +1,67 @@
+namespace mailcrawl
+
+priv fn pst_copy_range(mut db:Connection,fd:std.os.Fd,source:str,kind:str,start:u64,size:u64,digest:str,replay:bool) needs {SQLite,std.Unsafe,std.sys.Fs} fails {std.sys.IoError,SqlError,std.Malformed} {
+    let sha=std.crypto.Sha256.new()
+    let pos=start
+    let end=start+size
+    while pos<end {
+        let n=if end-pos>262144 {262144u64} else {end-pos}
+        let bytes=std.sys.Fs.read_exact_at(fd,pos,n)?
+        sha.update(bytes)
+        let key=[source.clone(),kind.clone(),dec(pos)]
+        if replay {
+            let check=blob_query(mut db,"SELECT content=? FROM pst_chunks WHERE source=? AND kind=? AND offset_bytes=?",bytes,key)?
+            require(check.len()==1 && check[0]=="1")?
+        } else {
+            let _=blob_query(mut db,"INSERT INTO pst_chunks(content,source,kind,offset_bytes) VALUES(?,?,?,?)",bytes,key)?
+        }
+        pos+=n
+    }
+    require(std.enc.hex_32(sha.finish())==digest)?
+}
+
+priv fn pst_copy_file(mut db:Connection,path:str,digest:str,parts:[str],payloads:bool,replay:bool) needs {SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {std.sys.IoError,SqlError,std.Malformed} {
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let initial=std.sys.Fs.stat_fd(fd)?
+    require(initial==private_item(path,.File)? && initial.len<=1073741824)?
+    let kind=if payloads {"payloads"} else {"original"}
+    if payloads {
+        let pos=0u64
+        for part in parts {
+            let v=json_value(part)?
+            let size=json_integer(v,"size",-1)
+            require(json_integer(v,"offset",-1)==pos.to_i64() && size>=0 && size.to_u64()<=initial.len-pos)?
+            pst_copy_range(mut db,fd,digest,kind,pos,size.to_u64(),json_text(v,"digest"),replay)?
+            pos+=size.to_u64()
+        }
+        require(pos==initial.len)?
+    } else {
+        pst_copy_range(mut db,fd,digest,kind,0,initial.len,digest,replay)?
+    }
+    require(initial==std.sys.Fs.stat_fd(fd)? && initial==private_item(path,.File)?)?
+    require(sql(mut db,"SELECT coalesce(sum(length(content)),0) FROM pst_chunks WHERE source=? AND kind=?",[digest.clone(),kind.clone()])?==dec(initial.len))?
+}
+
+fn pst_stream(mut db:Connection,source:str,payloads:str,data:str,fresh:bool) -> str needs {Unicode,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {std.sys.IoError,SqlError,std.Malformed} {
+    let digest=sql(mut db,"SELECT json_extract(?,'$.sha256')",[data.clone()])?
+    let size=private_item(source,.File)?.len
+    let total=private_item(payloads,.File)?.len
+    require(size>0 && size<=1073741824 && total<=1073741824 && digest.len()==64)?
+    let parts=query(mut db,"SELECT json_object('offset',a.value->>'payload_offset','size',a.value->>'size','digest',a.value->>'sha256') FROM json_each(?,'$.messages') m,json_each(m.value,'$.attachments') a WHERE a.value->>'method' IN (1,6) ORDER BY a.value->>'payload_offset',a.value->>'size'",[data.clone()])?
+    transaction(mut db) {mut tx =>
+        if fresh {
+            pst_schema(mut tx,true)?
+        }
+        let existing=sql(mut tx,"SELECT projection=? FROM sources WHERE digest=?",[data.clone(),digest.clone()])?
+        let replay=existing=="1"
+        require(replay || existing=="")?
+        if !replay {
+            exec(mut tx,"INSERT INTO sources(digest,projection) VALUES(?,?)",[digest.clone(),data.clone()])?
+        }
+        pst_copy_file(mut tx,source,digest,[],false,replay)?
+        pst_copy_file(mut tx,payloads,digest,parts,true,replay)?
+        if !replay {pst_index(mut tx,digest,data)?}
+    }?
+    pst_report(mut db,digest,data)?
+}

@@ -1,0 +1,81 @@
+namespace inference
+
+@budget(max_heap_allocs:0,max_buffer_copies:0)
+priv fn layout_allows(count:u64,width:u64) -> bool {
+ let layout=Layout {}
+ for _ in 0..count {
+  let .Some(next)=layout.add(width) else {return false}
+  layout=next
+ }
+ !layout.padded()
+}
+
+test "batch shape bounds the padded grid without allocating" {
+ assert !layout_allows(1,0)
+ assert layout_allows(1,8192)
+ assert !layout_allows(1,8193)
+ assert layout_allows(2,4096)
+ assert !layout_allows(2,4097)
+ assert layout_allows(32,256)
+ assert !layout_allows(33,1)
+ let layout=Layout {}.add(1) ?? fail std.Malformed {at:0}
+ assert layout.add(8192) is .None
+ let second=layout.add(4096) ?? fail std.Malformed {at:0}
+ assert second.padded() && second.tokens==4097
+}
+
+test "sliding attention excludes padding and keeps the last in-window key" {
+ assert visible(514,0,512) && !visible(514,0,513)
+ assert visible(514,513,1) && !visible(514,513,0)
+ assert !visible(3,2,3) && visible(3,2,2)
+ assert visible(3,800,0) && !visible(3,800,2)
+}
+
+priv fn refused_texts(payload:[u8]) -> bool {
+ try {let _=unpack_texts(payload)?;false} catch {std.Malformed {..}=>true}
+}
+
+test "text frames round trip UTF-8 and reject empty, oversized, partial and trailing rows" {
+ let packet=pack_texts(["🐝","olá"])?
+ let rows=unpack_texts(packet)?
+ assert rows.len()==2 && rows[0]=="🐝" && rows[1]=="olá"
+ for i in 0..packet.len() {assert refused_texts(packet.view_range(0,i))}
+ packet.push_byte(0)
+ assert refused_texts(packet)
+ assert refused_texts([0u8,0,0,0])
+ assert refused_texts([0u8,0,0,33])
+ assert refused_texts([0u8,0,0,1,0,0,0,0])
+ assert refused_texts([0u8,0,0,1,0,0,0,1,255])
+ assert refused_texts([0u8,0,0,1,255,255,255,255])
+ assert !valid_request(TEXT_BATCH,MAX_PACKET+1)
+ assert !valid_request(2,1)
+}
+
+priv fn refuses_row(value:u64,rows:u64) -> bool {
+ let bytes=std.bytes.Bytes.new()
+ for h in [1.0f64.to_bits(),value] {
+  bytes.push_u64_le(h)
+  for _ in 1..768 {bytes.push_u64_le(0)}
+ }
+ try {let _=decode_vectors(bytes,rows)?;false} catch {std.Malformed {..}=>true}
+}
+
+test "every vector in a reply must be finite, unit length and present" {
+ assert !refuses_row(1.0f64.to_bits(),2)
+ assert refuses_row(1.0f64.to_bits(),1)
+ assert refuses_row(1.0f64.to_bits(),3)
+ assert refuses_row(0,2)
+ assert refuses_row(2.0f64.to_bits(),2)
+ assert refuses_row(0x7ff8000000000000,2)
+}
+
+test "a failed multi-row child poisons that client but a malformed local request does not" {
+ provide {std.sys.Host} {
+  let client=dead_client()?
+  defer Client.abort(move client)
+  let local=try {let _=client.texts(["a",""])?;false} catch {std.Malformed {..}=>true,std.sys.IoError {..}=>false}
+  assert local && !client.failed
+  let remote=try {let _=client.texts(["a","b"])?;false} catch {std.Malformed {..}=>true,std.sys.IoError {..}=>true}
+  assert remote && client.failed
+ }
+}

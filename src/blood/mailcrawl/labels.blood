@@ -1,0 +1,201 @@
+namespace mailcrawl
+
+fn system_categories() -> str {
+    "INBOX SENT STARRED IMPORTANT UNREAD DRAFT SPAM TRASH CHAT CATEGORY_PERSONAL CATEGORY_SOCIAL CATEGORY_PROMOTIONS CATEGORY_UPDATES CATEGORY_FORUMS"
+}
+
+fn label_key(s:str) -> str needs {Unicode} fails {std.Malformed} {
+    std.text.join(std.text.split_whitespace(folded(s,false)?.replace(":"," "))," ")
+}
+
+fn takeout_map(a:Args) -> std.Map<str,str> needs {Unicode} fails {std.Malformed,Failure} {
+    let scope=section(a.settings,"takeout")?
+    let local=scope.get_table(a.account) ?? toml.Value.Table {entries:[]}
+    let raw=std.Map.new<str,str>()
+    for table in [section(scope,"label_map")?,section(local,"label_map")?] {
+        let .Table {entries}=table else {fail invalid("takeout label_map needs a table")}
+        for entry in entries {
+            let .Str {v}=entry.value else {fail invalid("takeout label_map needs a table")}
+            raw.insert(entry.key.clone(),v.clone())
+        }
+    }
+    let mapping=std.Map.new<str,str>()
+    for name in raw.keys_view() {
+        let key=label_key(name)?
+        let value=raw.get_cloned_str(name) ?? ""
+        if localized_id(label_key(value)?)=="SENT" {fail invalid(std.text.join(["add ",name.clone()," to the Takeout label table via PR"],""))}
+        if !system_category(value) {fail invalid("takeout label_map needs a known system id")}
+        if mapping.contains_str(key) {fail invalid("takeout label_map repeats a name")}
+        mapping.insert(move key,move value)
+    }
+    move mapping
+}
+
+fn mapping_digest(mapping:std.Map<str,str>) -> str {
+    let order=mapping.keys()
+    std.sort.sort_by_key(mut order) {s=>s.clone()}
+    let lines=Vec.new<str>()
+    for k in order {lines.push(std.text.join([k.clone(),"=",mapping.get_cloned_str(k) ?? ""],""))}
+    std.enc.hex_32(std.crypto.sha256(std.text.join(lines,"\n")))
+}
+
+fn takeout_id(name:str,mapping:std.Map<str,str>) -> str needs {Unicode} fails {std.Malformed} {
+    let key=label_key(name)?
+    if mapping.get_cloned_str(key) is .Some(v) {return v.clone()}
+    let folded_name=folded(name,false)?
+    let exact=localized_id(folded_name)
+    if exact!="" {return exact.clone()}
+    if folded_name!=key {
+        let normalized=localized_id(key)
+        if normalized!="" {return normalized.clone()}
+    }
+    if contains_word("opened aberto aberta",folded_name) {return "pseudo:opened"}
+    if contains_word("archived arquivado arquivada",folded_name) {return "pseudo:archived"}
+    ""
+}
+
+fn label_names(text:str) -> Vec<str> fails {std.Malformed} {
+    let names=Vec.new<str>()
+    let field=std.bytes.Bytes.new()
+    let quoted=false
+    let start=true
+    let i:u64=0
+    while i<text.len() {
+        let c=text.byte(i)
+        i=i+1
+        if quoted {
+            if c==34 {
+                if i<text.len() && text.byte(i)==34 {field.push_byte(c);i=i+1}
+                else {quoted=false}
+            } else {field.push_byte(c)}
+        } else if c==44 {
+            let name=field.to_str()?.trim()
+            if name!="" {names.push(name.clone())}
+            field.clear()
+            start=true
+        } else if start && c==32 {continue}
+        else {
+            if start && c==34 {quoted=true} else {field.push_byte(c)}
+            start=false
+        }
+    }
+    let tail=field.to_str()?.trim()
+    if tail!="" {names.push(tail.clone())}
+    move names
+}
+
+@derive(std.Json)
+struct Label {id:str,name:str,kind:str}
+
+struct LabelSet {
+    overrides:std.Map<str,str>, cache:std.Map<str,str>, catalogue:std.Map<str,str>, by_name:std.Map<str,str>, known:std.Map<str,bool>
+}
+
+fn label_set() -> LabelSet {
+    LabelSet {overrides:std.Map.new<str,str>(),cache:std.Map.new<str,str>(),catalogue:std.Map.new<str,str>(),by_name:std.Map.new<str,str>(),known:std.Map.new<str,bool>()}
+}
+fn upsert_label(mut db:Connection,mut labels:LabelSet,label:Label) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let pseudo=label.id.starts_with("pseudo:")
+    let old=append_suffix("mbox:",label.name)
+    let adopt=!pseudo && old!=label.id && labels.known.contains_str(old) && sql(mut db,"SELECT 1 FROM labels WHERE account_id=1 AND gmail_label_id=? AND name=?",[old.clone(),label.name.clone()])?=="1"
+    if adopt {exec(mut db,"UPDATE labels SET name=gmail_label_id WHERE account_id=1 AND gmail_label_id=?",[old.clone()])?}
+    let key=if pseudo {""} else {labels.catalogue.get_cloned_str(label.name) ?? if system_category(label.id) {label.id.clone()} else {""}}
+    let axis=if key=="" {""} else if system_category(key) {"gmail"} else if key=="human" || key=="automated" {"origin"} else {"content type"}
+    exec(mut db,"INSERT INTO labels(account_id,gmail_label_id,name,kind,axis,in_catalogue,catalogue_key,seen_at) VALUES(1,?1,?2,?3,NULLIF(?4,''),?5!='',NULLIF(?5,''),0) ON CONFLICT(account_id,gmail_label_id) DO UPDATE SET name=excluded.name,kind=excluded.kind,axis=excluded.axis,in_catalogue=excluded.in_catalogue,catalogue_key=excluded.catalogue_key",[label.id.clone(),label.name.clone(),label.kind.clone(),axis.clone(),key.clone()])?
+    if adopt {
+        exec(mut db,"INSERT OR IGNORE INTO message_labels(msg_pk,account_id,gmail_label_id,observed_at) SELECT msg_pk,account_id,?,observed_at FROM message_labels WHERE account_id=1 AND gmail_label_id=?",[label.id.clone(),old.clone()])?
+        exec(mut db,"DELETE FROM message_labels WHERE account_id=1 AND gmail_label_id=?",[old.clone()])?
+        exec(mut db,"DELETE FROM labels WHERE account_id=1 AND gmail_label_id=?",[old.clone()])?
+    }
+    labels.known.insert(label.id.clone(),true)
+    if !label.id.starts_with("mbox:") {labels.by_name.insert(label.name.clone(),label.id.clone())}
+}
+
+fn read_labels(mut db:Connection,mut labels:LabelSet) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let rows=query(mut db,"SELECT json_array(gmail_label_id,name) FROM labels WHERE account_id=1",[])?
+    for row in rows {
+        let .List {items}=json_value(row)? else {fail std.Malformed {at:0}}
+        let .Str {value:id}=items.get(0) else {fail std.Malformed {at:0}}
+        let .Str {value:name}=items.get(1) else {fail std.Malformed {at:0}}
+        labels.known.insert(id.clone(),true)
+        if !id.starts_with("mbox:") {labels.by_name.insert(name.clone(),id.clone())}
+    }
+}
+
+fn mbox_ids(mut db:Connection,mut labels:LabelSet,header:str) -> Vec<str> needs {Unicode,SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let ids=Vec.new<str>()
+    for name in label_names(header)? {
+        let id=labels.cache.get_cloned_str(name) ?? ""
+        if id=="" {
+            id=takeout_id(name,labels.overrides)?
+            if id=="" {id=labels.by_name.get_cloned_str(name) ?? append_suffix("mbox:",name)}
+            if !labels.known.contains_str(id) {
+                let user=id.starts_with("mbox:")
+                upsert_label(mut db,mut labels,Label {id:id.clone(),name:if user {name.clone()} else {id.clone()},kind:if user {"user"} else {"system"}})?
+            }
+            labels.cache.insert(name.clone(),id.clone())
+        }
+        if !included(ids,id) {ids.push(move id)}
+    }
+    move ids
+}
+
+test "localized names keep quoted commas and reject forged Sent overrides" {
+    provide {Unicode} {
+        let names=label_names(" Inbox,\"Projetos, Exemplo\", \"A\"\"B\",, Não lidas")?
+        assert names.len()==4 && names[1]=="Projetos, Exemplo" && names[2]=="A\"B"
+        assert takeout_id("NÃO LIDAS",std.Map.new<str,str>())?=="UNREAD"
+        assert takeout_id("Categoria:   Fóruns",std.Map.new<str,str>())?=="CATEGORY_FORUMS"
+        let doc=config_document("[takeout.label_map]\nQuem = 'SENT'\n")?
+        let denied=try {let _=takeout_map(Args {settings:move doc})?;false} catch { Failure {..}=>true,_=>? }
+        assert denied
+    }
+}
+fn infer_kind(id:str) -> str {
+    if id=="DRAFTS" || id.starts_with("CATEGORY_") || system_category(id) {"system"} else {"user"}
+}
+
+fn native_labels(raw:[u8]) -> Vec<Label> fails {Failure} {
+    let bad=bad_record("labels.json is not valid JSON")
+    let text=std.bytes.to_str(raw) ?? fail bad
+    let doc=json_value(text) ?? fail bad
+    let .List {items}=move doc else {fail bad_record("labels.json is not an array")}
+    let labels=Vec.new<Label>()
+    let seen=std.Map.new<str,bool>()
+    for i in 0..items.len() {
+        let v=items.get(i)
+        let prefix=append_suffix("labels.json entry ",dec(i+1))
+        if !(v is .Object {..}) {fail bad_record(append_suffix(prefix," is not an object"))}
+        let id=json_text(v,"id")
+        let name=json_text(v,"name")
+        if id=="" {fail bad_record(append_suffix(prefix," is missing id"))}
+        if name=="" {fail bad_record(std.text.join([prefix.clone()," id ",id.clone()," is missing name"],""))}
+        if seen.contains_str(id) {fail bad_record(append_suffix("labels.json repeats label id ",id))}
+        seen.insert(id.clone(),true)
+        let kind=json_text(v,"type")
+        if json_part(v,"type") is .Null || json_part(v,"type") is .Str {value:""} {kind=infer_kind(id)}
+        if kind!="user" && kind!="system" {fail bad_record(std.text.join([prefix.clone()," id ",id.clone()," has an unsupported type"],""))}
+        labels.push(Label {id:id.clone(),name:name.clone(),kind:kind.clone()})
+    }
+    move labels
+}
+
+fn label_seed(path:str,lab:str) -> Vec<Label> needs {std.os.Libc,std.sys.Fs} fails {Failure,std.Malformed} {
+    if path=="" {return []}
+    let parent=folder_of(path)?
+    let root=input_root(parent,lab)?
+    defer std.os.DirFd.close_quiet(move root)
+    let bytes=read_source(root,path[parent.len()+1..].clone(),2097152)?
+    native_labels(bytes)?
+}
+
+test "only unique and typed native label rows can be seeded" {
+    let labels=native_labels("[{\"id\":\"CATEGORY_CUSTOM\",\"name\":\"CAT\"},{\"id\":\"Label_1\",\"name\":\"Projetos\"}]")?
+    assert labels.len()==2 && labels[0].kind=="system" && labels[1].kind=="user"
+    for raw in ["[{\"id\":\"SENT\",\"name\":\"a\"},{\"id\":\"SENT\",\"name\":\"b\"}]","[1]","[{\"id\":\"a\",\"name\":\"a\",\"type\":true}]"] {
+        let rejected=try {let _=native_labels(raw)?;false} catch { Failure {name:"malformed_record",..}=>true,_=>? }
+        assert rejected
+    }
+}
+
+fn system_category(key:str) -> bool {contains_word(system_categories(),key)}

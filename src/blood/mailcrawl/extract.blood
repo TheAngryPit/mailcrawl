@@ -1,0 +1,89 @@
+namespace mailcrawl
+@derive(std.Json)
+priv struct Extraction {
+    status:str="unsupported", method:str="", text:str="", ocr:str="not_needed", pages:str="", stored:str=""
+}
+priv fn slot(mime:str) -> str {
+    if mime=="application/pdf" {return "pdf"}
+    if mime=="text/calendar" || mime=="application/ics" {return "ics"}
+    if mime=="image/jpeg" || mime=="image/png" || mime=="image/gif" || mime=="image/webp" || mime=="image/tiff" {return "ocr"}
+    if mime=="application/msword" || mime=="application/vnd.ms-excel" || mime=="application/vnd.ms-powerpoint" ||
+       mime=="application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
+       mime=="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" ||
+       mime=="application/vnd.openxmlformats-officedocument.presentationml.presentation" {return "office"}
+    ""
+}
+priv fn scalars(text:str) -> u64 {
+    let count:u64=0
+    let i:u64=0
+    while i<text.len() {
+        i=i+std.text.scalar_len(text.byte(i))
+        count=count+1
+    }
+    count
+}
+priv fn extract(mut store:Store,f:File, data:[u8]) -> Extraction needs {Unicode,std.sys.Process} fails {Refusal,std.Malformed} {
+    if f.mime=="message/rfc822" {return Extraction {method:"no_bytes",status:"skipped"}}
+    if f.mime=="text/plain" || f.mime=="text/html" {
+        let decoded=charset_text(data,f.charset) ?? std.text.from_utf8_lossy(data)
+        let n=scalars(decoded)
+        require(store.charged+n<=store.max_extract)?
+        store.charged=store.charged+n
+        if n>2097152 {fail Refusal {reason:"input_limit"}}
+        let html=f.mime=="text/html"
+        let content=if html {basic_html(decoded) ?? fail Refusal {reason:"unparseable"}} else {decoded.trim()}
+        return Extraction {method:if html {"html2text"} else {"text/plain"},status:if content=="" {"empty"} else {"ok"},text:content}
+    }
+    let method=slot(f.mime)
+    if method=="pdf" {
+        require(store.charged+data.len()<=store.max_extract)?
+        store.charged=store.charged+data.len()
+        let result=pdf_report(data) ?? fail Refusal {reason:"input_limit"}
+        store.charged=store.charged+result.text.len()
+        require(store.charged<=store.max_extract)?
+        return move result
+    }
+    Extraction {status:if method=="" {"unsupported"} else {"skipped"},method:method.clone()}
+}
+
+fn prepare_files(mut store:Store,mut m:Mail,payload:[u8]) needs {Unicode,std.sys.Process} fails {std.Malformed,Refusal} {
+    let cursor:u64=0
+    for i in 0..m.files.len() {
+        let f=m.files[i]
+        if f.no_bytes {continue}
+        let length=if f.catalog && !store.export {0} else {f.size}
+        require(cursor+length<=payload.len())?
+        let result=extract(mut store,f,payload[cursor..cursor+length])?
+        m.files[i].result=move result
+        cursor=cursor+length
+    }
+    require(cursor==payload.len())?
+}
+
+priv fn files(mut db:Connection,mut store:Store,m:Mail, pk:str, payload:[u8],save:bool) -> str needs {Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,std.sys.IoError,std.Malformed} {
+    let texts:Vec<str>=[]
+    let cursor:u64=0
+    for f in m.files {
+        if f.no_bytes {
+            exec(mut db,"INSERT INTO attachments(msg_pk,filename,mime_type,size_bytes,gmail_attachment_id,is_inline,extract_status,extract_method,ocr_status,parser_version) VALUES(?,nullif(?,''),nullif(?,''),nullif(?,''),nullif(?,''),0,'skipped','no_bytes','not_needed','parser-v0')",[pk.clone(),f.name.clone(),f.mime.clone(),f.metadata_size.clone(),f.attachment_id.clone()])?
+            continue
+        }
+        let length=if f.catalog && !save {0} else {f.size}
+        require(cursor+length<=payload.len())?
+        let x=f.result.clone()
+        if (x.method=="ocr" || f.mime=="image/jpg") && (!f.inline || f.size>=20480) && f.size>0 {
+            x.stored=save_blob(mut store,"images",f.sha256,payload[cursor..cursor+length])?
+        }
+        if save && f.mime!="message/rfc822" {
+            let _=save_blob(mut store,"attachments",f.sha256,payload[cursor..cursor+length])?
+        }
+        cursor=cursor+length
+        if x.text!="" {texts.push(x.text.clone())}
+        let size=if x.method=="no_bytes" {""} else {dec(f.size)}
+        let inline=if f.inline {"1"} else {"0"}
+        exec(mut db,"INSERT INTO attachments(msg_pk,filename,mime_type,size_bytes,content_id,is_inline,file_sha256,stored_path,extract_status,extract_method,extracted_text,ocr_status,page_count,parser_version) VALUES(?,nullif(?,''),?,nullif(?,''),nullif(?,''),?,nullif(?,''),nullif(?,''),?,nullif(?,''),nullif(?,''),?,nullif(?,''),'parser-v0')",
+            [pk.clone(),f.name.clone(),f.mime.clone(),size.clone(),f.cid.clone(),inline.clone(),f.sha256.clone(),x.stored.clone(),x.status.clone(),x.method.clone(),x.text.clone(),x.ocr.clone(),x.pages.clone()])?
+    }
+    require(cursor==payload.len())?
+    std.text.join(texts,"\n")
+}

@@ -1,0 +1,100 @@
+namespace mailcrawl
+const BENCH_CHILD_ARG:str="--blood-bench-child"
+extern service BenchSystem {fn rusage(who:i32,@ptr mut result:[u64]) -> i32 = "getrusage"}
+fn bench_rss() -> u64 needs {BenchSystem} fails {std.Malformed} {
+ let data=[0u64;18]
+ require(BenchSystem.rusage(0,mut data)==0)?
+ if std.os.target() is .Linux {data[4]*1024} else {data[4]}
+}
+fn bench_header(n:u64) -> std.bytes.Bytes {
+ let h=std.bytes.Bytes.new();h.push_byte(0);h.push_u32_be(n.to_u32());h
+}
+fn bench_ready(load_ns:u64) needs {std.sys.Stdio} fails {std.sys.IoError} {
+ let out=std.bytes.Bytes.new();out.push_bytes(bench_header(8));out.push_u64_le(load_ns);std.sys.Stdio.write_out(out)?
+}
+fn bench_finish(text_ns:u64,image_ns:u64) needs {BenchSystem,std.sys.Stdio} fails {std.sys.IoError,std.Malformed} {
+ let out=std.bytes.Bytes.new();out.push_bytes(bench_header(24));out.push_u64_le(text_ns);out.push_u64_le(image_ns);out.push_u64_le(bench_rss()?);std.sys.Stdio.write_out(out)?
+}
+fn bench_request() -> (u8,std.bytes.Bytes) needs {std.sys.Stdio} fails {std.sys.IoError,std.Malformed} {
+ let header=inference.child_read(5)?
+ let h=header.view_of()
+ let n=h[1].to_u64()*16777216+h[2].to_u64()*65536+h[3].to_u64()*256+h[4].to_u64()
+ let kind=h[0]
+ require(kind==2 && n==0 || inference.valid_request(kind,n))?
+ (kind,inference.child_read(n)?)
+}
+fn bench_group(data:[u8],max_tokens:u64) -> Vec<str> fails {std.Malformed} {
+ let texts=inference.unpack_texts(data)?
+ let group=Vec<str>.with_capacity(texts.len())
+ for text in texts {group.push(bench_truncate(text,max_tokens))}
+ move group
+}
+fn bench_scripted(text:str) -> Vec<f64> {
+ let v=Vec.filled(768,0.0f64)
+ if text.starts_with(QUERY_PREFIX) || text.contains("vec-only") {v[0]=1.0} else {v[1]=1.0}
+ move v
+}
+fn bench_fake_child(name:str,max_tokens:u64) needs {BenchSystem,std.sys.Stdio,std.sys.Clock} fails {std.Malformed,std.sys.IoError} {
+ bench_ready(0)?
+ let text_ns=0u64
+ let image_ns=0u64
+ let text_start=0u64
+ let image_start=0u64
+ loop {
+  let (kind,data)=bench_request()?
+  if kind==2 {break}
+  let started=std.sys.Clock.now()
+  if kind!=1 && text_start==0 {text_start=started}
+  if kind==1 && image_start==0 {image_start=started}
+  if kind==inference.TEXT_BATCH {
+   let group=bench_group(data,max_tokens)?
+   let provider=LocalFixture {name:name.clone()}
+   let vectors=provider.text_rows(group.view_of())?
+   inference.child_vectors(vectors)?
+  } else {
+   let v=if kind==0 {computed_embedding(name,bench_truncate(data.into_str()?,max_tokens))}
+    else if name=="scripted" {bench_scripted("image")} else {image_fake(data)?}
+   inference.child_response(v)?
+  }
+  if kind!=1 {text_ns=std.sys.Clock.now()-text_start} else {image_ns=std.sys.Clock.now()-image_start}
+ }
+ bench_finish(text_ns,image_ns)?
+}
+fn bench_mlx_child(model:str,max_tokens:u64,mode:inference.EngineMode) needs {BenchSystem,inference.MLX,inference.Image,std.Unsafe,std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {std.Malformed,std.sys.IoError,std.json.Bad,std.NotFound} {
+ inference.MLX.set_handler(inference.MLX.error_symbol(),0,0)
+ let started=std.sys.Clock.now()
+ let session=inference.Session.open(inference.Config {model_dir:model.clone(),max_tokens,mode})?
+ defer inference.Session.close(move session)
+ bench_ready(std.sys.Clock.now()-started)?
+ let text_ns=0u64
+ let image_ns=0u64
+ let text_start=0u64
+ let image_start=0u64
+ loop {
+  let (kind,data)=bench_request()?
+  if kind==2 {break}
+  let started=std.sys.Clock.now()
+  if kind!=1 && text_start==0 {text_start=started}
+  if kind==1 && image_start==0 {image_start=started}
+  if kind==inference.TEXT_BATCH {
+   let group=bench_group(data,max_tokens)?
+   let vectors=session.encode_texts(group.view_of())?
+   inference.child_vectors(vectors)?
+  } else {
+   let v=if kind==0 {session.encode_text(bench_truncate(data.into_str()?,max_tokens))?} else {session.encode_image(data)?}
+   inference.child_response(v)?
+  }
+  if kind!=1 {text_ns=std.sys.Clock.now()-text_start} else {image_ns=std.sys.Clock.now()-image_start}
+ }
+ bench_finish(text_ns,image_ns)?
+}
+fn bench_child_main() needs {BenchSystem,inference.MLX,inference.Image,std.Unsafe,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Env} fails {std.sys.IoError} {
+ try {
+  let name=std.sys.Env.var("MAILCRAWL_BENCH_PROVIDER") ?? ""
+  let max_tokens=std.num.parse_u64(std.sys.Env.var("MAILCRAWL_BENCH_MAXTOKENS") ?? "") ?? 0
+  require(max_tokens>=1 && max_tokens<=1000000)?
+  if name=="fake" || name=="scripted" {bench_fake_child(name,max_tokens)?}
+  else if name=="mlx" || name=="gemma" {bench_mlx_child(std.sys.Env.var("MAILCRAWL_MLX_MODEL") ?? "",max_tokens,semantic_mode(name))?}
+  else {fail std.Malformed {at:0}}
+ } catch {_=>{std.sys.Stdio.write_out([1u8,0,0,0,0])?}}
+}

@@ -1,0 +1,136 @@
+namespace mailcrawl
+
+@derive(std.Json)
+struct Forgotten {
+    account:str,applied:bool,door:str="agent-fetch",messages:u64,ok:bool=true,
+    image_files:u64=0,ledger_entries:u64=0,raw_files:u64=0,threads_emptied:u64,threads_kept:u64
+}
+
+struct CandidateFile {path:str,digest:str,image:bool}
+struct Removal {report:Forgotten,files:Vec<CandidateFile>=[]}
+
+fn owned_data(home:str,account:str,path:str) -> Option<CandidateFile> needs {std.sys.Fs,std.os.Libc} {
+    let image_dir=join_path(home,"images/")
+    let image=path.starts_with(image_dir)
+    let digest=if image {path[image_dir.len()..].clone()} else {raw_name(home,account,path)}
+    if digest.len()!=64 {return .None}
+    for j in 0..digest.len() {let c=digest.byte(j);if !(c>=48 && c<=57 || c>=97 && c<=102) {return .None}}
+    if !content_owned(path,digest,if image {8388608} else {67108864}) {return .None}
+    .Some(CandidateFile {path:path.clone(),digest:move digest,image:image})
+}
+
+fn kept_paths(mut db:Connection,mut live:std.Map<str,bool>,peer:bool) needs {SQLite,std.Unsafe,std.sys.Fs} fails {SqlError} {
+    let condition=if peer {""} else {" AND (account_id!=1 OR door!='agent-fetch')"}
+    let selection=std.text.join([
+        "SELECT raw_path FROM messages WHERE raw_path IS NOT NULL AND raw_path NOT LIKE 'mbox:%'",condition.clone(),
+        " UNION ALL SELECT stored_path FROM attachments JOIN messages USING(msg_pk) WHERE stored_path IS NOT NULL",condition.clone()
+    ],"")
+    let cursor=mailcrawl.rows.open(db,selection)?
+    defer mailcrawl.rows.Cursor.close(move cursor)
+    while cursor.next()? {
+        let path=cursor.text(0)?
+        let base=path.rfind("/") ?? {live.insert(lower(path),true);continue}
+        let name=path[base+1..]
+        if name.len()==64 || name.len()==68 {
+            let resolved=std.sys.Fs.resolve(path) ?? ""
+            if resolved=="" {live.insert(lower(name),true)}
+            else {live.insert(lower(resolved),true)}
+        }
+    }
+}
+
+fn protected_files(mut db:Connection,home:str) -> std.Map<str,bool> needs {SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,std.sys.IoError,std.Malformed} {
+    let live=std.Map.new<str,bool>()
+    kept_paths(mut db,mut live,false)?
+    let name=append_suffix(db.account,".db")
+    for item in std.sys.Fs.list(home)? {
+        if item.name==name || !item.name.ends_with(".db") {continue}
+        let path=join_path(home,item.name)
+        let _=private_item(path,.File)?
+        guard_files(path,false,false)?
+        let peer=open_database(path,1,100)?
+        defer close(move peer)
+        options(mut peer,false)?
+        kept_paths(mut peer,mut live,true)?
+    }
+    move live
+}
+
+fn forget_files(mut db:Connection,home:str,mut change:Removal) needs {SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError} {
+    let names=query(mut db,"SELECT raw_path FROM messages WHERE account_id=1 AND door='agent-fetch' AND raw_path IS NOT NULL UNION SELECT stored_path FROM attachments JOIN messages USING(msg_pk) WHERE account_id=1 AND door='agent-fetch' AND stored_path IS NOT NULL",[])?
+    if names.is_empty() {return}
+    let live=protected_files(mut db,home) ?? return
+    for name in names {
+        let file=owned_data(home,db.account,name) ?? continue
+        let leaf=if file.image {file.digest.clone()} else {append_suffix(file.digest,".eml")}
+        if live.contains_str(leaf) || live.contains_str(lower(name)) {continue}
+        if file.image {change.report.image_files=change.report.image_files+1}
+        else {change.report.raw_files=change.report.raw_files+1}
+        change.files.push(move file)
+    }
+}
+
+fn erase_rows(mut db:Connection,report:Forgotten) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    watch_changes(mut db)?
+    let previous=sql(mut db,"SELECT coalesce(max(change_seq),0) FROM threads",[])?
+    remove_search(mut db,"account_id=1 AND door='agent-fetch'",[])?
+    exec(mut db,"DELETE FROM messages WHERE account_id=1 AND door='agent-fetch'",[])?
+    if mcr_table(mut db,"mailcrawl_mcr2")? {profile_prune(mut db)?}
+    batch(mut db,"INSERT INTO msg_fts(msg_fts) VALUES('optimize'); INSERT INTO msg_trigram(msg_trigram) VALUES('optimize');")?
+    for name in ["jev_answers","jev_rerank","vec_classification","vec_search","vec_image","blood_vector_freshness","blood_media_segments"] {
+        if sql(mut db,"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",[name.clone()])?=="1" {
+            exec(mut db,std.text.join(["DELETE FROM ",name.clone()," WHERE thread_pk IN (SELECT id FROM mc_threads)"],""),[])?
+        }
+    }
+    batch(mut db,std.text.join([
+        "CREATE TEMP TABLE mc_empty AS SELECT id FROM mc_threads WHERE NOT EXISTS (SELECT 1 FROM messages WHERE thread_pk=id);",
+        "DELETE FROM decisions WHERE thread_pk IN (SELECT id FROM mc_empty);",
+        "DELETE FROM thread_mutes WHERE thread_pk IN (SELECT id FROM mc_empty);",
+        "DELETE FROM threads WHERE thread_pk IN (SELECT id FROM mc_empty);",
+        "DELETE FROM mc_threads WHERE id IN (SELECT id FROM mc_empty); DROP TABLE mc_empty;",
+        "DELETE FROM senders WHERE sender_id IN (SELECT id FROM mc_senders)",
+        " AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.sender_id=senders.sender_id)",
+        " AND NOT EXISTS (SELECT 1 FROM sender_decisions WHERE sender_decisions.sender_id=senders.sender_id);"
+    ],""))?
+    refresh_aggregates(mut db)?
+    exec(mut db,"WITH ticks AS MATERIALIZED (SELECT id,?+row_number() OVER(ORDER BY id) AS tick FROM mc_threads) UPDATE threads SET change_seq=ticks.tick FROM ticks WHERE thread_pk=ticks.id",[previous.clone()])?
+    let stamp=sql(mut db,"SELECT unixepoch()",[])?
+    let detail=std.text.join(["{\"ledger_entries\":",dec(report.ledger_entries),",\"messages\":",dec(report.messages),"}"],"")
+    let _=add_ledger(mut db,"forget","",detail,stamp)?
+}
+
+fn plan_removal(mut db:Connection,home:str,apply:bool) -> Removal needs {SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,std.Malformed} {
+    let rows=query(mut db,"SELECT gmail_message_id FROM messages WHERE account_id=1 AND door='agent-fetch'",[])?
+    let ids=std.Map.new<str,bool>()
+    for id in rows {ids.insert(id.clone(),true)}
+    let threads=query(mut db,"SELECT EXISTS(SELECT 1 FROM messages peer WHERE peer.thread_pk=t.thread_pk AND peer.door!='agent-fetch') FROM (SELECT DISTINCT thread_pk FROM messages WHERE account_id=1 AND door='agent-fetch') t",[])?
+    let kept:u64=0
+    for yes in threads {if yes=="1" {kept=kept+1}}
+    let change=Removal {report:Forgotten {account:db.account.clone(),applied:apply,messages:rows.len(),threads_kept:kept,threads_emptied:threads.len()-kept}}
+    if !rows.is_empty() {
+        forget_files(mut db,home,mut change)?
+        change.report.ledger_entries=prune_ledger(mut db,ids,apply)?
+        if apply {erase_rows(mut db,change.report)?}
+    }
+    if apply {exec(mut db,"DELETE FROM cursors WHERE account_id=1 AND stream='gmail-mcp-sync'",[])?}
+    move change
+}
+
+fn forget(mut db:Connection,a:Args,home:str) -> str needs {SQLite,VecExtension,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,std.sys.IoError,std.Malformed} {
+    if !has(a,"yes") {
+        let preview=plan_removal(mut db,home,false)?
+        return std.json.encode(preview.report)
+    }
+    let guard=import_guard(home)?
+    defer std.sys.Fs.close_quiet(move guard)
+    require(sql(mut db,"PRAGMA secure_delete=ON",[])?=="1")?
+    exec(mut db,"BEGIN IMMEDIATE",[])?
+    errdefer rollback(mut db)
+    if sql(mut db,"SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('vec_classification','vec_search','vec_image'))",[])?=="1" {semantic_register(mut db)?}
+    let change=plan_removal(mut db,home,true)?
+    exec(mut db,"COMMIT",[])?
+    for file in change.files {
+        if content_owned(file.path,file.digest,if file.image {8388608} else {67108864}) {std.sys.Fs.remove(file.path)?}
+    }
+    std.json.encode(change.report)
+}

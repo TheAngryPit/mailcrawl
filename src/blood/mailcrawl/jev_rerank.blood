@@ -1,0 +1,130 @@
+namespace mailcrawl
+
+@derive(std.Json)
+struct JevSearchHit {idx:u64,thread:u64,body:str,expired:u64,archive_key:str,cached:str}
+
+fn jev_search_hits(mut db:Connection,result:str,query_text:str) -> Vec<JevSearchHit> needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+ let lookup=std.text.join([
+  "WITH candidates AS MATERIALIZED (",
+  " SELECT cast(j.key AS integer) idx,m.msg_pk,m.archive_key,m.thread_pk,",
+  " coalesce(t.derived_expires_at_ms<=cast(unixepoch('subsec')*1000 AS integer),0) expired,r.value score",
+  " FROM json_each(?1,'$.hits') j",
+  " JOIN messages m ON m.archive_key=json_extract(j.value,'$.archive_key')",
+  " JOIN threads t USING(thread_pk)",
+  " LEFT JOIN jev_rerank r ON r.query_text=?2 AND r.thread_pk=m.thread_pk",
+  " AND r.question_id='pair-'||m.thread_pk AND r.model_id=?3 AND r.question_version='search-noul-v1' AND typeof(r.value) IN ('integer','real')",
+  " AND r.value BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308",
+  " AND (t.derived_expires_at_ms IS NULL OR t.derived_expires_at_ms>cast(unixepoch('subsec')*1000 AS integer))",
+  " WHERE cast(j.key AS integer)<20)",
+  " SELECT json_object('idx',idx,'thread',thread_pk,'archive_key',archive_key,'expired',expired,",
+  " 'cached',coalesce(cast(score AS text),''),'body',",
+  " CASE WHEN EXISTS(SELECT 1 FROM candidates WHERE score IS NULL)",
+  " THEN (SELECT coalesce(substr(body_text,1,1048577),'') FROM messages WHERE msg_pk=c.msg_pk)",
+  " ELSE '' END) FROM candidates c ORDER BY idx"
+ ],"")
+ let rows=query(mut db,lookup,[result.clone(),query_text.clone(),JEV_MODEL])?
+ let hits=Vec<JevSearchHit>.new()
+ for row in rows {hits.push(try {std.json.decode<JevSearchHit>(row)?} catch {_=>fail std.Malformed {at:0}})}
+ move hits
+}
+
+fn jev_cached_scores(hits:Vec<JevSearchHit>) -> Map<u64,f64> {
+ let scores=Map<u64,f64>.new()
+ for hit in hits {
+  if hit.cached=="" {return Map<u64,f64>.new()}
+  scores.insert(hit.thread,std.num.parse_f64(hit.cached) ?? 0.0)
+ }
+ move scores
+}
+
+fn jev_hits_unchanged(mut db:Connection,hits:Vec<JevSearchHit>) -> bool needs {SQLite,std.Unsafe} fails {SqlError} {
+ if hits.is_empty() {return false}
+ let rows=Vec<str>.new()
+ let params=Vec<str>.new()
+ for hit in hits {
+  rows.push("(?,?,?)")
+  params.push(hit.archive_key.clone())
+  params.push(dec(hit.thread))
+  params.push(hit.body.clone())
+ }
+ let statement=std.text.join([
+  "WITH inputs(k,pk,body) AS (VALUES ",std.text.join(rows,","),")",
+  " SELECT NOT EXISTS(SELECT 1 FROM inputs i WHERE NOT EXISTS(",
+  " SELECT 1 FROM messages m WHERE m.archive_key=i.k AND m.thread_pk=cast(i.pk AS integer)",
+  " AND ((+m.body_text COLLATE BINARY)=i.body OR coalesce(substr(m.body_text,1,1048577),'')=i.body)))"
+ ],"")
+ sql(mut db,statement,params)?=="1"
+}
+
+fn jev_store_scores(mut db:Connection,hits:Vec<JevSearchHit>,query_text:str,scores:Map<u64,f64>) -> bool needs {SQLite,std.Unsafe} fails {SqlError} {
+ exec(mut db,"BEGIN IMMEDIATE",[])?
+ errdefer rollback(mut db)
+ if !jev_hits_unchanged(mut db,hits)? {rollback(mut db);return false}
+ let insert=std.text.join([
+  "INSERT OR REPLACE INTO jev_rerank(query_text,thread_pk,question_id,model_id,question_version,value)",
+  " SELECT ?1,thread_pk,'pair-'||thread_pk,?3,'search-noul-v1',cast(?4 AS real)",
+  " FROM threads WHERE thread_pk=cast(?2 AS integer)",
+  " AND (derived_expires_at_ms IS NULL OR derived_expires_at_ms>cast(unixepoch('subsec')*1000 AS integer))"
+ ],"")
+ for hit in hits {
+  if hit.expired==0 {
+   let score=scores.get(hit.thread) ?? 0.0
+   exec(mut db,insert,[query_text.clone(),dec(hit.thread),JEV_MODEL,std.text.show(score)])?
+  }
+ }
+ exec(mut db,"COMMIT",[])?
+ true
+}
+
+fn jev_order_sql() -> str {
+ "WITH ordering AS MATERIALIZED (SELECT cast(value AS integer) i,cast(key AS integer) pos FROM json_each(?2)), docs AS (SELECT cast(key AS integer) i,value FROM json_each(?1,'$.hits')), sorted AS (SELECT CASE WHEN ordering.i<20 THEN json_set(docs.value,'$.source','jev') ELSE docs.value END AS hit FROM docs CROSS JOIN ordering USING(i) ORDER BY ordering.pos) SELECT json_set(?1,'$.hits',json(coalesce((SELECT json_group_array(json(hit)) FROM sorted),'[]')))"
+}
+
+fn jev_order(mut db:Connection,result:str,indices:Vec<u64>) -> str needs {SQLite,std.Unsafe} fails {SqlError} {
+ sql(mut db,jev_order_sql(),[result.clone(),std.json.encode(indices)])?
+}
+
+fn jev_rerank_fake(mut db:Connection,result:str) -> str needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+ let doc=try {std.json.Value.parse(result)?} catch {_=>fail std.Malformed {at:0}}
+ let query_text=json_text(doc,"query")
+ let .List {items}=json_part(doc,"hits") else {return result.clone()}
+ let total=items.len()
+ let expected=if total<20 {total} else {20u64}
+ if expected==0 {return result.clone()}
+ let hits=jev_search_hits(mut db,result,query_text)?
+ if hits.len()!=expected {return result.clone()}
+ let scores=jev_cached_scores(hits)
+ if scores.is_empty() {
+  let size=query_text.len()+7
+  for hit in hits {size=size+10+dec(hit.thread).len()+hit.body.len()}
+  if size>1048576 {return result.clone()}
+  let context=std.bytes.Bytes.new()
+  context.push_str("query: ");context.push_str(query_text)
+  for hit in hits {context.push_str("\nthread ");context.push_str(dec(hit.thread));context.push_str(": ");context.push_str(hit.body)}
+  let state=context.to_str()?
+  for hit in hits {if !scores.contains(hit.thread) {scores.insert(hit.thread,jev_fake_pair(state,hit.thread))}}
+  if !jev_store_scores(mut db,hits,query_text,scores)? {return result.clone()}
+ }
+ let indices=Vec<u64>.new()
+ let selected=Map<u64,bool>.new()
+ for _ in 0..hits.len() {
+  let best=0u64
+  let bestscore=0.0f64
+  let found=false
+  for hit in hits {
+   let score=scores.get(hit.thread) ?? 0.0
+   if !selected.contains(hit.idx) && (!found || score>bestscore) {best=hit.idx;bestscore=score;found=true}
+  }
+  require(found)?
+  indices.push(best);selected.insert(best,true)
+ }
+ for i in 20..total {indices.push(i)}
+ jev_order(mut db,result,indices)?
+}
+
+fn jev_fake_pair(state:str,thread:u64) -> f64 {
+ let lines=state.replace("\r\n","\n").replace("\r","\n").replace("\u{000b}","\n").replace("\u{000c}","\n").replace("\u{001c}","\n").replace("\u{001d}","\n").replace("\u{001e}","\n").replace("\u{0085}","\n").replace("\u{2028}","\n").replace("\u{2029}","\n")
+ let prefix=std.text.join(["thread ",dec(thread),":"],"")
+ for line in std.text.split(lines,"\n") {if line.starts_with(prefix) {return if line.contains("answers-query") {0.95} else {0.05}}}
+ 0.05
+}

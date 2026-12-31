@@ -1,0 +1,530 @@
+namespace mailcrawl
+
+struct Address {name:str="",email:str=""}
+struct ReadPatterns {address:regex.Matcher, bot:regex.Matcher, invitation:regex.Matcher, on:regex.Matcher, wrote:regex.Matcher}
+
+fn pattern(s:str) -> regex.Matcher fails {std.Malformed} {
+    try {regex.Matcher.compile(s,regex.CompileOptions {budget:.Runtime})?} catch {_=>fail std.Malformed {at:0}}
+}
+
+fn read_patterns() -> ReadPatterns fails {std.Malformed} {
+    ReadPatterns {
+        address:pattern("(?:\"([^\"]*)\"|([^,<>\"]*?))\\s*<([^<>\\s]+@[^<>\\s]+)>|([^\\s,<>\"]+@[^\\s,<>\"]+)")?,
+        bot:pattern("^(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|donotreply|noresponder|notifications?|notificaciones|notificacoes|mailer-daemon|postmaster|calendar-notification|ne-pas-repondre|keine-antwort|bounces?)(?:[+-].*)?$")?,
+        invitation:pattern("^(?:Invitation|Updated invitation|Accepted|Declined|Tentative|Canceled event|Cancelled event|Invitation from Google Calendar)(?: \\(.*?\\))?:")?,
+        on:pattern("^\\s*On\\b")?,wrote:pattern("\\bwrote:\\s*$")?
+    }
+}
+
+fn addresses(matcher:regex.Matcher,text:str) -> Vec<Address> {
+    let found=Vec.new<Address>()
+    for cap in matcher.captures_all(text) {
+        let address=std.text.lower(cap.text(text,3) ?? (cap.text(text,4) ?? ""))
+        let name=cap.text(text,1) ?? (cap.text(text,2) ?? "")
+        let trimmed=trim_spaces(name)
+        if address!="" {found.push(Address {name:if std.text.lower(trimmed)==address {""} else {trimmed.clone()},email:address.clone()})}
+    }
+    move found
+}
+
+fn mailbox_label(header:str,span:DisplayMailbox) -> str {
+    let text=header[span.label_start..span.label_end]
+    if !text.contains("(") && !text.contains("\"") {return text.clone()}
+    let out=std.bytes.Bytes.with_capacity(text.len())
+    let quoted=false
+    let escape=false
+    let at=0u64
+    while at<text.len() {
+        let c=text.byte(at)
+        if escape {out.push_byte(c);escape=false}
+        else if quoted && c==92 {escape=true}
+        else if c==34 {quoted=!quoted}
+        else if !quoted && c==40 {
+            at=after_comments(text,at) ?? return ""
+            if at<text.len() && out.len()>0 && out.view_of()[out.len()-1]!=32 {out.push_byte(32)}
+            continue
+        } else {out.push_byte(c)}
+        at=at+1
+    }
+    out.to_str() ?? ""
+}
+
+@derive(Copy)
+priv struct DisplayMailbox {start:u64,local_end:u64,domain:u64,end:u64,label_start:u64,label_end:u64}
+
+@budget(max_heap_allocs:0,max_buffer_copies:0)
+priv fn quoted_end(text:str,start:u64) -> Option<u64> {
+    let escape=false
+    for i in start+1..text.len() {
+        let c=text.byte(i)
+        if c<32 && c!=9 || c==127 {return .None}
+        if escape {escape=false}
+        else if c==92 {escape=true}
+        else if c==34 {return .Some(i+1)}
+    }
+    .None
+}
+
+@budget(max_heap_allocs:0,max_buffer_copies:0)
+priv fn address_end(text:str,start:u64) -> u64 {
+    let i=start
+    while i<text.len() {
+        let c=std.text.scalar_at(text,i)
+        if c<32 || c==127 || pyspace(c) {break}
+        match c {
+            34|40|41|44|59|60|62|64|92=>break,
+            _=>i=i+std.text.scalar_len(text.byte(i))
+        }
+    }
+    i
+}
+
+@budget(max_heap_allocs:0,max_buffer_copies:0)
+priv fn display_box(text:str,base:u64) -> Option<DisplayMailbox> {
+    let offset=match sender_start(text) {
+        .Invalid=>return .None,
+        .Plain {..}=>0u64,
+        .Angle {start,..}=>start
+    }
+    let start=after_comments(text,offset) ?? return .None
+    if start==text.len() {return .None}
+    let local_end=if text.byte(start)==34 {quoted_end(text,start) ?? return .None} else {address_end(text,start)}
+    if local_end==start {return .None}
+    let sep=after_comments(text,local_end) ?? return .None
+    if sep==text.len() || text.byte(sep)!=64 {return .None}
+    let domain=after_comments(text,sep+1) ?? return .None
+    let end=address_end(text,domain)
+    if end==domain {return .None}
+    let next=after_comments(text,end) ?? return .None
+    if offset!=0 {
+        if next==text.len() || text.byte(next)!=62 {return .None}
+        next=after_comments(text,next+1) ?? return .None
+    }
+    if next!=text.len() {return .None}
+    .Some(DisplayMailbox {start:base+start,local_end:base+local_end,domain:base+domain,end:base+end,
+        label_start:base,label_end:if offset==0 {base} else {base+offset-1}})
+}
+
+priv fn display_value(text:str,box:DisplayMailbox,mut list:RecipientList) -> view str from {text,list} {
+    if box.local_end+1==box.domain {return text[box.start..box.end]}
+    list.address=std.text.join([text[box.start..box.local_end].clone(),"@",text[box.domain..box.end].clone()],"")
+    list.address
+}
+
+priv fn next_mailbox(mut list:RecipientList,matcher:regex.Matcher,text:str) -> Option<DisplayMailbox> {
+    while list.at<text.len() {
+        let .Some(part)=next_recipient(mut list,text) else {break}
+        let .Some(box)=display_box(text[part.start..part.end],part.start) else {continue}
+        if text.byte(box.start)==34 || box.local_end+1!=box.domain || matcher.matches(text[box.start..box.end]) {return .Some(box)}
+    }
+    .None
+}
+
+test "display the first author without accepting a list as a verified owner" {
+    provide {Unicode} {
+        let re=read_patterns()?.address.clone()
+        let multi="\"Doe, Ada\" (ops <no-reply@example.com>) <ada@example.com>, bob@example.com"
+        let direct=first_address(re,multi)
+        let normalized=kn_first(kn_address_pattern()?,multi)?
+        assert direct.email=="ada@example.com" && direct.name=="Doe, Ada"
+        assert normalized.email==direct.email && normalized.name==direct.name
+        let quoted="\"Áda, Ai\" <ADA@example.com>"
+        assert first_address(re,quoted).name=="Áda, Ai"
+        assert kn_first(kn_address_pattern()?,quoted)?.email=="ada@example.com"
+        for prefix in ["Undisclosed:;, ", "Undisclosed:; (ops), ", "(ops), ", "a:;, b:;, ", ", "] {
+            let group=std.text.join([prefix.clone(),multi.clone()],"")
+            let first=first_address(re,group)
+            assert first.email==direct.email && first.name==direct.name
+            assert kn_first(kn_address_pattern()?,group)?.email==direct.email
+            assert owner_sender(re,group).email==""
+        }
+        assert first_address(re,"Hidden:;, no-reply@example.com").email=="no-reply@example.com"
+        assert owner_sender(re,multi).email==""
+        assert owner_sender(re,"x@example.com, ada@example.com").email==""
+    }
+}
+
+fn mailbox_parts(matcher:regex.Matcher,text:str) -> Address {
+    let list=RecipientList {}
+    let .Some(span)=next_mailbox(mut list,matcher,text) else {return Address {}}
+    let raw=display_value(text,span,mut list)
+    let name=mailbox_label(text,span)
+    Address {email:raw.to_owned(),name:move name}
+}
+
+fn first_address(matcher:regex.Matcher,text:str) -> Address {
+    let parts=mailbox_parts(matcher,text)
+    let email=std.text.lower(parts.email)
+    let name=trim_spaces(parts.name)
+    Address {name:if std.text.lower(name)==email {""} else {move name},email}
+}
+
+priv struct RecipientList {at:u64=0,group:bool=false,address:str=""}
+priv struct RecipientRange {start:u64,end:u64}
+
+@budget(max_heap_allocs:0,max_buffer_copies:0)
+priv fn next_recipient(mut list:RecipientList,text:str) -> Option<RecipientRange> {
+    if list.at>=text.len() {return .None}
+    let start=list.at
+    let quoted=false
+    let angle=false
+    let depth=0u64
+    let address=false
+    while list.at<text.len() {
+        let i=list.at
+        let c=text.byte(i)
+        list.at=i+1
+        if depth>0 {
+            if c==92 && list.at<text.len() {list.at=list.at+1}
+            else if c==40 {depth=depth+1}
+            else if c==41 {depth=depth-1}
+            continue
+        }
+        if quoted {
+            if c==92 && list.at<text.len() {list.at=list.at+1}
+            else if c==34 {quoted=false}
+            continue
+        }
+        match c {
+            34=>quoted=true,
+            40=>depth=1,
+            60=>angle=true,
+            62=>angle=false,
+            64=>address=true,
+            58=>{
+                if !angle && !address && !list.group {
+                    list.group=true
+                    start=list.at
+                }
+            },
+            44|59=>{
+                if c==59 {list.group=false}
+                return .Some(RecipientRange {start,end:i})
+            },
+            _=>()
+        }
+    }
+    .Some(RecipientRange {start,end:text.len()})
+}
+
+priv fn next_email(mut list:RecipientList,matcher:regex.Matcher,text:str) -> view str from {text,list} {
+    let .Some(span)=next_mailbox(mut list,matcher,text) else {return text[..0]}
+    display_value(text,span,mut list)
+}
+
+fn reply_email(matcher:regex.Matcher,text:str) -> str {
+    let list=RecipientList {}
+    next_email(mut list,matcher,text).to_owned()
+}
+
+fn recipients(matcher:regex.Matcher,text:str) -> Vec<str> {
+    let found=Vec.new<str>()
+    let list=RecipientList {}
+    while true {
+        let email=next_email(mut list,matcher,text)
+        if email=="" {break}
+        found.push(std.text.lower(email))
+    }
+    move found
+}
+
+test "reply classification follows the first real mailbox in a list" {
+    let matcher=read_patterns()?.address.clone()
+    assert reply_email(matcher,"(human@example.com), No Reply <no-reply@example.com>, human@example.com")=="no-reply@example.com"
+    assert reply_email(matcher,"Team: Human (no-reply@example.com) <human@example.com>, no-reply@example.com;")=="human@example.com"
+    assert reply_email(matcher,"(no-reply@example.com)")==""
+}
+
+fn decoded_local(email:str,end:u64) -> str {
+    let local=email[..end]
+    if local.len()<2 || local.byte(0)!=34 || local.byte(local.len()-1)!=34 {return local.clone()}
+    let value=local[1..local.len()-1]
+    if !value.contains("\\") {return value.clone()}
+    let out=std.bytes.Bytes.with_capacity(value.len())
+    let escape=false
+    for i in 0..value.len() {
+        let c=value.byte(i)
+        if !escape && c==92 {escape=true}
+        else {out.push_byte(c);escape=false}
+    }
+    out.to_str() ?? ""
+}
+
+fn is_bot(re:regex.Matcher,email:str) -> bool {
+    let end=email.rfind("@") ?? email.len()
+    if email.starts_with("\"") {return re.matches(decoded_local(email,end))}
+    re.matches(email[..end])
+}
+
+fn without_quotes(re:ReadPatterns,text:str) -> (str,u64) {
+    let lines=std.text.split(port(text),"\n")
+    let kept=Vec.new<str>()
+    let removed:u64=0
+    let i:u64=0
+    while i<lines.len() {
+        let line=lines[i]
+        let begin=space_start(line)
+        if line[begin..].starts_with(">") {removed=removed+1;i=i+1;continue}
+        if (regex.find(re.on,line[begin..]) is .Some(_)) {
+            let count=if (regex.find(re.wrote,line[..space_end(line,begin)]) is .Some(_)) {1u64} else if i+1<lines.len() && (regex.find(re.wrote,lines[i+1][..space_end(lines[i+1],0)]) is .Some(_)) {2u64} else {0u64}
+            if count!=0 {
+                let j=i+count
+                while j<lines.len() && space_start(lines[j])==lines[j].len() {j=j+1}
+                if j<lines.len() && lines[j][space_start(lines[j])..].starts_with(">") {removed=removed+count;i=i+count;continue}
+            }
+        }
+        kept.push(line.clone())
+        i=i+1
+    }
+    let body=std.text.join(kept,"\n")
+    let start:u64=0
+    while start<body.len() && body.byte(start)==10 {start=start+1}
+    (body[start..space_end(body,start)].clone(),removed)
+}
+
+@derive(std.Json)
+struct KnowledgeMessage {
+    account:str,gmail_thread_id:str,message_id:str,author_id:str,author_name:str,author_bot:u64,by_owner:u64,
+    to:Vec<str>,cc:Vec<str>,subject:str,message_type:str,created_at:str,edited_at:Option<str>=.None,deleted_at:Option<str>=.None,
+    content:str,quoted_lines_removed:u64,reply_to_message_id:Option<str>,has_attachments:u64,attachments:Option<str>,labels:Vec<str>
+}
+
+@derive(std.Json)
+struct KnowledgeRow {id:str,occurred_at:str,payload:KnowledgeMessage,sha256:str}
+
+fn canonical_message(doc:KnowledgeMessage) -> str {
+    std.text.join(["{\"account\":",std.json.encode(doc.account),",\"attachments\":",std.json.encode(doc.attachments),
+        ",\"author_bot\":",dec(doc.author_bot),",\"author_id\":",std.json.encode(doc.author_id),",\"by_owner\":",dec(doc.by_owner),
+        ",\"cc\":",std.json.encode(doc.cc),",\"content\":",std.json.encode(doc.content),",\"created_at\":",std.json.encode(doc.created_at),
+        ",\"deleted_at\":null,\"edited_at\":null,\"gmail_thread_id\":",std.json.encode(doc.gmail_thread_id),
+        ",\"has_attachments\":",dec(doc.has_attachments),",\"message_id\":",std.json.encode(doc.message_id),
+        ",\"message_type\":",std.json.encode(doc.message_type),",\"quoted_lines_removed\":",dec(doc.quoted_lines_removed),
+        ",\"reply_to_message_id\":",std.json.encode(doc.reply_to_message_id),",\"subject\":",std.json.encode(doc.subject),
+        ",\"to\":",std.json.encode(doc.to),"}"],"")
+}
+
+fn knowledge_row(msg:ReadMail,patterns:ReadPatterns,tid:str,owner:str,refs:Map<str,str>) -> str {
+    let sender=first_address(patterns.address,msg.sender)
+    let reply=std.text.lower(reply_email(patterns.address,msg.reply_to))
+    let bot=is_bot(patterns.bot,sender.email) || is_bot(patterns.bot,reply)
+    let mine=msg.mine==1
+    let subject=trim_spaces(msg.subject)
+    let names=Vec.new<str>()
+    for f in msg.files {names.push(f.name.clone())}
+    let (content,removed)=without_quotes(patterns,msg.body)
+    let id=if sender.email=="" {"unknown"} else {sender.email.clone()}
+    let relation:Option<str>=.None
+    let mid=refs.get(trim_spaces(msg.reply)) ?? ""
+    if mid!="" {relation=.Some(join_path(tid,mid))}
+    let payload=KnowledgeMessage {
+        account:owner.clone(),gmail_thread_id:tid.clone(),message_id:msg.mid.clone(),
+        author_id:id.clone(),author_name:if sender.name=="" {id.clone()} else {sender.name.clone()},
+        author_bot:if bot {1} else {0},by_owner:if mine {1} else {0},
+        to:recipients(patterns.address,msg.recipient),cc:recipients(patterns.address,msg.cc),
+        subject:subject.clone(),message_type:if regex.find(patterns.invitation,subject) is .Some(_) {"calendar"} else {"email"},
+        created_at:msg.iso.clone(),content:move content,quoted_lines_removed:removed,reply_to_message_id:move relation,
+        has_attachments:if names.is_empty() {0} else {1},
+        attachments:if names.is_empty() {.None} else {.Some(std.text.join(names,"|"))},labels:msg.labels.clone()
+    }
+    let hash=std.enc.hex_32(std.crypto.sha256(canonical_message(payload)))
+    std.json.encode(KnowledgeRow {id:join_path(tid,msg.mid),occurred_at:msg.iso.clone(),payload:move payload,sha256:hash})
+}
+
+test "quoted answers remain attributed to the right sender" {
+    let re=read_patterns()?
+    let (body,n)=without_quotes(re,"Ja.\n\nOn Wed, A <a@example.com>\nwrote:\n\n> Question?\nNew answer.\n")
+    assert body=="Ja.\n\n\nNew answer." && n==3
+    assert is_bot(re.bot,"no-reply+team@example.com")
+    assert !is_bot(re.bot,"noreplying@example.com")
+    assert regex.find(re.invitation,"Invitation (UTC): example") is .Some(_)
+    let list=addresses(re.address,"\"Doe, Ada\" <ADA@example.com>, bob@example.com")
+    assert list.len()==2 && list[0].email=="ada@example.com" && list[0].name=="Doe, Ada" && list[1].email=="bob@example.com"
+}
+
+test "Unicode whitespace in quoted replies leaves the new answer intact" {
+    let re=read_patterns()?
+    let (body,n)=without_quotes(re,"Greeting\r\n\u{a0}> quoted text\rAnswer\u{a0}\n")
+    assert body=="Greeting\nAnswer" && n==1
+    let (folded,k)=without_quotes(re,"\n  Answer\r\n\u{3000}On Wednesday,\nwrote:\u{202f}\n\u{a0}\n\u{2002}> quoted\r")
+    assert folded=="  Answer" && k==3
+    let (single,m)=without_quotes(re,"\u{a0}On Wed wrote:\u{3000}\n\u{a0}> answer\nNew")
+    assert single=="New" && m==2
+    let (ordinary,r)=without_quotes(re,"\n\u{2002}On Wed wrote:\u{3000}\n\u{a0}\nNew.")
+    assert ordinary=="\u{2002}On Wed wrote:\u{3000}\n\u{a0}\nNew." && r==0
+}
+
+test "knowledge rows trim subject and reference edges before hashing" {
+    let re=read_patterns()?
+    let msg=ReadMail {
+        mid:"m",sent:"",rfc_date:"",iso:"2026-01-01T00:00:00.000Z",history:"",body:"Answer",rfc:"",
+        reply:"\u{2002}previous\u{1c}",sender:"\u{a0}Ada\u{a0} <ada@example.com>",recipient:"",cc:"",reply_to:"",
+        subject:"\u{a0}Invitation: Team\u{1c}",mine:0,current:1,door:"mbox",files:[],labels:[],headers:[]
+    }
+    let refs=Map.new<str,str>()
+    refs.insert("previous","parent")
+    let row=knowledge_row(msg,re,"t","owner@example.com",refs)
+    assert row.contains("\"subject\":\"Invitation: Team\"")
+    assert row.contains("\"message_type\":\"calendar\"")
+    assert row.contains("\"author_name\":\"Ada\"")
+    assert row.contains("\"reply_to_message_id\":\"t/parent\"")
+}
+
+test "verified author and bot status ignore display names and comments" {
+    provide {Unicode} {
+        let patterns=read_patterns()?
+        let pinned=kn_address_pattern()?
+        for header in [
+            "Ada (ops <no-reply@example.com>) <ada@example.com>",
+            "\"Ada <no-reply@example.com>\" <ada@example.com>",
+            "Ada (outer (inner <other@example.com>)) <ada@example.com>",
+            "Ada <(work) ada@example.com (home)>",
+            "ada@example.com (no-reply@example.com)",
+            "Team: Ada (no-reply@example.com) <ada@example.com>;"
+        ] {
+            let direct=first_address(patterns.address,header)
+            let prepared=kn_first(pinned,header)?
+            assert direct.email=="ada@example.com" && prepared.email==direct.email
+            assert !is_bot(patterns.bot,direct.email)
+        }
+        let name="Ada (ops <other@example.com>) <ada@example.com>"
+        assert first_address(patterns.address,name).name=="Ada"
+        assert kn_first(pinned,name)?.name=="Ada"
+        let reply="Ada (ops <ada@example.com>) <no-reply@example.com>"
+        assert is_bot(patterns.bot,kn_first(pinned,reply)?.email)
+        assert is_bot(patterns.bot,first_address(patterns.address,reply).email)
+        for bad in ["Ada (ops <ada@example.com>)","\"<ada@example.com>\"","Ada <ada@example.com> <other@example.com>"] {
+            assert first_address(patterns.address,bad).email==""
+            assert kn_first(pinned,bad)?.email==""
+        }
+    }
+}
+
+test "recipient lists ignore display name decoys in groups and comments" {
+    provide {Unicode} {
+        let direct=read_patterns()?.address.clone()
+        let prepared=kn_address_pattern()?
+        let list="Team: \"Doe, Ada\" <ada@example.com>, Bob (note, (cc <owner@example.com>)) <bob@example.com>; (team), ada@example.com"
+        for output in [recipients(direct,list),kn_recipients(prepared,list)?] {
+            assert output.len()==3
+            assert output[0]=="ada@example.com" && output[1]=="bob@example.com" && output[2]=="ada@example.com"
+        }
+        for text in [
+            "Bob (ops <owner@example.com>) <bob@example.com>",
+            "Bob (sales \\) <owner@example.com>) <bob@example.com>",
+            "\"Bob, <owner@example.com>\" <bob@example.com>",
+            "(Owner <owner@example.com>) bob@example.com",
+            "bob@example.com (cc owner@example.com)",
+            "Team: Bob (ops <owner@example.com>) <bob@example.com>;",
+            "Bob <(owner@example.com) bob@example.com>"
+        ] {
+            assert std.json.encode(recipients(direct,text))=="[\"bob@example.com\"]"
+            assert std.json.encode(kn_recipients(prepared,text)?)=="[\"bob@example.com\"]"
+        }
+        for text in ["(only <owner@example.com>)","\"Owner <owner@example.com>\"","Team:;", "Bob (ops, owner@example.com"] {
+            assert recipients(direct,text).is_empty()
+            assert kn_recipients(prepared,text)?.is_empty()
+        }
+    }
+}
+
+test "quoted local parts remain a single displayed mailbox" {
+    provide {Unicode} {
+        let re=read_patterns()?.address.clone()
+        let pinned=kn_address_pattern()?
+        for email in ["\"billing,team\"@example.com","\"ops @ west\"@example.com","\"(front);desk\"@example.com","\"a\\\"b\"@example.com","\"a>b\"@example.com"] {
+            let full=std.text.join(["Billing (observer <owner@example.com>) <",email.clone(),">, bob@example.com"],"")
+            let direct=first_address(re,full)
+            assert direct.email==email && direct.name=="Billing"
+            assert kn_first(pinned,full)?.email==email
+            assert first_address(re,email).email==email
+            assert reply_email(re,full)==email
+            for list in [recipients(re,full),kn_recipients(pinned,full)?] {
+                assert list.len()==2 && list[0]==email && list[1]=="bob@example.com"
+            }
+            assert owner_sender(re,email).email==""
+        }
+        for invalid in ["<\"foo\"@>","<\"foo\"@wrong@example.com>","\"ops\\\"@example.com","<\"ops\nteam\"@example.com>","<\"ops\"@example.com"] {
+            assert first_address(re,invalid).email==""
+            assert kn_first(pinned,invalid)?.email==""
+        }
+    }
+}
+
+test "quoted automation is checked after decoding the local part" {
+    let re=read_patterns()?
+    for email in ["\"no-reply\"@example.com","\"no\\-reply\"@example.com","\"notifications\"@example.com"] {
+        assert is_bot(re.bot,email)
+        assert automated_contact(email)
+    }
+    for email in ["\"human@no-reply\"@example.com","\"no-reply to this\"@example.com","\"no-reply@team\"@example.com"] {
+        assert !is_bot(re.bot,email)
+        assert !automated_contact(email)
+    }
+    assert is_bot(re.bot,"\"no-reply+team\"@example.com")
+    assert !is_bot(re.bot,"\"no-reply\\\"\"@example.com")
+}
+
+test "address comments beside the separator stay out of the displayed mailbox" {
+    provide {Unicode} {
+        let patterns=read_patterns()?
+        let re=patterns.address
+        let pinned=kn_address_pattern()?
+        for local in ["no-reply","\"no-reply\"","\"no\\-reply\""] {
+            let expected=std.text.join([local.clone(),"@example.com"],"")
+            for gap in [" (automated)","(wrong@example.com)"," (one (two))\r\n "] {
+                let full=std.text.join(["Alerts <",local.clone(),gap.clone(),"@",gap.clone(),"example.com>, support@example.com"],"")
+                assert first_address(re,full).email==expected
+                assert kn_first(pinned,full)?.email==expected
+                assert is_bot(patterns.bot,reply_email(re,full))
+                for list in [recipients(re,full),kn_recipients(pinned,full)?] {
+                    assert list.len()==2 && list[0]==expected && list[1]=="support@example.com"
+                }
+            }
+        }
+        for bad in ["Ada <billing (note)@>","\"no-reply\" (broken@example.com","Ada <owner(comment @example.com)>"] {
+            assert reply_email(re,bad)==""
+            assert kn_first(pinned,bad)?.email==""
+        }
+    }
+}
+
+test "exported address lists preserve order across separators comments and quoted names" {
+    provide {Unicode} {
+        let re=read_patterns()?.address.clone()
+        let pinned=kn_address_pattern()?
+        for first in ["ada@example.com","Ada <ada@example.com>","\"Ada; A, B\" <ada@example.com>",
+                "Ada (ops; <observer@example.com>) <ada@example.com>","Ada <ada (ops)@example.com>"] {
+            for sep in [", ", "; ", ";", ";\r\n ", ",\t", "; (cc; team) "] {
+                let header=std.text.join([first.clone(),sep.clone(),"Bob <bob@example.com>"],"")
+                let expected=["ada@example.com","bob@example.com"]
+                assert first_address(re,header).email==expected[0]
+                assert kn_first(pinned,header)?.email==expected[0]
+                assert reply_email(re,header)==expected[0]
+                assert recipients(re,header)==expected
+                assert kn_recipients(pinned,header)?==expected
+                assert owner_sender(re,header).email==""
+            }
+        }
+    }
+}
+
+test "malformed fragments cannot hide later addresses or open protected text" {
+    provide {Unicode} {
+        let re=read_patterns()?.address.clone()
+        let pinned=kn_address_pattern()?
+        for broken in ["Broken <;", "Broken <, ", "Incomplete <unknown@example.com,", "Team: <bad;", "Broken (note)),",
+                "Broken ((inner) outer)),", "Broken (quoted \\) closer)),", "Broken (<ops@example.com>)),"] {
+            let header=std.text.join([broken.clone()," bob@example.com, eve@example.com"],"")
+            let expected=["bob@example.com","eve@example.com"]
+            assert recipients(re,header)==expected
+            assert kn_recipients(pinned,header)?==expected
+            assert first_address(re,header).email==expected[0]
+            assert reply_email(re,header)==expected[0]
+            assert owner_sender(re,header).email==""
+        }
+        for protected in ["\"Broken <; bob@example.com, eve@example.com","(Broken <; bob@example.com, eve@example.com"] {
+            assert recipients(re,protected).is_empty()
+            assert kn_recipients(pinned,protected)?.is_empty()
+        }
+    }
+}

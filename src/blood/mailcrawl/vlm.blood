@@ -1,0 +1,167 @@
+namespace mailcrawl
+
+priv fn vlm_valid(data:[u8]) -> bool {
+ if data.len()!=6149 || data[0]!=0 || std.bytes.load_u32_be(data,1)!=6144 {return false}
+ let norm=0.0f64
+ for i in 0..768 {
+  let x=std.f64.from_bits(std.bytes.load_u64_le(data,5+8*i))
+  if !x.is_finite() {return false}
+  norm=norm+x*x
+ }
+ (norm-1.0).abs()<0.0001
+}
+
+priv fn vlm_request(mut child:std.sys.IoChild,data:[u8]) -> std.bytes.Bytes fails {std.Malformed,std.sys.IoError} {
+ let header=std.bytes.Bytes.new()
+ header.push_byte(4)
+ header.push_u32_be(data.len().to_u32())
+ child.write_all(header)?
+ child.write_all(data)?
+
+ let out=std.bytes.Bytes.with_capacity(6149)
+ while out.len()<6149 {require(child.read_stdout_within(mut out,60000000000)?>0)?}
+ require(vlm_valid(out))?
+ move out
+}
+
+fn vlm_run_all(packets:Vec<std.bytes.Bytes>,scratch:str,once:bool) -> Vec<std.bytes.Bytes> needs {std.sys.Env,std.sys.Process} fails {std.Malformed,std.sys.IoError} {
+ let python=std.sys.Env.var("MAILCRAWL_VLM_PYTHON") ?? ""
+ let packages=std.sys.Env.var("MAILCRAWL_VLM_PACKAGES") ?? ""
+ let model=std.sys.Env.var("MAILCRAWL_VLM_MODEL") ?? ""
+ if !(python.starts_with("/") && model.starts_with("/") && (packages=="" || packages.starts_with("/")) && scratch.starts_with("/")) {fail std.Malformed {at:VLM_BASE+25}}
+ let script=join_path(folder_of(std.sys.Process.self_path()?)?,"mlx-vlm/worker.py")
+ let cmd=std.sys.command(python)
+ for arg in ["-I","-B",script.clone(),if once {"--once"} else {"--embeddinggemma-worker"}] {std.sys.arg(mut cmd,arg)}
+ cmd.env=.Some(["PATH=/nonexistent","HF_HUB_OFFLINE=1","TRANSFORMERS_OFFLINE=1","HF_HUB_DISABLE_TELEMETRY=1","TOKENIZERS_PARALLELISM=false",append_suffix("HOME=",scratch),append_suffix("TMPDIR=",scratch),append_suffix("MAILCRAWL_VLM_MODEL=",model),append_suffix("MAILCRAWL_VLM_PACKAGES=",packages)])
+ cmd.cwd="/"
+ cmd.timeout_ns=160000000000
+ require(packets.len()>0 && packets.len()<=32)?
+ let child=try {std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?} catch {_=>fail std.Malformed {at:VLM_BASE+25}}
+ let answers=Vec.new<std.bytes.Bytes>()
+ let valid=try {
+  for packet in packets {answers.push(vlm_request(mut child,packet)?)}
+  true
+ } catch {std.Malformed {..}=>false,std.sys.IoError {..}=>false}
+ child.close_stdin()
+ let extra=std.bytes.Bytes.new()
+ let eof=try {child.read_stdout_within(mut extra,5000000000)?==0} catch {std.sys.IoError {..}=>false}
+ let status=std.sys.IoChild.close_exit(move child)?
+ if status is .Code {code:n} {
+  if n>=10 && n<=24 {fail std.Malformed {at:VLM_BASE+n.to_u64()}}
+ }
+ if !valid || !eof || status!=(std.sys.Exit.Code {code:0}) {fail std.Malformed {at:VLM_BASE+26}}
+ move answers
+}
+
+const VLM_BASE:u64=940000000000
+fn vlm_error(at:u64) -> str {
+ if at<VLM_BASE {return ""}
+ match at-VLM_BASE {
+  10=>"MLX-VLM paused under memory pressure.",
+  11=>"MLX is already in use.",
+  12=>"MLX-VLM memory telemetry unavailable.",
+  13=>"MLX-VLM memory budget reached.",
+  14=>"MLX-VLM deadline exceeded.",
+  15=>"MLX-VLM rejected the input packet.",
+  16=>"MLX-VLM model or dependencies unavailable.",
+  17=>"MLX-VLM encoding or output validation failed.",
+  18=>"MLX-VLM caller exited.",
+  19=>"MLX-VLM worker failed.",
+  20=>"MLX lock unavailable.",
+  21=>"MLX-VLM memory telemetry unavailable before admission.",
+  22=>"MLX-VLM memory telemetry unavailable during monitoring.",
+  23=>"MLX-VLM child pressure telemetry unavailable.",
+  24=>"MLX-VLM admission channel closed.",
+  25=>"Check MLX-VLM Python, model and scratch paths.",
+  26=>"MLX-VLM transport or reply invalid.",
+  _=>""
+ }
+}
+
+fn vlm_run(data:[u8],scratch:str) -> std.bytes.Bytes needs {std.sys.Env,std.sys.Process} fails {std.Malformed,std.sys.IoError} {
+ let packet=std.bytes.Bytes.new()
+ packet.push_bytes(data)
+ let replies=vlm_run_all([move packet],scratch,true)?
+ replies.try_pop() ?? fail std.Malformed {at:0}
+}
+
+priv fn vlm_text(text:str) -> std.bytes.Bytes fails {std.Malformed} {
+ let packet=std.bytes.Bytes.new()
+ require(text.len()<=65536)?
+ media_field(mut packet,0,text)?
+ move packet
+}
+
+fn vlm_vector(data:[u8]) -> Vec<f64> {
+ let row=Vec.new<f64>()
+ for i in 0..768 {row.push(std.f64.from_bits(std.bytes.load_u64_le(data,5+i*8)))}
+ move row
+}
+
+fn vlm_query(text:str) -> Vec<f64> needs {std.sys.Fs,std.os.Libc,std.sys.Env,std.sys.Process} fails {std.Malformed,std.sys.IoError} {
+ let scratch=std.sys.Env.var("MAILCRAWL_VLM_SCRATCH") ?? ""
+ if scratch=="" {fail std.Malformed {at:VLM_BASE+25}}
+ private_dir(scratch)?
+ vlm_vector(vlm_run(vlm_text(text)?,scratch)?)
+}
+
+priv fn vlm_image_format(bytes:[u8]) -> str fails {std.Malformed} {
+ require(bytes.len()>=4)?
+ match bytes[0] {
+  137=>"png_pipe",255=>"jpeg_pipe",71=>"gif_pipe",82=>"webp_pipe",
+  73=>"tiff_pipe",77=>"tiff_pipe",_=>fail std.Malformed {at:0}
+ }
+}
+
+fn vlm_batch(mut db:Connection,pending:Vec<SemanticThread>,home:str,tokens:u64) -> u64
+ needs {std.sys.Env,SQLite,std.Unsafe,std.sys.Process,std.sys.Fs,std.os.Libc} fails {SqlError,std.sys.IoError,std.Malformed,Failure} {
+ let scratch=std.sys.Env.var("MAILCRAWL_VLM_SCRATCH") ?? ""
+ if scratch=="" {fail std.Malformed {at:VLM_BASE+25}}
+ private_dir(scratch)?
+ let count=0u64
+ let start=0u64
+ while start<pending.len() {
+  let packets=Vec.new<std.bytes.Bytes>()
+  let segments=SegmentBatch {}
+  let has_av=Vec.new<bool>()
+  let end=start
+  while end<pending.len() && end-start<16 {
+   let item=pending[end]
+   has_av.push(segment_index(mut db,mut segments,item,home,scratch)?)
+   let (one,two)=semantic_texts(item)
+   packets.push(vlm_text(bench_truncate(one,tokens))?)
+   packets.push(vlm_text(bench_truncate(two,tokens))?)
+   end=end+1
+  }
+  let rows=segment_flush(mut db,mut segments,scratch,move packets)?
+  for i in start..end {
+   let item=pending[i]
+   let offset=(i-start)*2
+   let pair=ThreadVectors {classification:vlm_vector(rows[offset]),search:vlm_vector(rows[offset+1]),has_av:has_av[i-start]}
+   let imgs=Vec.new<u64>()
+   let vectors=Vec.new<Vec<f64>>()
+   if !item.signature.starts_with("[]|messages=") {
+    let budget=ImageBudget {}
+    let images=semantic_images(mut db,item,home,mut budget)?
+    let group=Vec.new<std.bytes.Bytes>()
+    for image in move images {
+     let rgb=decode_media(scratch,vlm_image_format(image.bytes)?,1,image.bytes)?
+     let packet=std.bytes.Bytes.new()
+     media_field(mut packet,1,rgb)?
+     group.push(move packet)
+     imgs.push(image.id)
+     if group.len()==32 {
+      for row in vlm_run_all(group,scratch,false)? {vectors.push(vlm_vector(row))}
+      group=Vec.new<std.bytes.Bytes>()
+     }
+    }
+    if !group.is_empty() {
+     for row in vlm_run_all(group,scratch,false)? {vectors.push(vlm_vector(row))}
+    }
+   }
+   count=count+store_vectors(mut db,item,pair,imgs,vectors)?
+  }
+  start=end
+ }
+ count
+}

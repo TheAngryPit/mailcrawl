@@ -1,0 +1,157 @@
+namespace mailcrawl
+
+priv fn html_letter(c:u8) -> bool {
+    c>=65 && c<=90 || c>=97 && c<=122
+}
+
+priv fn html_scalar(code:u32) -> str {
+    if code==0 || code>1114111 || code>=55296 && code<=57343 {return "�"}
+    if code>=128 && code<=159 {
+        let c1=[8364u32,129u32,8218u32,402u32,8222u32,8230u32,8224u32,8225u32,710u32,8240u32,352u32,8249u32,338u32,141u32,381u32,143u32,144u32,8216u32,8217u32,8220u32,8221u32,8226u32,8211u32,8212u32,732u32,8482u32,353u32,8250u32,339u32,157u32,382u32,376u32]
+        return std.text.from_scalar(c1[(code-128).to_u64()])
+    }
+    if code<9 || code==11 || code>=14 && code<32 || code==127 || code>=64976 && code<=65007 || code%65536>=65534 {return ""}
+    std.text.from_scalar(code)
+}
+
+priv fn append_reference(s:str,at:u64,mut out:str) -> u64 {
+    let i=at+1
+    if i<s.len() && s.byte(i)==35 {
+        i=i+1
+        let hex=i<s.len() && (s.byte(i)==88 || s.byte(i)==120)
+        if hex {i=i+1}
+        let first=i
+        let code:u32=0
+        while i<s.len() {
+            let c=s.byte(i)
+            if !hex_digit(c) || !hex && c>57 {break}
+            if code<=1114111 {
+                let d=if c<=57 {c-48} else if c>=97 {c-87} else {c-55}
+                code=code*(if hex {16} else {10})+d.to_u32()
+            }
+            i=i+1
+        }
+        if i>first {
+            out.push(html_scalar(code))
+            if i<s.len() && s.byte(i)==59 {i=i+1}
+            return i
+        }
+    } else {
+        while i<s.len() && i<=at+32 {
+            let c=s.byte(i)
+            if c==59 {i=i+1;break}
+            if !html_letter(c) && (c<48 || c>57) {break}
+            i=i+1
+        }
+        while i>at+1 {
+            let value=named_html_ref(s[at+1..i])
+            if value!="" {out.push(value);return i}
+            if i>at+7 {i=at+7} else {i=i-1}
+        }
+    }
+    out.push("&")
+    at+1
+}
+
+priv struct HtmlLines {out:str="",spaces:str="",blank:bool=true,depth:u64=0}
+
+priv fn html_newline(mut lines:HtmlLines) {
+    if !lines.spaces.is_empty() {lines.out.push(lines.spaces);lines.spaces=""}
+    if !lines.out.ends_with("\n\n") {lines.out.push("\n")}
+    lines.blank=true
+}
+
+priv fn html_data(text:str,raw:bool,mut lines:HtmlLines) fails {std.Malformed} {
+    let decoded=""
+    let at:u64=0
+    while at<text.len() {
+        let next=if raw {text.len()} else {text.find_from("&",at) ?? text.len()}
+        decoded.push(text[at..next])
+        if next==text.len() {break}
+        at=append_reference(text,next,mut decoded)
+    }
+    let body=port(decoded)
+    at=0
+    while at<body.len() {
+        let end=body.find_from("\n",at) ?? body.len()
+        let part=body[at..end]
+        if lines.blank && part.trim()=="" {lines.spaces.push(part)}
+        else {
+            if lines.blank && lines.depth>0 {
+                for j in 0..lines.depth {lines.out.push("> ")}
+                lines.out.push(std.text.trim_start_view(part))
+            } else {
+                lines.out.push(lines.spaces)
+                lines.out.push(part)
+            }
+            lines.blank=false
+            lines.spaces=""
+        }
+        if end<body.len() {html_newline(mut lines)}
+        require(lines.out.len()+lines.spaces.len()<=33554432)?
+        at=end+1
+    }
+}
+
+priv fn raw_html_end(s:str,start:u64,tag:str) -> u64 {
+    let i=start
+    while i<s.len() {
+        let at=s.find_from("</",i) ?? s.len()
+        let end=at+2+tag.len()
+        if end>=s.len() {return s.len()}
+        let j=at+2
+        while j<end && html_letter(s.byte(j)) {j=j+1}
+        if j==end && (s.byte(end)<=32 || s.byte(end)==62) && lower(s[at+2..end])==tag {return at}
+        i=at+2
+    }
+    s.len()
+}
+
+priv fn basic_html(text:str) -> str fails {std.Malformed} {
+    let lines=HtmlLines {}
+    let at:u64=0
+    while at<text.len() {
+        let start=text.find_from("<",at) ?? text.len()
+        html_data(text[at..start],false,mut lines)?
+        if start==text.len() {break}
+        if text[start..].starts_with("<!--") {
+            let stop=text.find_from("-->",start+4) ?? text.len()
+            at=stop+3
+            continue
+        }
+        let next=start+1
+        if next==text.len() || !html_letter(text.byte(next)) && text.byte(next)!=47 && text.byte(next)!=33 && text.byte(next)!=63 {
+            html_data("<",true,mut lines)?
+            at=next
+            continue
+        }
+        let end=next
+        let quote:u8=0
+        while end<text.len() {
+            let c=text.byte(end)
+            if quote!=0 {if c==quote {quote=0}}
+            else if c==34 || c==39 {quote=c}
+            else if c==62 {break}
+            end=end+1
+        }
+        if end==text.len() {html_data(text[start..],false,mut lines)?;break}
+        let stop=next
+        if text.byte(stop)==47 {stop=stop+1}
+        while stop<end && text.byte(stop)>32 && text.byte(stop)!=47 {stop=stop+1}
+        let tag=lower(text[next..stop])
+        if tag=="p" || tag=="div" || tag=="br" || tag=="tr" || tag=="h1" ||
+           tag=="h2" || tag=="h3" || tag=="li" || tag=="blockquote" {html_newline(mut lines)}
+        if tag=="blockquote" {
+            if text.byte(end-1)==47 {html_newline(mut lines)}
+            else {lines.depth=lines.depth+1;require(lines.depth<=1024)?}
+        }
+        if tag=="/blockquote" && lines.depth>0 {lines.depth=lines.depth-1;html_newline(mut lines)}
+        at=end+1
+        if (tag=="script" || tag=="style") && text.byte(end-1)!=47 {
+            let end_pos=raw_html_end(text,at,tag)
+            if end_pos<text.len() {html_data(text[at..end_pos],true,mut lines)?}
+            at=end_pos
+        }
+    }
+    lines.out.trim()
+}

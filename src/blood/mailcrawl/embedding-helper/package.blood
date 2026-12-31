@@ -1,0 +1,7 @@
+Package {
+ name: "embedding-helper"
+ version: "0.1.0"
+ ffi: Ffi {}
+ entry: "embedding_helper.main"
+ deps: [Dep { name: "inference-native", source: .Path { path: "../inference-native" }, allow_ffi: true }]
+}

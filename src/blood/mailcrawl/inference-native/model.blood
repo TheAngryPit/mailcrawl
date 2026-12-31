@@ -1,0 +1,167 @@
+namespace inference
+priv fn layer_name(i:u64,suffix:str) -> str fails {std.Malformed} {
+ let b=std.bytes.Bytes.new()
+ b.push_str("language_model.layers.")
+ b.push_u64(i)
+ b.push_byte(46)
+ b.push_str(suffix)
+ b.into_str()?
+}
+pub fn Graph.linear(mut g:Graph,x:u64,key:str) -> u64 needs {MLX} fails {std.Malformed} {
+ let w=g.weight(key)?
+ if g.quantized && MLX.dtype(w)==3 {
+  require(key.ends_with(".weight"))?
+  let base=key[..key.len()-7]
+  let scales=g.weight(std.text.join([base.clone(),".scales"],""))?
+  let biases=g.weight(std.text.join([base.clone(),".biases"],""))?
+  let out=[MLX.empty()]
+  let code=MLX.qmm(mut out,x,w,scales,biases,true,QUANT_GROUP64,QUANT_BITS8,"affine\0",g.stream)
+  let a=g.track(out[0])
+  require(code==0)?
+  a
+ } else {
+  let t=g.transpose(w)?
+  g.mm(x,t)?
+ }
+}
+pub fn Graph.norm(mut g:Graph,x:u64,key:str) -> u64 needs {MLX} fails {std.Malformed} {
+ let w=g.weight(key)?
+ g.rms(x,w)?
+}
+pub fn Graph.bare_norm(mut g:Graph,x:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let out=[MLX.empty()]
+ let code=MLX.rms(mut out,x,0,0.000001,g.stream)
+ let a=g.track(out[0])
+ require(code==0)?
+ g.cast(a,12)?
+}
+pub fn Graph.gelu(mut g:Graph,x:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let xx=g.times(x,x)?
+ let xxx=g.times(xx,x)?
+ let a=g.scalar(0.044715)
+ let b=g.times(xxx,a)?
+ let c=g.plus(x,b)?
+ let d=g.scalar(0.7978845608028654)
+ let e=g.times(c,d)?
+ let f=g.tanh(e)?
+ let one=g.scalar(1.0)
+ let h=g.plus(f,one)?
+ let half=g.scalar(0.5)
+ let z=g.times(x,half)?
+ g.times(z,h)?
+}
+fn Graph.layer(mut g:Graph,x:u64,ple:u64,i:u64,plan:Attention) -> u64 needs {MLX} fails {std.Malformed} {
+ let layer_start=g.arrays.len()
+ let n=plan.width
+ let global=(i%6)==5
+ let dim=if global {512i32} else {256i32}
+ let kv=if global {1i32} else {2i32}
+ let norm=g.norm(x,layer_name(i,"input_layernorm.weight")?)?
+ let q=g.linear(norm,layer_name(i,"self_attn.q_proj.weight")?)?
+ let q=g.reshape(q,[plan.rows,n,4,dim])?
+ let q=g.norm(q,layer_name(i,"self_attn.q_norm.weight")?)?
+ let q=g.permute(q,[0i32,2,1,3])?
+ let q=g.rope(q,dim,global)?
+ let k=g.linear(norm,layer_name(i,"self_attn.k_proj.weight")?)?
+ let k=g.reshape(k,[plan.rows,n,kv,dim])?
+ let k=g.norm(k,layer_name(i,"self_attn.k_norm.weight")?)?
+ let k=g.permute(k,[0i32,2,1,3])?
+ let k=g.rope(k,dim,global)?
+ let v=g.linear(norm,layer_name(i,"self_attn.v_proj.weight")?)?
+ let v=g.reshape(v,[plan.rows,n,kv,dim])?
+ let v=g.bare_norm(v)?
+ let v=g.permute(v,[0i32,2,1,3])?
+ let a=g.attention(q,k,v,if global {plan.global_mask} else {plan.local_mask})?
+ let a=g.permute(a,[0i32,2,1,3])?
+ let a=g.reshape(a,[plan.rows,n,4*dim])?
+ let a=g.linear(a,layer_name(i,"self_attn.o_proj.weight")?)?
+ let a=g.norm(a,layer_name(i,"post_attention_layernorm.weight")?)?
+ let hidden=g.plus(x,a)?
+ g.sweep(layer_start,hidden)?
+ let norm=g.norm(hidden,layer_name(i,"pre_feedforward_layernorm.weight")?)?
+ let gate=g.linear(norm,layer_name(i,"mlp.gate_proj.weight")?)?
+ let gate=g.gelu(gate)?
+ let up=g.linear(norm,layer_name(i,"mlp.up_proj.weight")?)?
+ let val=g.times(gate,up)?
+ let val=g.linear(val,layer_name(i,"mlp.down_proj.weight")?)?
+ let val=g.norm(val,layer_name(i,"post_feedforward_layernorm.weight")?)?
+ let hidden=g.plus(hidden,val)?
+ g.sweep(layer_start,hidden)?
+ let per=g.slice(ple,[0i32,0,i.to_i32(),0],[plan.rows,n,i.to_i32()+1,512],[1i32,1,1,1])?
+ let per=g.reshape(per,[plan.rows,n,512])?
+ let gate=g.linear(hidden,layer_name(i,"ple_block.per_layer_input_gate.weight")?)?
+ let gate=g.gelu(gate)?
+ let val=g.times(gate,per)?
+ let val=g.linear(val,layer_name(i,"ple_block.per_layer_projection.weight")?)?
+ let val=g.norm(val,layer_name(i,"ple_block.post_per_layer_input_norm.weight")?)?
+ let val=g.plus(hidden,val)?
+ let scalar=g.weight(layer_name(i,"layer_scalar")?)?
+ g.times(val,scalar)?
+}
+fn Graph.forward(mut g:Graph,ids:[i32],layout:Layout,lengths:[u64]) -> u64 needs {MLX} fails {std.Malformed} {
+ require(ids.len()==layout.rows*layout.width && lengths.len()==layout.rows && ids.len()>0 && ids.len()<=PADDED_TOKENS)?
+ let token=g.indices(ids,[layout.rows.to_i32(),layout.width.to_i32()])
+ g.forward_tokens(token,layout,lengths)?
+}
+fn Graph.forward_tokens(mut g:Graph,token:u64,layout:Layout,lengths:[u64]) -> u64 needs {MLX} fails {std.Malformed} {
+ let w=g.weight("language_model.embed_tokens.weight")?
+ let hidden=g.embedding(w,token)?
+ let scale=g.scalar(22.625)
+ let scale=g.cast(scale,12)?
+ let hidden=g.times(hidden,scale)?
+ g.forward_hidden(hidden,layout,lengths)?
+}
+fn Graph.forward_hidden(mut g:Graph,hidden:u64,layout:Layout,lengths:[u64]) -> u64 needs {MLX} fails {std.Malformed} {
+ let plan=g.plan_attention(layout,lengths)
+ let n=plan.width
+ let ple=g.linear(hidden,"language_model.ple.per_layer_model_projection.weight")?
+ let scale=g.scalar(0.04419417382415922)
+ let ple=g.times(ple,scale)?
+ let ple=g.reshape(ple,[plan.rows,n,24,512])?
+ let ple=g.norm(ple,"language_model.ple.per_layer_projection_norm.weight")?
+ let start=g.arrays.len()
+ let state=hidden
+ for i in 0..24 {
+  state=g.layer(state,ple,i,plan)?
+  g.sweep(start,state)?
+ }
+ let normalized=g.norm(state,"language_model.norm.weight")?
+ let pooled=g.pool(normalized,layout,lengths)?
+ let projected=g.linear(pooled,"language_model.embedding_projection.weight")?
+ let projected=g.cast(projected,10)?
+ let sq=g.times(projected,projected)?
+ let sum=g.sum(sq,-1,true)?
+ let norm=g.sqrt(sum)?
+ g.divide(projected,norm)?
+}
+
+pub fn Graph.forward_image_mode(mut g:Graph,features:u64,soft:u64,omit_eoi:bool) -> u64 needs {MLX} fails {std.Malformed} {
+ let ids=if omit_eoi {g.ids([2i32,255999,1])} else {g.ids([2i32,255999,258882,1])}
+ let w=g.weight("language_model.embed_tokens.weight")?
+ let h=g.embedding(w,ids)?
+ let scale=g.scalar(22.625)
+ let scale=g.cast(scale,12)?
+ let h=g.times(h,scale)?
+ let before=g.slice(h,[0i32,0,0],[1i32,2,512],[1i32,1,1])?
+ let after=g.slice(h,[0i32,2,0],[1i32,if omit_eoi {3i32} else {4i32},512],[1i32,1,1])?
+ let input=g.concat([before,features,after],1)?
+ let n=soft+if omit_eoi {3u64} else {4u64}
+ let layout=Layout {}.add(n) ?? fail std.Malformed {at:0}
+ g.forward_hidden(input,layout,[n])?
+}
+
+pub fn Graph.embedding(mut g:Graph,w:u64,ids:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let rows=g.take(w,ids,0)?
+ if g.quantized {
+  require(MLX.dtype(w)==3)?
+  let scales=g.weight("language_model.embed_tokens.scales")?
+  let biases=g.weight("language_model.embed_tokens.biases")?
+  let scales=g.take(scales,ids,0)?
+  let biases=g.take(biases,ids,0)?
+  let out=[MLX.empty()]
+  let code=MLX.dequant(mut out,rows,scales,biases,QUANT_GROUP64,QUANT_BITS8,"affine\0",0,QUANT_BF16,g.stream)
+  let a=g.track(out[0])
+  require(code==0)?
+  a
+ } else {rows}
+}

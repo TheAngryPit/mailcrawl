@@ -1,0 +1,11 @@
+namespace mailcrawl
+test "MLX admission refuses unavailable metrics, pressure and budget exhaustion" {
+ assert inference.admits(1,1,1)
+ for level in [0i32,2,4,8] {assert !inference.admits(level,1,1)}
+ assert !inference.admits(1,0,1) && !inference.admits(1,1,0)
+ assert !inference.admits(1,18446744073709551615,1)
+ verify.property(seed: 5823, trials: 512) { mut t =>
+  let x=1+t.bytes(512).len()
+  inference.admits(1,x,inference.BUDGET-x-1) && !inference.admits(1,x,inference.BUDGET-x) && !inference.admits(2,x,1)
+ }
+}

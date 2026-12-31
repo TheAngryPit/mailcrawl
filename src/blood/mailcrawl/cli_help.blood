@@ -1,0 +1,120 @@
+namespace mailcrawl
+
+fn spaces(n:u64) -> str {
+    let buf=std.bytes.Bytes.new()
+    for _ in 0..n {buf.push_byte(32)}
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn wrap_usage(prefix:str,parts:[str]) -> str {
+    let line=prefix.clone()
+    let width=prefix.len()
+    let newline=append_suffix("\n",spaces(width))
+    let used=width
+    for part in parts {
+        if used>width {
+            if used+part.len()+1>78 {
+                line=append_suffix(line,newline)
+                used=width
+            } else {
+                line=append_suffix(line," ")
+                used=used+1
+            }
+        }
+        line=append_suffix(line,part)
+        used=used+part.len()
+    }
+    move line
+}
+
+fn cli_usage(a:Args) -> str {
+    let prefix=std.text.join(["usage: ",cli_path(a)," "],"")
+    let parts=Vec.new<str>()
+    parts.push("[-h]")
+    let required=required_options(a)
+    for key in std.text.split_whitespace(cli_options(a)) {
+        if key=="check" {continue}
+        if key=="list-backups" {parts.push("[--list-backups | --check]");continue}
+        let field=option_label(a,key,true)
+        if contains_word(required,key) {parts.push(move field)}
+        else {parts.push(std.text.join(["[",move field,"]"],""))}
+    }
+    let tail=if commands(a)!="" {append_suffix(choice_list(commands(a))," ...")} else {positional_name(a)}
+    let result=std.text.join([prefix.clone(),std.text.join(parts," ")],"")
+    if result.len()+tail.len()+(if tail=="" {0u64} else {1u64})<=78 {
+        return if tail=="" {move result} else {std.text.join([move result,tail.clone()]," ")}
+    }
+    let wrapped=wrap_usage(prefix,parts)
+    if tail=="" {return move wrapped}
+    std.text.join([move wrapped,"\n",spaces(prefix.len()),move tail],"")
+}
+
+fn command_description(a:Args,name:str) -> str {
+    if a.cmd=="crawlbar" {
+        return match name {
+            "install"=>"register this archive in CrawlBar",
+            "search"=>"search local keywords without inference",
+            "refresh"=>"resume the configured read-only Gmail MCP sync",
+            _=>"",
+        }
+    }
+    if a.cmd!="" {return ""}
+    match name {
+        "crawlbar"=>"connect one local archive to CrawlBar",
+        "metadata"=>"print CrawlBar control metadata without registering",
+        "upgrade"=>"validate and migrate one existing archive",
+        "recover"=>"verify a backup and restore it into a new directory",
+        "sync"=>"add new Gmail messages to an initialized archive via Executor MCP",
+        _=>"",
+    }
+}
+
+fn option_description(a:Args,key:str) -> str {
+    match key {
+        "enable-search"=>"allow local keyword queries from CrawlBar",
+        "enable-sync"=>"enable resume of an existing Gmail MCP sync",
+        "list-backups"=>"list snapshots even if the archive is unavailable",
+        "check"=>"rehearse on a disposable copy",
+        "backup"=>"backup filename listed by upgrade",
+        "since"=>if a.cmd=="sync" {"first sync only, inclusive Unix seconds"} else {""},
+        "until"=>if a.cmd=="sync" {"exclusive Unix seconds, defaults to 20 seconds ago"} else {""},
+        _=>"",
+    }
+}
+
+fn help_line(label:str,detail:str,column:u64) -> str {
+    if detail=="" {return label.clone()}
+    if label.len()+2>column {return std.text.join([label.clone(),"\n",wrap_usage(spaces(column),std.text.split_whitespace(detail))],"")}
+    wrap_usage(append_suffix(label,spaces(column-label.len())),std.text.split_whitespace(detail))
+}
+
+fn cli_help(a:Args) -> str {
+    let opts=std.text.split_whitespace(cli_options(a))
+    let choices=commands(a)
+    let positional=if choices!="" {choice_list(choices)} else {positional_name(a)}
+    let column=14u64
+    for key in opts {
+        let w=option_label(a,key,false).len()+4
+        if w>column {column=w}
+    }
+    if positional.len()+4>column {column=positional.len()+4}
+    if column>24 {column=24}
+    let lines=Vec.new<str>()
+    lines.push(cli_usage(a))
+    if positional!="" {
+        lines.push("")
+        lines.push("positional arguments:")
+        lines.push(append_suffix("  ",positional))
+        for command in std.text.split_whitespace(choices) {
+            let detail=command_description(a,command)
+            if detail!="" {lines.push(help_line(append_suffix("    ",command),detail,column))}
+        }
+    }
+    lines.push("")
+    lines.push("options:")
+    lines.push(help_line("  -h, --help","show this help message and exit",column))
+    for key in opts {
+        lines.push(help_line(append_suffix("  ",option_label(a,key,false)),option_description(a,key),column))
+    }
+    std.text.join(lines,"\n")
+}

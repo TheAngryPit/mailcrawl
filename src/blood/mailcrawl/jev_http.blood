@@ -1,0 +1,71 @@
+namespace mailcrawl
+
+const JEV_QUESTIONS:str="{\"asks-reply\":{\"type\":\"noul\",\"instructions\":\"Does this message ask the recipient to reply?\",\"criteria\":{\"true\":\"The recipient is asked to answer.\",\"false\":\"No reply is requested.\"}},\"asks-deadline\":{\"type\":\"noul\",\"instructions\":\"Does this message ask for an action with a stated deadline?\",\"criteria\":{\"true\":\"An action and a deadline are both stated.\",\"false\":\"No deadline is stated.\"}},\"is-receipt\":{\"type\":\"noul\",\"instructions\":\"Is this message a receipt or an invoice?\",\"criteria\":{\"true\":\"It is a receipt or an invoice.\",\"false\":\"It is not a receipt or an invoice.\"}},\"is-bulk\":{\"type\":\"noul\",\"instructions\":\"Is this bulk or marketing mail?\",\"criteria\":{\"true\":\"It is bulk or marketing mail.\",\"false\":\"It is not bulk or marketing mail.\"}},\"category\":{\"type\":\"choice\",\"instructions\":\"Which category key fits this message?\",\"criteria\":{\"CATEGORY_PERSONAL\":\"Mail from a person to the recipient.\",\"CATEGORY_SOCIAL\":\"A social network notification.\",\"CATEGORY_PROMOTIONS\":\"Marketing or a promotion.\",\"CATEGORY_UPDATES\":\"A receipt, a bill, or an automated update.\",\"CATEGORY_FORUMS\":\"A list or a forum.\",\"other\":\"None of the category keys fit.\"}},\"urgency\":{\"type\":\"score\",\"instructions\":\"How urgent is this message for the recipient?\",\"criteria\":[\"none\",\"low\",\"high\"]}}"
+struct JevHttp {port:u64, token:str}
+enum JevHttpResult { Answers {document:std.json.Value}, Review }
+struct JevHttpRaw {status:u16,raw:str,delay:u64}
+fn jev_http_send(cfg:JevHttp,state:str) -> JevHttpRaw needs {http.Client} fails {Failure} {
+ if cfg.port<1025 || cfg.port>65535 || cfg.token!="synthetic-test-token" {fail invalid("Jev lab client requires a synthetic credential and loopback port")}
+ if state.len()>1048576 {fail invalid("Jev context exceeds byte budget")}
+ let url=std.text.join(["http://127.0.0.1:",std.text.show(cfg.port),"/v1/systemone"],"")
+ let payload=std.text.join(["{\"model\":",std.json.encode(JEV_MODEL),",\"state\":",std.json.encode(state),",\"questions\":",JEV_QUESTIONS,"}"],"")
+ if payload.len()>2097152 {fail invalid("Jev request exceeds byte budget")}
+ let req=http.ClientRequest.post(url).with_json_body(payload)
+ req.timeout=http.ClientTimeout {connect_ms:30000,headers_ms:30000,total_ms:30000,idle_ms:30000}
+ req.max_response_bytes=2097152
+ try {req.headers.set("Authorization","Bearer synthetic-test-token")?;req.headers.set("Content-Type","application/json")?} catch {_=>fail invalid("Jev request headers are invalid")}
+ let opened=try {http.Client.open(req)?} catch {_=>fail invalid("Jev request failed")}
+ let (status,headers,body)=http.OpenedResponse.into_parts(move opened)
+ defer http.Client.close_body_quiet(move body)
+ let out=std.bytes.Bytes.new()
+ loop {
+  let remain=2097152-out.len()
+  let part=try {http.Client.read_body(mut body,if remain<65536 {remain+1} else {65536})?} catch {_=>fail invalid("Jev response could not be read")}
+  if part.data.len()>remain {fail invalid("Jev response exceeds byte budget")}
+  out.push_bytes(part.data)
+  if part.done {break}
+  if part.data.len()==0 {fail invalid("Jev response ended unexpectedly")}
+ }
+ let raw=try {out.to_str()?} catch {_=>fail invalid("Jev response is not UTF-8")}
+ let delay=std.num.parse_u64((headers.get("Retry-After") ?? "").trim()) ?? 0
+ JevHttpRaw {status,raw:raw.clone(),delay:if delay>60 {60} else {delay}}
+}
+fn jev_http(cfg:JevHttp,state:str) -> JevHttpResult needs {http.Client,std.sys.Clock} fails {Failure} {
+ if state.len()>1048576 {return .Review}
+ let response=jev_http_send(cfg,state)?
+ if response.raw.contains("max_tokens_exceeded") {return .Review}
+ if response.status==429 {
+  std.sys.Clock.sleep(std.time.Duration {ns:(response.delay * 1000000000).to_i64()})
+  response=jev_http_send(cfg,state)?
+ }
+ if response.raw.contains("max_tokens_exceeded") || response.status==429 {return .Review}
+ if response.status<200 || response.status>=300 {fail invalid("Jev request failed")}
+ let doc=try {std.json.Value.parse(response.raw)?} catch {_=>fail invalid("Jev response is not valid JSON")}
+ let _=jev_response(doc)?
+ .Answers {document:move doc}
+}
+struct JevProduced {battery:JevBattery,left:bool}
+fn jev_store_document(mut db:Connection,pk:str,doc:std.json.Value) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+ let encoded=std.json.encode(doc)
+ let own=SQLite.autocommit(db.db)!=0
+ if own {exec(mut db,"BEGIN IMMEDIATE",[])?}
+ errdefer {if own {rollback(mut db)}}
+ for key in ["asks-reply","asks-deadline","is-receipt","is-bulk","category","urgency"] {
+  let value=sql(mut db,"SELECT value FROM json_each(?1,'$.answers') WHERE key=?2",[encoded.clone(),key.clone()])?
+  let kind=if key=="category" {"choice"} else if key=="urgency" {"score"} else {"noul"}
+  exec(mut db,"INSERT INTO jev_answers VALUES(cast(?1 AS integer),?2,?3,?4,?5,?6)",[pk.clone(),key.clone(),JEV_BATTERY,JEV_MODEL,kind,value])?
+ }
+ if own {exec(mut db,"COMMIT",[])?}
+}
+fn jev_produce_http(mut db:Connection,pk:str,cfg:JevHttp) -> JevProduced needs {SQLite,std.Unsafe,http.Client,std.sys.Clock} fails {SqlError,std.Malformed,Failure} {
+ let keep=derived_unexpired(mut db,pk.clone())?
+ if keep {if jev_cache(mut db,pk.clone())? is .Some(saved) {return JevProduced {battery:saved,left:true}}}
+ let state=jev_context(mut db,pk.clone())? ?? return JevProduced {battery:jev_review(),left:false}
+ let result=jev_http(cfg,state)?
+ if result is .Answers {document} {
+  let battery=jev_response(document)?
+  if keep && derived_unexpired(mut db,pk.clone())? {jev_store_document(mut db,pk.clone(),document)?}
+  return JevProduced {battery,left:true}
+ }
+ JevProduced {battery:jev_review(),left:true}
+}

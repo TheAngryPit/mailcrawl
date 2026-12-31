@@ -1,0 +1,85 @@
+namespace mailcrawl
+
+fn call_bar(a:Args,argv:[str]) -> str needs {std.sys.Process,std.sys.Fs,std.os.Libc} fails {Failure} {
+    let message="CrawlBar command failed. Check crawlbar --version and crawlbar config validate"
+    let output=run_external(a,"crawlbar",argv,20) ?? fail invalid(message)
+    if !successful(output) {fail invalid(message)}
+    output.stdout.trim().clone()
+}
+
+fn default_registration() -> str {
+    "{\"id\":\"mailcrawl\",\"enabled\":true,\"show_in_menu_bar\":true,\"auto_refresh_enabled\":false,\"share_enabled\":false,\"share_after_refresh\":false,\"preferred_refresh_action\":\"refresh\",\"preferred_share_action\":\"publish\",\"preferred_update_action\":\"update\"}"
+}
+
+fn registrations(apps:std.json.Value) -> Vec<std.json.Value> fails {Failure} {
+    let .List {items}=apps else {fail invalid("could not safely register the CrawlBar manifest")}
+    let found=Vec.new<std.json.Value>()
+    for i in 0..items.len() {
+        let row=items.get(i)
+        if json_text(row,"id")=="" {fail invalid("could not safely register the CrawlBar manifest")}
+        if json_text(row,"id")=="mailcrawl" {found.push(row.clone())}
+    }
+    move found
+}
+
+fn verify_registration(config:std.json.Value,apps:std.json.Value,dir:str) fails {Failure,std.Malformed} {
+    let locations=json_part(config,"manifest_directories")
+    if !locations.is_null() && locations.len()>0 {
+        let .List {items}=locations else {fail invalid("CrawlBar does not scan the default manifest directory")}
+        let scans=false
+        for i in 0..items.len() {
+            let item=items.get(i).as_str() ?? ""
+            if item=="~/.crawlbar/apps" || item==dir {scans=true}
+        }
+        if !scans {fail invalid("CrawlBar does not scan the default manifest directory")}
+    }
+    let existing=registrations(json_part(config,"apps"))?
+    let known=registrations(apps)?
+    let builtin=known.len()==1 && (json_part(known[0],"built_in").as_bool() ?? false)
+    let empty=existing.len()==1 && sorted_json(std.json.encode(existing[0]))?==sorted_json(default_registration())?
+    if !existing.is_empty() && !(builtin && empty) {fail invalid("MailCrawl already has a CrawlBar configuration")}
+    if !known.is_empty() && !builtin {fail invalid("CrawlBar already knows a MailCrawl installation")}
+}
+
+fn remove_manifest(target:str,opened:std.sys.Stat) needs {std.sys.Fs} {
+    let meta=std.sys.Fs.lstat(target) ?? return
+    if meta.file_id()==opened.file_id() && meta.len==opened.len && meta.modified==opened.modified {unlink_owned(target)}
+}
+
+fn register_control(a:Args,manifest:str) -> str needs {std.sys.Process,Publish,std.sys.Fs,std.os.Libc} fails {Failure,std.sys.IoError,std.Malformed} {
+    let root=join_path(a.user_home,".crawlbar")
+    let dir=join_path(root,"apps")
+    let target=join_path(dir,"mailcrawl.json")
+    let lab=lab_root(a.home)?
+    let binary=std.sys.Process.self_path()?
+    if !binary.ends_with("/mailcrawl") || lab_root(binary)?!=lab {fail invalid("run the installed mailcrawl command to register it")}
+    if lab_root(a.user_home)?!=lab {fail invalid("CrawlBar and MailCrawl must use the same local home")}
+    for path in [root.clone(),dir.clone(),target.clone()] {
+        if (try std.os.lstat(path)) is .Ok(st) {
+            if path==target || std.sys.stat_meta(st).kind!=.Dir {fail invalid("refusing to replace an existing CrawlBar manifest or follow a symlink")}
+        }
+    }
+    let reported=call_bar(a,["config","path"])?
+    let config=join_path(root,"config.json")
+    let alias=reported.starts_with("/tmp/") && append_suffix("/private",reported)==config && std.sys.Fs.resolve("/tmp")?=="/private/tmp"
+    if reported!=config && !alias {fail invalid("CrawlBar and MailCrawl must use the same local home")}
+    if (try std.os.lstat(config)) is .Ok(st) {
+        if std.sys.stat_meta(st).kind!=.File {fail invalid("CrawlBar and MailCrawl must use the same local home")}
+    }
+    let state=if std.sys.Fs.exists(config)? {json_value(read_local_text(config,4194304)?)?} else {json_value("{\"apps\":[]}")?}
+    let known=json_value(call_bar(a,["apps","--json"])?)?
+    verify_registration(state,known,dir)?
+    create_parents(dir)?
+    let tmp=staging_name(target)
+    let file=create_private(tmp)?
+    defer std.sys.Fs.close_quiet(move file)
+    errdefer unlink_owned(tmp)
+    std.sys.Fs.write_all(file,manifest)?
+    std.sys.Fs.sync(file,.Ordered)?
+    let opened=std.sys.Fs.stat_fd(file)?
+    publish(tmp,target)?
+    errdefer remove_manifest(target,opened)
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    let _=call_bar(a,["dev","register","--app","mailcrawl","--binary",binary.clone(),"--json"])?
+    std.text.join(["{\"ok\":true,\"manifest\":",std.json.encode(target),",\"capabilities\":",std.json.encode(actions_enabled(a)),"}"],"")
+}

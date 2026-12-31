@@ -1,0 +1,144 @@
+namespace mailcrawl
+
+fn join_path(dir:str,leaf:str) -> str {std.text.join([dir.clone(),leaf.clone()],"/")}
+fn append_suffix(name:str,suffix:str) -> str {std.text.join([name.clone(),suffix.clone()],"")}
+fn account_path(home:str,alias:str) -> str {join_path(home,append_suffix(alias,".db"))}
+
+fn private_hash(path:str) -> str needs {std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed} {
+    let source=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move source)
+    let before=private_item(path,.File)?
+    require(std.sys.Fs.stat_fd(source)?==before)?
+    let hash=std.crypto.Sha256.new()
+    let buf=std.bytes.Bytes.with_capacity(262144)
+    let n:u64=0
+    while true {
+        buf.clear()
+        if std.sys.Fs.read_some(source,mut buf)?==0 {break}
+        hash.update(buf.view_of())
+        n=n+buf.len()
+        require(n<=before.len)?
+    }
+    require(n==before.len && std.sys.Fs.stat_fd(source)?==before)?
+    std.enc.hex_32(hash.finish())
+}
+
+fn selected_version(mut db:Connection,alias:str) -> u64 needs {SQLite,std.Unsafe} fails {SqlError,Failure} {
+    let version=std.num.parse_u64(sql(mut db,"PRAGMA user_version",[])?) ?? 0
+    if version==0 || version>18 {fail unsupported()}
+    if alias=="" || archive_identity(mut db)?!=alias {fail invalid("archive does not match the selected account")}
+    version
+}
+
+fn verify_shape(mut db:Connection) needs {SQLite,std.Unsafe} fails {SqlError,Failure} {
+    let version=std.num.parse_u64(sql(mut db,"PRAGMA user_version",[])?) ?? 0
+    if version>=11 && sql(mut db,columns_check(),[])?!="1" {fail damaged("archive is missing required tables or columns")}
+    if sql(mut db,"PRAGMA quick_check",[])?!="ok" {fail damaged("archive integrity check failed")}
+    if sql(mut db,"SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",[])?!="0" {fail damaged("archive reference check failed")}
+}
+
+fn copy_database(mut source:Connection,mut dest:Connection) needs {SQLite,std.Unsafe} fails {SqlError,Failure} {
+    let job=SQLite.backup_init(dest.db,"main\0",source.db,"main\0")
+    if job==0 {fail SqlError {code:SQLite.error_code(dest.db)}}
+    let code:i32=0
+    while code==0 {code=SQLite.backup_step(job,512)}
+    let end=SQLite.backup_finish(job)
+    if code!=101 {fail SqlError {code}}
+    ok(end)?
+    if sql(mut dest,"PRAGMA journal_mode=DELETE",[])?!="delete" {fail damaged("could not secure the archive backup")}
+    verify_shape(mut dest)?
+}
+
+fn remove_stage(path:str) needs {std.sys.Fs} {
+    for s in ["-wal","-shm","-journal",""] {unlink_owned(append_suffix(path,s))}
+}
+
+fn snapshot(mut reader:Connection,path:str) needs {SQLite,std.Unsafe,std.sys.Fs} fails {SqlError,std.sys.IoError,Failure} {
+    let fd=create_private(path)?
+    errdefer remove_stage(path)
+    std.sys.Fs.close(move fd)?
+    let dest=connect(path,false,5000)?
+    defer close(move dest)
+    options(mut dest,true)?
+    copy_database(mut reader,mut dest)?
+}
+
+struct Backup {version:str,digest:str}
+
+fn parse_backup(alias:str,name:str) -> Option<Backup> {
+    let parts=std.text.split(name,".")
+    if parts.len()!=4 || parts[0]!=alias || !parts[1].starts_with("v") || parts[1].len()<2 || parts[3]!="sqlite" {return .None}
+    let version=parts[1][1..]
+    for i in 0..version.len() {
+        let c=version.byte(i)
+        if c<48 || c>57 {return .None}
+    }
+    let h=parts[2]
+    if h.len()!=64 || lower(h)!=h {return .None}
+    for i in 0..h.len() {if !hex_digit(h.byte(i)) {return .None}}
+    .Some(Backup {version:version.clone(),digest:h.clone()})
+}
+fn backup_names(home:str,alias:str) -> Vec<str> needs {std.sys.Fs,std.os.Libc} fails {std.Malformed,std.sys.IoError,Failure} {
+    let dir=join_path(home,".mailcrawl-backups")
+    let names=Vec.new<str>()
+    if std.sys.Fs.exists(dir)? {
+        try {private_dir(dir)?} catch {std.Malformed {..}=>fail damaged("a private backup directory is required"),_=>?}
+        for item in std.sys.Fs.list(dir)? {
+            if item.kind==.File && parse_backup(alias,item.name) is .Some(_) {
+                let _=private_item(join_path(dir,item.name),.File)?
+                names.push(item.name.clone())
+            }
+        }
+        std.sort.sort_by_key(mut names) {s=>s.clone()}
+    }
+    move names
+}
+
+fn backup_file(path:str,home:str,alias:str,version:u64) -> str needs {Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,std.Malformed,std.sys.IoError,Failure} {
+    let dir=join_path(home,".mailcrawl-backups")
+    if !std.sys.Fs.exists(dir)? {std.sys.Fs.create_dir_mode(dir,448)?}
+    try {private_dir(dir)?} catch {std.Malformed {..}=>fail damaged("a private backup directory is required"),_=>?}
+    let tmp=staging_name(join_path(dir,"snapshot"))
+    let reader=open_database(path,1,5000)?
+    defer close(move reader)
+    options(mut reader,false)?
+    snapshot(mut reader,tmp)?
+    defer remove_stage(tmp)
+    let digest=private_hash(tmp)?
+    let name=std.text.join([alias.clone(),".v",dec(version),".",digest.clone(),".sqlite"],"")
+    let target=join_path(dir,name)
+    if std.sys.Fs.exists(target)? {
+        if private_hash(target)?!=digest {fail damaged("existing backup does not match its checksum")}
+    } else {
+        publish(tmp,target)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    }
+    target.clone()
+}
+
+fn compare_rows(mut old:Connection,mut db:Connection,statement:str) needs {SQLite,std.Unsafe} fails {SqlError,Failure} {
+    let a=mailcrawl.rows.open(old,statement)?
+    defer mailcrawl.rows.Cursor.close(move a)
+    let b=mailcrawl.rows.open(db,statement)?
+    defer mailcrawl.rows.Cursor.close(move b)
+    while true {
+        let x=try a.next()
+        let y=try b.next()
+        if x is .Ok(false) && y is .Ok(false) {break}
+        if !(x is .Ok(true)) || !(y is .Ok(true)) || a.text(0)?!=b.text(0)? {
+            fail damaged("migration changed archive identities or checkpoints")
+        }
+    }
+}
+
+fn compare_archive(mut old:Connection,mut db:Connection,version:u64) needs {SQLite,std.Unsafe} fails {SqlError,Failure} {
+    compare_rows(mut old,mut db,"SELECT json_array(account_id,alias,email_hash,gog_account_hash,created_at) FROM accounts ORDER BY account_id")?
+    compare_rows(mut old,mut db,"SELECT json_array(thread_pk,account_id,gmail_thread_id) FROM threads ORDER BY thread_pk")?
+    let columns="msg_pk,account_id,gmail_message_id,thread_pk,raw_sha256"
+    if version>=12 {columns=append_suffix(columns,",door")}
+    if version>=13 {columns=append_suffix(columns,",archive_key")}
+    if version>=17 {columns=append_suffix(columns,",raw_form")}
+    compare_rows(mut old,mut db,std.text.join(["SELECT json_array(",columns.clone(),") FROM messages ORDER BY msg_pk"],""))?
+    let keep=if version<10 {" WHERE stream NOT IN ('takeout_sent','owner_flag','takeout_label_map')"} else {""}
+    compare_rows(mut old,mut db,std.text.join(["SELECT json_array(account_id,stream,value,updated_at) FROM cursors",keep," ORDER BY account_id,stream"],""))?
+}

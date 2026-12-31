@@ -1,0 +1,226 @@
+namespace mailcrawl
+
+fn fixture(id:str,body:str) -> str {
+    std.text.join(["From ",id.clone(),"@xxx Sat Jan  1 00:00:00 2022\nX-GM-MSGID: ",id.clone(),
+        "\nX-GM-THRID: ",id.clone(),"\nX-Gmail-Labels: Inbox\nFrom: sender@example.com\nTo: owner@example.com\nDate: Sat, 1 Jan 2022 00:00:00 +0000\nMessage-ID: <",id.clone(),"@example.com>\nSubject: Projeto\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=sample\n\n--sample\nContent-Type: text/plain; charset=UTF-8\n\nBicicleta\n\n--sample\nContent-Type: text/plain; charset=UTF-8\nContent-Disposition: attachment; filename=demo.txt\n\n",body.clone(),"\n--sample--\n\n"],"")
+}
+
+fn write_sample(path:str,content:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd=create_private(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,content)?
+}
+
+test "failed incremental import preserves earlier attachment, search and cursor" {
+    provide { Unicode,Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc } {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let home=dir.join("archive")?
+        let path=dir.join("demo.mbox")?
+        std.sys.Fs.create_dir_mode(home,448)?
+        create_archive(home,"personal","owner@example.com")?
+        let db=connect(account_path(home,"personal"),false,0)?
+        defer close(move db)
+        options(mut db,true)?
+        let first=fixture("101","jardim")
+        write_sample(path,first)?
+        let r=run(mut db,path,1,"",home,true)?
+        assert r.added==1
+        let again=run(mut db,path,1,"",home,true)?
+        assert again.added==0 && again.parsed==0 && again.verified==first.len()
+        let files=dir.join("archive/attachments")?
+        let saved=std.sys.Fs.list(files)?
+        assert saved.len()==1
+        let fd=std.sys.Fs.open(path,.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,fixture("102","jardim"))?
+        std.sys.Fs.write_all(fd,fixture("103","futebol"))?
+        std.sys.Fs.write_all(fd,fixture("103","conflito"))?
+        batch(mut db,"CREATE TEMP TRIGGER fail_incremental BEFORE INSERT ON import_runs BEGIN SELECT raise(ABORT,'simulated failure'); END;")?
+        let refused=try {let _=run(mut db,path,1,"",home,true)?;false} catch {SqlError {code} => code%256==19,_=>?}
+        assert refused
+        assert SQLite.autocommit(db.db)==1
+        assert sql(mut db,"SELECT count(*) FROM messages",[])?=="1"
+        assert sql(mut db,"SELECT digest FROM p4_checkpoint",[])?==r.digest
+        assert sql(mut db,"SELECT count(*) FROM msg_fts WHERE msg_fts MATCH 'jardim'",[])?=="1"
+        assert sql(mut db,"SELECT count(*) FROM msg_fts WHERE msg_fts MATCH 'futebol'",[])?=="0"
+        assert std.sys.Fs.list(files)?.len()==1
+        assert std.sys.Fs.list(files)?[0].name==saved[0].name
+        assert sql(mut db,"PRAGMA integrity_check",[])?=="ok"
+        exec(mut db,"DROP TRIGGER fail_incremental",[])?
+        let retry=run(mut db,path,1,"",home,true)?
+        assert retry.added==2 && retry.counts.n_error==1
+        assert sql(mut db,"SELECT count(*) FROM msg_fts WHERE msg_fts MATCH 'futebol'",[])?=="1"
+        assert std.sys.Fs.list(files)?.len()==2
+    }
+}
+
+fn disk_full(home:str,gate:std.sync.Atomic<u64>) -> u64 needs {ThreadId,Publish,SQLite,std.Unsafe,std.sys.Fs,std.sys.Clock,std.os.Libc} fails {SqlError,std.sys.IoError,std.Malformed} {
+    let db=connect(account_path(home,"personal"),false,0)?
+    defer close(move db)
+    let guard=import_guard(home)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let store=Store {home:home.clone(),export:true}
+    let _=save_blob(mut store,"attachments",std.enc.hex_32(std.crypto.sha256("pending")),"pending")?
+    exec(mut db,"CREATE TABLE reserve(data BLOB)",[])?
+    let pages=sql(mut db,"PRAGMA page_count",[])?
+    require(sql(mut db,std.text.join(["PRAGMA max_page_count=",pages.clone()],""),[])?==pages)?
+    exec(mut db,"BEGIN IMMEDIATE",[])?
+    let rc=try {exec(mut db,"INSERT INTO reserve VALUES(zeroblob(1048576))",[])?;0} catch {SqlError {code} => code}
+    require(rc==13 && SQLite.autocommit(db.db)==1)?
+    gate.store(1,.Release)
+    await_phase(gate,2)?
+    cleanup(store)
+    ThreadId.current()
+}
+
+fn retry_during_cleanup(home:str,path:str,gate:std.sync.Atomic<u64>) -> u64 needs {std.sys.Process,Unicode,ThreadId,Publish,SQLite,std.Unsafe,std.sys.Fs,std.sys.Clock,std.os.Libc} fails {SqlError,std.sys.IoError,std.Malformed,std.Overflow} {
+    await_phase(gate,1)?
+    let db=connect(account_path(home,"personal"),false,0)?
+    defer close(move db)
+    options(mut db,true)?
+    exec(mut db,"BEGIN IMMEDIATE",[])?
+    exec(mut db,"ROLLBACK",[])?
+    let busy=try {let _=run(mut db,path,1,"",home,true)?;false} catch {std.sys.IoError {kind:.WouldBlock,..}=>true,_=>?}
+    require(busy && SQLite.autocommit(db.db)==1)?
+    gate.store(2,.Release)
+    ThreadId.current()
+}
+
+test "SQLITE_FULL releases SQLite but import lock protects pending cleanup" {
+    provide {Unicode,ThreadId,Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc,std.tasks.PoolTasks} {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let home=dir.join("archive")?
+        let path=dir.join("example.mbox")?
+        std.sys.Fs.create_dir_mode(home,448)?
+        create_archive(home,"personal","owner@example.com")?
+        write_sample(path,fixture("102","pending"))?
+        let gate=std.sync.Atomic.new<u64>(0)
+        let (a,b)=all {disk_full(home,gate)?,retry_during_cleanup(home,path,gate)?}
+        assert a!=b
+        let db=connect(account_path(home,"personal"),false,0)?
+        defer close(move db)
+        options(mut db,true)?
+        let files=dir.join("archive/attachments")?
+        assert std.sys.Fs.list(files)?.is_empty()
+        assert run(mut db,path,1,"",home,true)?.added==1
+        let digest=sql(mut db,"SELECT file_sha256 FROM attachments",[])?
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(std.text.join([files.clone(),digest.clone()],"/"),256)?
+        assert digest==std.enc.hex_32(std.crypto.sha256(bytes))
+        assert sql(mut db,"PRAGMA integrity_check",[])?=="ok"
+    }
+}
+
+test "no replacement during publication and no symlink or hard link archive input" {
+    provide {Publish,std.sys.Host,std.os.Libc} {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path=dir.join("kept")?
+        let tmp=staging_name(path)
+        write_sample(path,"kept")?
+        write_sample(tmp,"new")?
+        let refused=try {publish(tmp,path)?;false} catch {std.Malformed {..}=>true}
+        assert refused
+        assert std.sys.Fs.read_text(path)?=="kept"
+        assert std.sys.Fs.read_text(tmp)?=="new"
+        let sym=dir.join("link")?
+        std.sys.Fs.symlink(path,sym)?
+        assert try {let _=private_item(sym,.File)?;false} catch {std.Malformed {..}=>true}
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path),std.path.OsPath.from_str(dir.join("hard")?))?
+        assert try {let _=private_item(path,.File)?;false} catch {std.Malformed {..}=>true}
+    }
+}
+
+test "CLI requires an explicit synthetic archive and rejects unsupported options" {
+    let a=arguments(["--home","/lab","--json","--account","personal","threads","--changed-since","42"])?
+    assert a.limit=="500" && a.changed=="42"
+    let rejected=try {let _=arguments(["--home","/lab","--json","--account","personal","search","Olá","--unknown"])?;false} catch {ArgumentError {..}=>true,_=>?}
+    assert rejected
+    let missing=try {let _=arguments(["--account","personal","--json","stats"])?;false} catch {std.Malformed {..}=>true,_=>?}
+    assert missing
+}
+
+fn run(mut db:Connection,path:str,max_mib:u64,previous:str,home:str,export:bool) -> Report needs {std.sys.Process,Unicode,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,std.sys.IoError,std.Malformed,std.Overflow} {
+    let intake=empty_intake()?
+    ingest_mbox(mut db,move intake,path,max_mib,previous,home,export)?
+}
+test "a rejected text attachment publishes no earlier image and does not lose the following record" {
+    provide {Unicode,Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc} {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let home=dir.join("archive")?
+        let path=dir.join("demo.mbox")?
+        std.sys.Fs.create_dir_mode(home,448)?
+        create_archive(home,"personal","owner@example.com")?
+        let db=connect(account_path(home,"personal"),false,0)?
+        defer close(move db)
+        options(mut db,true)?
+        let part="--sample\nContent-Type: image/png\nContent-Disposition: attachment; filename=demo.png\n\nimage\n--sample\nContent-Type: text/plain"
+        let block="a"
+        for i in 0..15 {block=append_suffix(block,block)}
+        let text=""
+        for i in 0..65 {text.push(block);text.push("\n")}
+        let first=fixture("101",text).replace("--sample\nContent-Type: text/plain; charset=UTF-8\nContent-Disposition",append_suffix(part,"; charset=UTF-8\nContent-Disposition"))
+        write_sample(path,append_suffix(first,fixture("102","jardim")))?
+        let result=run(mut db,path,64,"",home,false)?
+        assert result.added==1 && result.counts.n_refused==1
+        assert sql(mut db,"SELECT count(*) FROM attachments",[])?=="1"
+        assert sql(mut db,"SELECT count(*) FROM msg_fts WHERE msg_fts MATCH 'jardim'",[])?=="1"
+        assert !std.sys.Fs.exists(dir.join("archive/images")?)?
+    }
+}
+test "verified prefixes keep the extraction charge when a record is appended" {
+    provide {Unicode,Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc} {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let home=dir.join("archive")?
+        let path=dir.join("demo.mbox")?
+        std.sys.Fs.create_dir_mode(home,448)?
+        create_archive(home,"personal","owner@example.com")?
+        let db=connect(account_path(home,"personal"),false,0)?
+        defer close(move db)
+        options(mut db,true)?
+        let block="a"
+        for i in 0..16 {block=append_suffix(block,block)}
+        block.push("large")
+        let first=fixture("111",block)
+        write_sample(path,first)?
+        let initial=run(mut db,path,1,"",home,false)?
+        assert initial.added==1
+        let again=run(mut db,path,1,"",home,false)?
+        assert again.parsed==0
+        let fd=std.sys.Fs.open(path,.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,fixture("222",block))?
+        let failed=try {let _=run(mut db,path,1,"",home,false)?;false} catch {std.Malformed {..}=>true,_=>?}
+        assert failed
+        assert sql(mut db,"SELECT count(*) FROM messages",[])?=="1"
+        assert sql(mut db,"SELECT digest FROM p4_checkpoint",[])?==initial.digest
+        let retry=run(mut db,path,2,"",home,false)?
+        assert retry.added==1 && retry.parsed==2
+    }
+}
+test "appended bytes without an mbox separator belong to the previous message" {
+    provide {Unicode,Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc} {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let home=dir.join("archive")?
+        let path=dir.join("demo.mbox")?
+        std.sys.Fs.create_dir_mode(home,448)?
+        create_archive(home,"personal","owner@example.com")?
+        let db=connect(account_path(home,"personal"),false,0)?
+        defer close(move db)
+        options(mut db,true)?
+        write_sample(path,fixture("111","first"))?
+        let initial=run(mut db,path,1,"",home,false)?
+        assert initial.added==1
+        let fd=std.sys.Fs.open(path,.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,"more text\n\n")?
+        std.sys.Fs.write_all(fd,fixture("222","second"))?
+        let result=run(mut db,path,1,"",home,false)?
+        assert result.verified==0 && result.parsed==2
+        assert result.counts.n_error==1 && result.added==1
+    }
+}

@@ -1,0 +1,168 @@
+namespace mailcrawl
+
+fn review_hidden(c:u32) -> bool needs {Unicode} {
+    let category=Unicode.kind(c.to_i32())
+    category==15 || category==16 ||
+    c==173 ||
+    c==847 ||
+    c==1564 ||
+    c>=4447 && c<=4448 ||
+    c>=6068 && c<=6069 ||
+    c>=6155 && c<=6159 ||
+    c>=8203 && c<=8207 ||
+    c>=8234 && c<=8238 ||
+    c>=8288 && c<=8303 ||
+    c==12644 ||
+    c>=65024 && c<=65039 ||
+    c==65279 ||
+    c==65440 ||
+    c>=65520 && c<=65528 ||
+    c>=113824 && c<=113827 ||
+    c>=119155 && c<=119162 ||
+    c>=917504 && c<=921599
+}
+fn review_visible(text:str) -> str needs {Unicode} fails {std.Malformed} {
+    let at=0u64
+    let out=std.bytes.Bytes.new()
+    while at<text.len() {
+        let c=std.text.decode_char(text,at)
+        if !review_hidden(c.c) {out.push_str(text[at..at+c.len])}
+        at=at+c.len
+    }
+    out.to_str()?
+}
+
+fn review_handle(scanner:TimeScanner,header:str) -> str needs {Unicode} fails {std.Malformed} {
+    let addr=first_address(scanner.address,review_visible(header)?)
+    if addr.name!="" {
+        let name=std.text.join(std.text.split_whitespace(addr.name)," ")
+        if name!="" && !name.contains("@") {return text_prefix(name,80)}
+    }
+    let end=addr.email.find("@") ?? return ""
+    let i=0u64
+    while i<end {
+        let cp=std.text.decode_char(addr.email,i)
+        if Unicode.alphanumeric(cp.c.to_i32())==0 && !"._+-".contains(addr.email[i..i+cp.len]) {return ""}
+        i=i+cp.len
+    }
+    text_prefix(addr.email[..end].clone(),80)
+}
+
+struct ReviewText {
+    body:std.bytes.Bytes,excerpt:std.bytes.Bytes,
+    participants:Vec<str>=[],subject:str="",scan:TimeScan=TimeScan {}
+}
+
+fn add_review_part(mut text:ReviewText,body:str,closure:bool) needs {Unicode} fails {std.Malformed} {
+    if body=="" || text.body.len()>=1048576 {return}
+    if text.body.len()>0 {
+        if text.body.len()==1048575 {return}
+        text.body.push_byte(10)
+        if closure {text.excerpt.push_byte(10)}
+    }
+    let room=1048576-text.body.len()
+    let stop=if room<body.len() {room} else {body.len()}
+    while stop>0 && stop<body.len() && body.byte(stop)>=128 && body.byte(stop)<192 {stop=stop-1}
+    text.body.push_str(body[..stop])
+    if closure {text.excerpt.push_str(review_visible(body[..stop])?)}
+}
+
+fn observe_review(mut text:ReviewText,scanner:TimeScanner,q:mailcrawl.rows.Cached,now:i64,closure:bool)
+    needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed} {
+    let stamp=q.text(1)?
+    let at:Option<i64>=if stamp=="" {.None} else {.Some(std.num.parse_i64(stamp) ?? fail SqlError {code:20})}
+    let sender=q.text(3)?
+    let subject=if closure || text.scan.remaining>0 {q.text(5)?} else {""}
+    let body=if text.body.len()<1048576 || text.scan.remaining>0 {q.text(6)?} else {""}
+    observe_time(mut text.scan,scanner,now,at,q.text(2)?=="1",sender,q.text(4)?=="1",subject,body)
+    add_review_part(mut text,body,closure)?
+    if closure {
+        if subject!="" {text.subject=subject.clone()}
+        if text.participants.len()<12 {
+            let name=review_handle(scanner,sender)?
+            if name=="" {return}
+            for old in text.participants {if old==name {return}}
+            text.participants.push(name.clone())
+        }
+    }
+}
+
+fn queue_document(entry:ReviewEntry,account:str,move text:ReviewText,tokens:u64,now:i64,target:str)
+    -> std.json.Value needs {Unicode} fails {std.Malformed} {
+    let facts=json_value(std.json.encode(finish_time(move text.scan,now)))?
+    let untrusted=std.json.object()
+    untrusted.push("text",jtext(bench_truncate(text.body.to_str()?,tokens)))
+    untrusted.push("images",entry.images.clone())
+    let doc=std.json.object()
+    doc.push("account",jtext(account))
+    doc.push("jev",entry.answers.clone())
+    doc.push("thread_id",jtext(entry.tid))
+    doc.push("lane",entry.lane.clone())
+    doc.push("rule",entry.rule.clone())
+    doc.push("state",entry.state.clone())
+    doc.push("time",facts.clone())
+    doc.push("untrusted",untrusted.finish())
+    if target!="" {
+        let closure=std.json.object()
+        for key in ["age_days","dates","last_human"] {closure.push(key.clone(),json_part(facts,key))}
+        closure.push("reason",jtext("time_closure"))
+        closure.push("state",jtext(target))
+        closure.push("lane",jtext("paper_trail"))
+        closure.push("previous_rule",entry.previous_rule.clone())
+        closure.push("previous_state",jtext(entry.previous_state))
+        let mail=std.json.object()
+        let visible=review_visible(text.subject)?
+        mail.push("subject",jtext(text_prefix(std.text.join(std.text.split_whitespace(visible)," "),200)))
+        mail.push("participants",json_value(std.json.encode(text.participants))?)
+        mail.push("excerpt",jtext(bench_truncate(text.excerpt.to_str()?,if tokens<40 {tokens} else {40})))
+        closure.push("untrusted",mail.finish())
+        doc.push("time_closure",closure.finish())
+    }
+    doc.finish()
+}
+
+fn review_page(mut db:Connection,rows:Vec<ReviewEntry>,scanner:TimeScanner,account:str,tokens:u64,now:i64,mut docs:Vec<std.json.Value>)
+    needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed} {
+    let ids=Vec.new<str>()
+    for r in rows {ids.push(r.pk.clone())}
+    let sql=std.text.join([
+        "SELECT thread_pk,coalesce(internal_date,''),coalesce(date_trusted,0),coalesce(from_hdr,''),coalesce(is_from_me,0),",
+        " coalesce(subject,''),substr(coalesce(body_text,''),1,1048577) FROM messages",
+        " WHERE thread_pk IN (SELECT value FROM json_each(?)) ORDER BY thread_pk,internal_date,msg_pk"
+    ],"")
+    mailcrawl.rows.read(mut db,sql,std.json.encode(ids)) {q,_=>
+        let more=q.next()?
+        for entry in rows {
+            let text=ReviewText {body:std.bytes.Bytes.new(),excerpt:std.bytes.Bytes.new()}
+            let target=closure_target(entry.current)
+            while more && q.text(0)?==entry.pk {
+                observe_review(mut text,scanner,q,now,target!="")?
+                more=q.next()?
+            }
+            docs.push(queue_document(entry,account,move text,tokens,now,target)?)
+        }
+        if more {fail SqlError {code:100}}
+    }?
+}
+
+@derive(std.Json)
+struct ReviewQueue {account:str,ok:bool=true,items:Vec<std.json.Value>=[]}
+
+fn review_queue(mut db:Connection,a:Args,now:i64) -> ReviewQueue needs {SQLite,std.Unsafe,Unicode} fails {SqlError,Failure,std.Malformed} {
+    let scope=review_scope(a)?
+    let tokens=embedding_tokens(a)?
+    let _=positive_setting(section(a.settings,"inference")?,"batch_size",1)?
+    let out=ReviewQueue {account:a.account.clone()}
+    let scanner=time_scanner()?
+    let after="0"
+    loop {
+        if scope.limit>0 && out.items.len()>=scope.limit {break}
+        let n=if scope.limit>0 && scope.limit-out.items.len()<128 {scope.limit-out.items.len()} else {128u64}
+        let rows=queue_page(mut db,scope,after,n)?
+        if rows.is_empty() {break}
+        review_page(mut db,rows,scanner,a.account,tokens,now,mut out.items)?
+        if rows.len()<n {break}
+        after=rows[rows.len()-1].pk.clone()
+    }
+    move out
+}

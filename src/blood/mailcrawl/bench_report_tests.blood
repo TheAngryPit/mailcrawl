@@ -1,0 +1,26 @@
+namespace mailcrawl
+test "benchmark report summarizes measured work and empty human comparisons" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  let row=BenchRow {pk:1,image_only:false,has_images:false,human:"",body:"body",title:""}
+  let inputs:Vec<BenchInput>=[BenchInput {row,images:[]}]
+  let measured:Vec<BenchMeasured>=[BenchMeasured {name:"fake",model:"fake-embedder",stats:BenchStats {load_ns:0,text_ns:1000000000,image_ns:0,rss_bytes:1048576},texts:1,images:0,vectors:[BenchVector {pk:1,human:"",vector:[1.0,0.0]}],items:[[1.0,0.0]]}]
+  let out=bench_report(mut db,Args {account:"personal"},1,"decisions",inputs,Map.new<u64,BenchLabels>(),measured,"/synthetic")?
+  assert sql(mut db,"SELECT json_extract(?1,'$.embedders[0].texts_per_min')",[out.clone()])?=="60.0"
+  assert sql(mut db,"SELECT json_extract(?1,'$.decisions[0].compared')",[out.clone()])?=="0"
+  assert sql(mut db,"SELECT json_type(?1,'$.decisions[0].accuracy')",[out])?=="null"
+ }
+}
+test "benchmark labels resolve mapped real labels, ignoring pseudo labels" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  exec(mut db,"INSERT INTO labels(account_id,gmail_label_id,name,kind,seen_at) VALUES(1,'real','Work/Team','user',1)",[])?
+  exec(mut db,"INSERT INTO message_labels(account_id,gmail_label_id,msg_pk,observed_at) VALUES(1,'real',1,1)",[])?
+  let taxonomy=taxonomy_document("{\"personal\":{\"work\":[\"Work/Team\"]}}","personal")?
+  let labels=bench_labels(mut db,taxonomy)?
+  let row=labels.get_cloned(1) ?? BenchLabels {}
+  assert row.paths.contains("Work/Team") && row.categories.contains("work")
+ }
+}

@@ -1,0 +1,74 @@
+namespace mailcrawl
+
+struct Taxonomy {loaded:bool=false,names:std.Map<str,Vec<str>>,catalogue:std.Map<str,str>}
+
+fn empty_taxonomy() -> Taxonomy {Taxonomy {names:std.Map.new<str,Vec<str>>(),catalogue:std.Map.new<str,str>()}}
+
+fn taxonomy_document(raw:str,alias:str) -> Taxonomy fails {Failure} {
+    let v=json_value(raw) ?? fail invalid("taxonomy file is not valid JSON")
+    let .Object {keys,values}=move v else {fail invalid("taxonomy file must be a JSON object")}
+    let seen=std.Map.new<str,bool>()
+    let defaults=std.Map.new<str,Vec<str>>()
+    let account=std.Map.new<str,Vec<str>>()
+    for i in 0..keys.len() {
+        let key=keys.get(i)
+        if key=="note" || key=="synthetic" {continue}
+        let section=canonical(key) ?? fail invalid(append_suffix("unknown taxonomy account ",key))
+        if seen.contains_str(section) {fail invalid(std.text.join(["taxonomy account ",section.clone()," is listed twice"],""))}
+        seen.insert(section.clone(),true)
+        let .Object {keys:k,values:c}=values.get(i) else {fail invalid(std.text.join(["taxonomy account ",section.clone()," must be a category map"],""))}
+        for j in 0..k.len() {
+            let category=k.get(j)
+            if category.trim()=="" {fail invalid("taxonomy category needs a name")}
+            let bad=std.text.join(["taxonomy category ",category.clone()," needs a list of label names"],"")
+            let .List {items}=c.get(j) else {fail invalid(bad)}
+            let names=Vec.new<str>()
+            for n in 0..items.len() {
+                let name=items.get(n).as_str() ?? fail invalid(bad)
+                if name.trim()=="" {fail invalid(bad)}
+                names.push(name.trim().clone())
+            }
+            if section=="default" {defaults.insert(category.clone(),move names)}
+            else if section==alias {account.insert(category.clone(),move names)}
+        }
+    }
+    for k in account.keys_view() {defaults.insert(k.clone(),account.get_cloned_str(k) ?? [])}
+    let categories=defaults.keys()
+    std.sort.sort_by_key(mut categories) {k=>k.clone()}
+    let result=empty_taxonomy()
+    result.loaded=true
+    for category in categories {
+        for name in defaults.get_cloned_str(category) ?? [] {
+            let both=result.names.get_cloned_str(name) ?? []
+            if !included(both,category) {both.push(category.clone())}
+            result.names.insert(name.clone(),move both)
+        }
+    }
+    for name in result.names.keys_view() {
+        let keys=result.names.get_cloned_str(name) ?? []
+        if keys.len()==1 {result.catalogue.insert(name.clone(),keys[0].clone())}
+    }
+    move result
+}
+
+fn read_taxonomy(a:Args) -> Taxonomy needs {std.sys.Fs,std.os.Libc} fails {Failure,std.sys.IoError,std.Malformed} {
+    let path=flag(a,"taxonomy",if a.environment_taxonomy!="" {a.environment_taxonomy.clone()} else {a.settings.get_str("taxonomy") ?? ""})
+    if path=="" && lab_location(a.user_home) {
+        let local=join_path(a.user_home,".config/mailcrawl/taxonomy.json")
+        if std.sys.Fs.exists(local)? {path=local.clone()}
+    }
+    if path=="" {return empty_taxonomy()}
+    if lab_root(path)?!=lab_root(a.home)? || !std.sys.Fs.exists(path)? {fail invalid(append_suffix("taxonomy file not found: ",path))}
+    taxonomy_document(read_local_text(path,16777216)?,a.account)?
+}
+
+fn missing_labels(mut db:Connection,taxonomy:Taxonomy) -> Vec<str> needs {SQLite,std.Unsafe} fails {SqlError} {
+    if taxonomy.names.len()==0 {return []}
+    let values=query(mut db,"SELECT name FROM labels WHERE gmail_label_id NOT LIKE 'pseudo:%'",[])?
+    let seen=std.Map.new<str,bool>()
+    for name in values {seen.insert(name.clone(),true)}
+    let absent=Vec.new<str>()
+    for name in taxonomy.names.keys_view() {if !seen.contains_str(name) {absent.push(name.clone())}}
+    std.sort.sort_by_key(mut absent) {n=>n.clone()}
+    move absent
+}

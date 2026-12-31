@@ -1,0 +1,160 @@
+namespace mailcrawl
+
+fn media_format(mime:str) -> (u32,str) fails {std.Malformed} {
+ match mime {
+  "image/png"=>(1,"png_pipe"),
+  "image/jpeg"=>(1,"jpeg_pipe"),
+  "audio/wav"=>(2,"wav"),
+  "audio/x-wav"=>(2,"wav"),
+  "audio/mpeg"=>(2,"mp3"),
+  "audio/mp4"=>(2,"mov"),
+  "video/mp4"=>(3,"mov"),
+  _=>fail std.Malformed {at:0}
+ }
+}
+
+priv fn direct_pcm(wav:[u8]) -> bool {
+ if wav.len()<366 || wav.len()>358444 || wav.len()%2!=0 {return false}
+ std.bytes.load_u32_le(wav,0)==0x46464952 &&
+ std.bytes.load_u32_le(wav,4).to_u64()==wav.len()-8 &&
+ std.bytes.load_u32_le(wav,8)==0x45564157 &&
+ std.bytes.load_u32_le(wav,12)==0x20746d66 &&
+ std.bytes.load_u32_le(wav,16)==16 &&
+ std.bytes.load_u32_le(wav,20)==65537 &&
+ std.bytes.load_u32_le(wav,24)==16000 &&
+ std.bytes.load_u32_le(wav,28)==32000 &&
+ std.bytes.load_u32_le(wav,32)==1048578 &&
+ std.bytes.load_u32_le(wav,36)==0x61746164 &&
+ std.bytes.load_u32_le(wav,40).to_u64()==wav.len()-44
+}
+
+fn decode_media(root:str,format:str,kind:u32,data:[u8]) -> Vec<u8> needs {std.sys.Process,std.sys.Fs} fails {std.Malformed,std.sys.IoError} {
+ let path=staging_name(join_path(root,"media"))
+ let fd=create_private(path)?
+ defer unlink_owned(path)
+ defer std.sys.Fs.close_quiet(move fd)
+ std.sys.Fs.write_all(fd,data)?
+ let cmd=std.sys.command("/opt/homebrew/bin/ffmpeg")
+ cmd.cwd="/"
+ cmd.env=.Some(["PATH=/nonexistent"])
+ for a in ["-nostdin","-v","error","-xerror","-max_alloc","67108864","-threads","1","-filter_threads","1","-protocol_whitelist","file","-f",format.clone(),"-i",path.clone()] {std.sys.arg(mut cmd,a)}
+ if kind==2 {
+  for a in ["-map","0:a:0","-ac","1","-ar","16000","-t","11.2","-f","s16le"] {std.sys.arg(mut cmd,a)}
+ } else {
+  let scale="scale=384:384:force_original_aspect_ratio=decrease,pad=384:384:(ow-iw)/2:(oh-ih)/2:white"
+  let vf=if kind==3 {std.text.join(["select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,15),",scale.clone()],"")} else {scale.clone()}
+  for a in ["-map","0:v:0","-vf",vf.clone(),"-fps_mode","passthrough","-frames:v",if kind==1 {"1"} else {"8"},"-pix_fmt","rgb24","-threads","1","-f","rawvideo"] {std.sys.arg(mut cmd,a)}
+ }
+ std.sys.arg(mut cmd,"pipe:1")
+ std.sys.timeout(mut cmd,8000000000)
+ let result=std.sys.run_bytes(cmd,3538945)?
+ require(!result.truncated && !result.timed_out && result.status==std.sys.Exit.Code {code:0})?
+ result.stdout
+}
+
+fn media_field(mut packet:std.bytes.Bytes,kind:u32,data:[u8]) fails {std.Malformed} {
+ let visual=kind==1 || kind==3
+ let size=data.len()+if visual {8} else {0}
+ require(data.len()>0 && packet.len()+size+8<=33554432)?
+ if visual {require(data.len()==442368)?}
+ if kind==2 {require(data.len()>=322 && data.len()<=358400 && data.len()%2==0)?}
+ packet.push_u32_be(kind)
+ packet.push_u32_be(size.to_u32())
+ if visual {packet.push_u32_be(384);packet.push_u32_be(384)}
+ packet.push_bytes(data)
+}
+
+fn append_media(mut packet:std.bytes.Bytes,scratch:str,format:str,kind:u32,source:[u8]) needs {std.sys.Process,std.sys.Fs} fails {std.Malformed,std.sys.IoError} {
+ if format=="wav" && direct_pcm(source) {
+  media_field(mut packet,2,source[44..])?
+  return
+ }
+ let data=decode_media(scratch,format,kind,source)?
+ if kind==2 {media_field(mut packet,kind,data.view_of())?}
+ else {
+  require(data.len()>0 && data.len()%442368==0)?
+  for i in 0..data.len()/442368 {media_field(mut packet,kind,data.view_of()[i*442368..(i+1)*442368])?}
+ }
+}
+
+fn eml_packet(args:[str]) needs {std.sys.Env,Unicode,std.sys.Stdio,std.sys.Process,std.sys.Fs,std.os.Libc} fails {std.Malformed,Refusal,std.sys.IoError} {
+ require(args.len()==2)?
+ let embed=args[0]=="embed-eml"
+ if embed {require(args[1].starts_with("/"))?}
+ let framed=args[1]=="--deck-source"
+ let deck=framed || args[1]=="--deckmedia"
+ if !deck {private_dir(args[1])?}
+ let raw=std.sys.Stdio.read_all_bytes(16777216)?
+ let limits=Limits {save:true,payload:std.bytes.Bytes.new()}
+ let mail=read_mime(raw,"",false,mut limits)?
+ require(mail.files.len()<=4)?
+ let packet=std.bytes.Bytes.new()
+ let text=std.text.join(["title: ",if mail.subject=="" {"none"} else {mail.subject.clone()}," | text: ",mail.body.trim().clone()],"")
+ require(text.len()<=65536)?
+ if mail.body.trim()!="" || mail.subject!="" {media_field(mut packet,0,text)?}
+ let at=0u64
+ for file in mail.files {
+  let (kind,format)=media_format(file.mime)?
+  require(file.size>0 && at+file.size<=limits.payload.len())?
+  let source=limits.payload.view_of()[at..at+file.size]
+  if deck {
+   let pcm=format=="wav" && direct_pcm(source)
+   let body=if pcm {source[44..]} else {source}
+   packet.push_u32_be(if pcm {4} else {kind})
+   packet.push_u32_be(body.len().to_u32())
+   packet.push_bytes(body)
+   at=at+file.size
+   continue
+  }
+  append_media(mut packet,args[1],format,kind,source)?
+  at=at+file.size
+ }
+ require(at==limits.payload.len() && packet.len()>0)?
+ if embed {
+  let response=vlm_run(packet,args[1])?
+  std.sys.Stdio.write_out(response)?
+  return
+ }
+ if framed {
+  let size=std.bytes.Bytes.new()
+  size.push_u32_be(packet.len().to_u32())
+  std.sys.Stdio.write_out(size)?
+  std.sys.Stdio.write_out(packet)?
+  return
+ }
+ if deck && mail.files.len()>0 {
+  let reply=deck_decode(packet)?
+  std.sys.Stdio.write_out(reply)?
+  return
+ }
+ let header=std.bytes.Bytes.new()
+ header.push_byte(4)
+ header.push_u32_be(packet.len().to_u32())
+ std.sys.Stdio.write_out(header)?
+ std.sys.Stdio.write_out(packet)?
+}
+
+priv fn deck_exchange(mut child:std.sys.IoChild,input:[u8]) -> std.bytes.Bytes needs {std.sys.Process} fails {std.Malformed,std.sys.IoError} {
+ child.write_all(input)?
+ child.close_stdin()
+ let reply=std.bytes.Bytes.with_capacity(65536)
+ while reply.len()<5 {require(child.read_stdout_within(mut reply,35000000000)?>0)?}
+ let n=std.bytes.load_u32_be(reply.view_of(),1).to_u64()
+ require(reply.view_of()[0]==4 && n>0 && n<=14222000)?
+ while reply.len()<n+5 {require(child.read_stdout_within(mut reply,35000000000)?>0)?}
+ require(reply.len()==n+5 && child.read_stdout_within(mut reply,2000000000)?==0)?
+ move reply
+}
+
+priv fn deck_decode(input:[u8]) -> std.bytes.Bytes needs {std.sys.Process} fails {std.Malformed,std.sys.IoError} {
+ let path=join_path(folder_of(std.sys.Process.self_path()?)?,"deckmedia")
+ let cmd=std.sys.command(path)
+ cmd.cwd="/"
+ cmd.env=.Some(["PATH=/nonexistent"])
+ cmd.timeout_ns=36000000000
+ let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+ let reply=try {deck_exchange(mut child,input)?} catch {_=>{std.sys.IoChild.abort(move child);fail std.Malformed {at:0}}}
+ let status=std.sys.IoChild.close_exit(move child)?
+ require(status==std.sys.Exit.Code {code:0})?
+ move reply
+}

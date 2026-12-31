@@ -1,0 +1,108 @@
+name: native-portable
+
+on:
+  workflow_dispatch:
+    inputs:
+      verify_metal:
+        description: Run Metal checks. With a package digest, also fetch pinned EG2 weights.
+        type: boolean
+        default: false
+      package_sha256:
+        description: SHA-256 of the private runtime.tar.gz staged on this test ref (optional)
+        required: false
+        type: string
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  native-portable:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Blood compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 "$archive" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Verify the public dependency lock
+        working-directory: src/blood/mailcrawl
+        run: |
+          blood pkg fetch
+          blood --frozen pkg fetch --offline
+          git diff --exit-code -- package.lock
+
+      - name: Run portable native checks
+        shell: bash
+        run: make check
+
+      - name: Exercise a private candidate on macOS 15
+        if: github.event_name == 'workflow_dispatch' && inputs.package_sha256 != ''
+        shell: bash
+        env:
+          PACKAGE_SHA: ${{ inputs.package_sha256 }}
+        run: src/blood/mailcrawl/ci/verify-macos15.sh "$GITHUB_WORKSPACE/runtime.tar.gz" "$PACKAGE_SHA"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          python-version: '3.12'
+          architecture: arm64
+
+      - name: Verify encoder dependencies and requested Metal inference
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'uv==0.13.14 --hash=sha256:a1d70549ff14511278c6617326c3e19e4e27c4715c0573bdcb2e672f119cbda0' > "$RUNNER_TEMP/uv.txt"
+          python3.12 -m pip install --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/uv.txt"
+          src/blood/mailcrawl/ci/verify-mlx-dependencies.sh
+        env:
+          MAILCRAWL_VERIFY_METAL: ${{ inputs.verify_metal && '1' || '0' }}
+          PACKAGE_SHA: ${{ inputs.package_sha256 }}
+
+  verification:
+    needs: native-portable
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install pinned Blood compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 "$archive" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Build and exercise the native CLI on synthetic mail
+        working-directory: src/blood/mailcrawl
+        run: |
+          set -euo pipefail
+          if ! xcrun metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          ./build-native.sh

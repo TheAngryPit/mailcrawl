@@ -1,0 +1,67 @@
+namespace mailcrawl
+struct SemanticNeighbour {distance:f64, decision:std.json.Value}
+fn semantic_neighbour(mut db:Connection,thread:u64) -> Option<SemanticNeighbour> needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+ let cid=sql(mut db,"SELECT v.cid FROM mc_vector_status v JOIN threads t ON t.thread_pk=v.pk WHERE v.pk=? AND v.fresh=1 AND (t.derived_expires_at_ms IS NULL OR t.derived_expires_at_ms>cast(unixepoch('subsec')*1000 AS integer))",[dec(thread)])?
+ if cid=="" {return .None}
+ let rows=query(mut db,std.text.join([
+  "SELECT json_object('pk',thread_pk,'distance',distance) FROM vec_classification",
+  " WHERE embedding MATCH (SELECT embedding FROM vec_classification WHERE rowid=cast(?1 AS integer)) AND k=1",
+  " AND rowid IN (SELECT v.cid FROM mc_vector_status v JOIN decisions d ON d.thread_pk=v.pk JOIN threads t ON t.thread_pk=v.pk",
+  " WHERE v.fresh=1 AND (t.derived_expires_at_ms IS NULL OR t.derived_expires_at_ms>cast(unixepoch('subsec')*1000 AS integer)) AND v.cid<>cast(?1 AS integer) AND d.superseded_by IS NULL",
+  " AND NOT (json_valid(evidence) AND json_type(CASE WHEN json_valid(evidence) THEN evidence ELSE '[]' END)='array' AND EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(evidence) THEN evidence ELSE '[]' END) j WHERE CASE WHEN j.type='object' THEN json_type(j.value,'$$.time_closure')='object' ELSE 0 END)))"
+ ],""),[cid])?
+ for row in rows {
+  let hit=try {std.json.decode<SemanticHit>(row)?} catch {_=>fail std.Malformed {at:0}}
+  if !hit.distance.is_finite() {fail std.Malformed {at:0}}
+  let value=sql(mut db,"SELECT json_object('thread_pk',thread_pk,'next_state',next_state,'lane',lane,'rule_id',rule_id,'rules_version',rules_version,'priority',priority,'review_date',review_date,'muted',muted,'evidence',evidence) FROM decisions WHERE thread_pk=cast(? AS integer) AND superseded_by IS NULL",[dec(hit.pk)])?
+  if value=="" {continue}
+  let d=try {std.json.Value.parse(value)?} catch {_=>fail std.Malformed {at:0}}
+  return .Some(SemanticNeighbour {distance:hit.distance,decision:move d})
+ }
+ .None
+}
+fn semantic_knn(mut db:Connection,a:Args,models:ModelPaths) -> str needs {std.sys.Env,http.Client,Unicode,SQLite,VecExtension,std.Unsafe,std.sys.Clock,std.sys.Process,std.sys.Fs,std.os.Libc} fails {SqlError,std.Malformed,std.sys.IoError,Failure} {
+ let (enabled,_,name)=semantic_flags(a)?
+ let wanted=get(a,"thread")
+ if wanted!="" && sql(mut db,"SELECT count(*) FROM threads WHERE gmail_thread_id=?",[wanted.clone()])?!="1" {fail invalid("unknown thread")}
+ let targets=if wanted!="" {query(mut db,"SELECT gmail_thread_id FROM threads WHERE gmail_thread_id=?",[wanted.clone()])?} else {
+  query(mut db,"SELECT gmail_thread_id FROM threads t WHERE NOT EXISTS(SELECT 1 FROM decisions d WHERE d.thread_pk=t.thread_pk AND d.superseded_by IS NULL AND (d.origin<>'rule' OR d.next_state<>'needs_review')) ORDER BY t.thread_pk",[])?
+ }
+ let now=decision_time(mut db,a)?
+ let policy=time_policy(a)?
+ let needs_index=targets.len()>0 && (wanted=="" || sql(mut db,"SELECT NOT EXISTS(SELECT 1 FROM decisions d JOIN threads t USING(thread_pk) WHERE t.gmail_thread_id=? AND d.superseded_by IS NULL AND (d.origin<>'rule' OR d.next_state<>'needs_review'))",[wanted.clone()])?=="1")
+ if enabled && needs_index {
+  if has(a,"embedder") || name=="fake" || name=="scripted" {let _=semantic_embed(mut db,a,models)?}
+  else {semantic_register(mut db)?}
+  let identity=engine_identity(name,models,embedding_tokens(a)?,paired_vectors(a)?)?
+  let model=if name=="api" || name=="mlx-vlm" {identity.clone()} else {semantic_model_id(name)}
+  transaction(mut db) {mut tx=>
+   if sql(mut tx,"SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='vec_classification')",[])?=="1" {
+    semantic_check_identity(mut tx,identity,false)?
+    semantic_catalog_dim(mut tx,if name=="api" {models.api_dim} else {768u64})?
+    for tid in targets {semantic_knn_apply(mut tx,tid,model,now,policy)?}
+   }
+  }?
+ }
+ if wanted!="" {
+  if !enabled {return sql(mut db,"SELECT json_object('ok',json('true'),'thread',?,'next_state',NULL,'origin',NULL,'source_detail',NULL)",[wanted])?}
+  return sql(mut db,"SELECT json_object('ok',json('true'),'thread',?1,'next_state',(SELECT next_state FROM decisions JOIN threads USING(thread_pk) WHERE gmail_thread_id=?1 AND superseded_by IS NULL),'origin',(SELECT origin FROM decisions JOIN threads USING(thread_pk) WHERE gmail_thread_id=?1 AND superseded_by IS NULL),'source_detail',(SELECT source_detail FROM decisions JOIN threads USING(thread_pk) WHERE gmail_thread_id=?1 AND superseded_by IS NULL))",[wanted])?
+ }
+ let decided=0u64
+ if enabled {
+  for tid in targets {
+   if sql(mut db,"SELECT EXISTS(SELECT 1 FROM decisions d JOIN threads t USING(thread_pk) WHERE t.gmail_thread_id=? AND d.superseded_by IS NULL AND d.next_state<>'needs_review')",[tid.clone()])?=="1" {decided=decided+1}
+  }
+ }
+ sql(mut db,"SELECT json_object('account',?,'decided',cast(? AS integer),'eligible',cast(? AS integer),'review',cast(? AS integer),'ok',json('true'))",[a.account.clone(),dec(decided),dec(targets.len()),dec(targets.len()-decided)])?
+}
+
+fn semantic_knn_apply(mut db:Connection,tid:str,model:str,now:i64,policy:TimePolicy) needs {Unicode,SQLite,VecExtension,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+ let open=sql(mut db,"SELECT NOT EXISTS(SELECT 1 FROM decisions d JOIN threads t USING(thread_pk) WHERE t.gmail_thread_id=? AND d.superseded_by IS NULL AND (d.origin<>'rule' OR d.next_state<>'needs_review'))",[tid.clone()])?=="1"
+ if open {
+  let pk=std.num.parse_u64(sql(mut db,"SELECT thread_pk FROM threads WHERE gmail_thread_id=?",[tid.clone()])?) ?? 0
+  if semantic_neighbour(mut db,pk)? is .Some(neighbor) {
+   let _=knn_decide(mut db,tid.clone(),neighbor.decision,neighbor.distance,model.clone(),now,policy)?
+  }
+ }
+}

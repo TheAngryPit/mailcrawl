@@ -1,0 +1,209 @@
+namespace mailcrawl
+
+fn input_exists(root:std.os.DirFd,rel:str) -> bool needs {std.os.Libc,std.sys.Fs} fails {Failure} {
+    let fd=try {open_input(root,rel)?} catch { Failure {name:"missing_file",..}=>return false,_=>? }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+fn has_metadata(root:std.os.DirFd,prefix:str) -> bool needs {std.os.Libc,std.sys.Fs} fails {Failure} {
+    let labels=input_exists(root,append_suffix(prefix,"labels.json"))?
+    let index=input_exists(root,append_suffix(prefix,"messages/index.jsonl"))?
+    labels && index
+}
+
+fn find_gmail(root:std.os.DirFd) -> str needs {std.os.Libc,std.sys.Fs} fails {Failure} {
+    let found=""
+    let dir=try {root.open_dir_at_nofollow("gmail")?} catch {
+        std.os.Errno {code:2}=>{
+            if has_metadata(root,"")? {return ""}
+            fail layout("export directory has no export.json and no gmail account with labels.json and messages/index.jsonl")
+        },
+        std.os.Errno {..}=>fail unsafe_input("unsafe export directory path")
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let list=dir.list_dir() ?? fail unsafe_input("unsafe export directory path")
+    for item in list {
+        if item.kind==.File {continue}
+        if item.kind!=.Dir || !safe_relative(item.name) {fail unsafe_input("unsafe export directory path")}
+        let prefix=std.text.join(["gmail/",item.name.clone(),"/"],"")
+        if has_metadata(root,prefix)? {
+            if found!="" {fail layout("export has more than one gmail account directory")}
+            found=prefix.clone()
+        }
+    }
+    if found=="" && !has_metadata(root,"")? {fail layout("export directory has no export.json and no gmail account with labels.json and messages/index.jsonl")}
+    found.clone()
+}
+
+fn extra_fields(v:std.json.Value,known:str) -> str fails {std.Malformed} {
+    let .Object {keys,values}=v else {fail std.Malformed {at:0}}
+    let order=Vec.new<u64>()
+    for i in 0..keys.len() {if !contains_word(known,keys.get(i)) {order.push(i)}}
+    if order.is_empty() {return ""}
+    std.sort.sort_by_key(mut order) {i=>keys.get(i).clone()}
+    let pairs=Vec.new<str>()
+    for i in order {
+        pairs.push(std.text.join([std.json.encode(keys.get(i)),":",utf8_json(values.get(i),true)?],""))
+    }
+    std.text.join(["{",std.text.join(pairs,","),"}"],"")
+}
+
+fn string_array(v:std.json.Value,where:str,key:str,unique:bool) -> Vec<str> fails {Failure} {
+    let element=json_part(v,key)
+    if element is .Null {return []}
+    let detail=std.text.join([where.clone()," field ",key.clone()," is not an array of strings"],"")
+    let .List {items}=move element else {fail bad_record(detail)}
+    let result=Vec.new<str>()
+    let seen=std.Map.new<str,bool>()
+    for i in 0..items.len() {
+        let s=items.get(i).as_str() ?? fail bad_record(detail)
+        if unique {
+            if s=="" {fail bad_record(detail)}
+            if seen.contains_str(s) {fail bad_record(append_suffix(where," repeats labelIds"))}
+            seen.insert(s.clone(),true)
+        }
+        result.push(s.clone())
+    }
+    move result
+}
+
+fn optional_text(v:std.json.Value,key:str,where:str) -> str fails {Failure} {
+    let value=json_part(v,key)
+    if value is .Null {return ""}
+    value.as_str() ?? fail bad_record(std.text.join([where.clone()," field ",key.clone()," is not a string"],""))
+}
+fn indexed_receipt(mut db:Connection,v:std.json.Value,receipt_key:str,date_key:str,where:str,now:u64) -> Receipt needs {SQLite,std.Unsafe} fails {Failure,SqlError} {
+    let encoded=json_part(v,receipt_key)
+    let given=!(encoded is .Null)
+    let millis=if given {encoded.as_u64() ?? fail bad_record(std.text.join([where.clone()," field ",receipt_key.clone()," is not an integer"],""))} else {0}
+    let stamp=millis/1000
+    let trusted=stamp>0
+    if !trusted {
+        let header=json_part(v,date_key)
+        stamp=header.as_u64() ?? mail_time(mut db,header.as_str() ?? "")?
+        if !given && stamp==0 && !(header is .Number {..}) && (header.as_str() ?? "")!="0" {
+            fail bad_record(append_suffix(where," is missing internalDate and date"))
+        }
+    }
+    Receipt {stamp:dec(if stamp>now {now} else {stamp}),trusted}
+}
+
+struct EmlCache {file:str="",mail:Mail=Mail {},payload:Vec<u8>=[],raw:Vec<u8>=[],budget:u64}
+
+fn open_eml(root:std.os.DirFd,rel:str,where:str) -> std.os.Fd needs {std.os.Libc,std.sys.Fs} fails {Failure} {
+    try {open_input(root,rel)?} catch {
+        Failure {name:"missing_file",..}=>fail absent(std.text.join([where.clone()," eml file is missing: ",rel.clone()],"")),
+        Failure {..}=>fail unsafe_input(append_suffix(where," has unsafe message path"))
+    }
+}
+
+fn read_eml(root:std.os.DirFd,rel:str,where:str,mut cache:EmlCache,mut store:Store) needs {Unicode,std.sys.Process,std.os.Libc,std.sys.Fs} fails {Failure,Refusal,std.Malformed} {
+    if rel==cache.file {return}
+    if !safe_relative(rel) {fail unsafe_input(append_suffix(where," has an unsafe eml path"))}
+    let fd=open_eml(root,rel,where)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat=std.sys.Fs.stat_fd(fd) ?? fail absent("message unavailable")
+    if stat.len>67108864 {fail Refusal {reason:"input_limit"}}
+    if stat.len>cache.budget {fail exhausted("import byte limit exceeded")}
+    let raw=read_fd(fd,67108864)?
+    cache.budget=cache.budget-stat.len
+    let limits=Limits {payload:std.bytes.Bytes.new()}
+    let m=try {read_mime(raw,"",false,mut limits)?} catch {
+        std.Malformed {..}=>fail Refusal {reason:"unparseable"},_=>?
+    }
+    prepare_files(mut store,mut m,limits.payload)?
+    cache.raw=move raw
+    cache.file=rel.clone()
+    cache.mail=move m
+    cache.payload=std.bytes.Bytes.into_vec(move limits.payload)
+}
+
+fn native_record(mut db:Connection,mut store:Store,mut intake:Intake,root:std.os.DirFd,base:str,mut cache:EmlCache,text:str,line_no:u64) needs {std.sys.Process,Unicode,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed,Refusal} {
+    let context=append_suffix("messages/index.jsonl line ",dec(line_no))
+    let v=json_value(text) ?? fail bad_record(append_suffix(context," is not valid JSON"))
+    if !v.is_object() {fail bad_record(append_suffix(context," is not an object"))}
+    let mid=json_text(v,"id")
+    if mid=="" {fail bad_record(append_suffix(context," is missing id"))}
+    let where=std.text.join(["record ",mid.clone()," line ",dec(line_no)],"")
+    let tid=json_text(v,"threadId")
+    if tid=="" {fail bad_record(append_suffix(where," is missing threadId"))}
+    let ids=string_array(v,where,"labelIds",true)?
+    let receipt=indexed_receipt(mut db,v,"internalDate","date",where,intake.now)?
+    let sender=optional_text(v,"from",where)?
+    let recipient=std.text.join(string_array(v,where,"to",false)?,", ")
+    let cc=std.text.join(string_array(v,where,"cc",false)?,", ")
+    let subject=optional_text(v,"subject",where)?
+    let rel=json_text(v,"eml")
+    if rel=="" {fail bad_record(append_suffix(where," has no eml path"))}
+    read_eml(root,rel,where,mut cache,mut store)?
+    let history=optional_text(v,"historyId",where)?
+    let unknown=extra_fields(v,"id threadId historyId internalDate labelIds sizeEstimate subject from to cc date eml markdown attachments")?
+    let mail=cache.mail.clone()
+    mail.mid=mid.clone()
+    mail.tid=tid.clone()
+    if mail.envelope.sender=="" {mail.envelope.sender=move sender}
+    if mail.envelope.recipient=="" {mail.envelope.recipient=move recipient}
+    if mail.envelope.cc=="" {mail.envelope.cc=move cc}
+    if mail.subject=="" {mail.subject=move subject}
+    let size=json_part(v,"sizeEstimate")
+    if !(size is .Null) {mail.size=size.as_u64() ?? fail bad_record(append_suffix(where," field sizeEstimate is not an integer"))}
+    let origin=Origin {source:"gog-export",path:join_path(base,rel),history:move history,json:move unknown,receipt:move receipt,ids:move ids}
+    write_mail(mut db,mut store,mut intake,mail,origin,cache.payload)?
+    if store.home.contains("/.mailcrawl-native/") {profile_store(mut db,mid,mail.raw,"mime",cache.raw)?}
+}
+fn import_index(mut db:Connection,mut store:Store,mut intake:Intake,root:std.os.DirFd,base:str,prefix:str,mib:u64) -> str needs {std.sys.Process,Unicode,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    let labels=native_labels(read_source(root,append_suffix(prefix,"labels.json"),2097152)?)?
+    for label in labels {
+        if !label.id.starts_with("pseudo:") {upsert_label(mut db,mut intake.labels,label)?}
+    }
+    let raw=read_source(root,append_suffix(prefix,"messages/index.jsonl"),33554432)?
+    let cache=EmlCache {budget:mib*1048576}
+    let line:u64=0
+    let pos:u64=0
+    while pos<raw.len() {
+        let start=pos
+        let end=std.bytes.next_line(raw,mut pos)
+        line=line+1
+        if pos-start>1048576 || line>mib*100000/512 {fail exhausted("native index record limit exceeded")}
+        let text=std.bytes.to_str(raw[start..end]) ?? fail bad_record("messages/index.jsonl is not valid UTF-8")
+        if text.trim()=="" {continue}
+        try {native_record(mut db,mut store,mut intake,root,base,mut cache,text,line)?} catch {
+            Refusal {reason}=>refuse(mut intake.counts,line,reason),_=>?
+        }
+    }
+    std.enc.hex_32(std.crypto.sha256(raw))
+}
+
+fn gog_base(dir:str) -> str fails {std.Malformed} {
+    let parent=folder_of(dir)?
+    if parent.ends_with("/gmail") {return folder_of(parent)?}
+    dir.clone()
+}
+
+fn ingest_gog(mut db:Connection,move intake:Intake,folder:str,home:str,lab:str,mib:u64) -> Counts needs {std.sys.Process,Unicode,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    let base=gog_base(folder)?
+    let root=input_root(base,lab)?
+    defer std.os.DirFd.close_quiet(move root)
+    let guard=import_guard(home)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let store=Store {home:home.clone(),max_images:mib*524288,max_extract:mib*131072}
+    exec(mut db,"BEGIN IMMEDIATE",[])?
+    errdefer rollback(mut db)
+    errdefer cleanup(store)
+    watch_changes(mut db)?
+    read_labels(mut db,mut intake.labels)?
+    let started=sql(mut db,"SELECT unixepoch()",[])?
+    intake.now=std.num.parse_u64(started) ?? fail std.Malformed {at:0}
+    intake.counts.source="gog-export"
+    intake.max_images=store.max_images
+    let metadata=if base==folder && input_exists(root,"export.json")? {import_manifest(mut db,mut store,mut intake,root,base,mib)?}
+    else {
+        let prefix=if base==folder {find_gmail(root)?} else {append_suffix(folder[base.len()+1..].clone(),"/")}
+        Manifest {digest:import_index(mut db,mut store,mut intake,root,base,prefix,mib)?}
+    }
+    let _=finish_intake(mut db,intake.counts,started,metadata.digest,metadata.raw_json)?
+    exec(mut db,"COMMIT",[])?
+    retire_raw(mut db,home,intake.stale)
+    move intake.counts
+}

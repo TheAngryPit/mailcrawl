@@ -1,0 +1,74 @@
+namespace mailcrawl
+
+extern service ChildLimits {
+    fn set(resource:i32,@ptr limits:[u64]) -> i32 = "setrlimit"
+}
+
+fn parse_pdf(data:[u8]) -> str fails {pdf.Error,std.Malformed} {
+    let doc=pdf.parse_doc(data)?
+    let pages=pdf.collect_pages_strict(data,mut doc)?
+    require(pages.len()>0 && pages.len()<=4096)?
+    let output=std.bytes.Bytes.new()
+    pdf.extract_all_text_with_limits(data,mut doc,pages,mut output,33554432,4194304)?
+    let text=std.text.from_utf8_lossy(output)
+    require(text.len()<=4194304 && scalars(text)<=2097152)?
+    let result=std.bytes.Bytes.new()
+    let i:u64=0
+    for part in std.text.split(text,"\x0c") {
+        if i!=0 {result.push_byte(12)}
+        if part.trim()!="" {
+            result.push_str(part.trim())
+            result.push_str("\n\n")
+        }
+        i=i+1
+    }
+    require(result.len()<=4194304)?
+    result.to_str()?
+}
+
+fn pdf_worker() -> u8 needs {std.sys.Stdio,ChildLimits} fails {std.sys.IoError} {
+    if ChildLimits.set(0,[10u64,10u64])!=0 || ChildLimits.set(4,[0u64,0u64])!=0 {return 1}
+    let input=std.bytes.Bytes.new()
+    let buf=std.bytes.Bytes.with_capacity(65536)
+    while true {
+        buf.clear()
+        if std.sys.Stdio.read_in(mut buf)?==0 {break}
+        if input.len()+buf.len()>33554432 {return 3}
+        input.push_bytes(buf)
+    }
+    let text=try {parse_pdf(input)?} catch {
+        pdf.Error.LimitExceeded {..}=>return 3,
+        std.Malformed {..}=>return 1,
+        pdf.Error.InvalidHeader | pdf.Error.MissingStartXref | pdf.Error.InvalidTrailer |
+        pdf.Error.InvalidXref {..} | pdf.Error.InvalidObject {..} | pdf.Error.InvalidStream {..} |
+        pdf.Error.UnexpectedEof {..} | pdf.Error.DepthLimitExceeded | pdf.Error.CycleDetected {..} |
+        pdf.Error.ObjectNotFound {..} | pdf.Error.BadDecompress {..} | pdf.Error.Unsupported {..} |
+        pdf.Error.InvalidPageTree {..} | pdf.Error.InvalidPageRange {..} | pdf.Error.Syntax {..}=>return 1
+    }
+    std.sys.Stdio.write_out(text)?
+    0
+}
+
+fn read_pdf_bytes(data:[u8]) -> std.sys.Output needs {std.sys.Process} fails {std.sys.IoError} {
+    let cmd=std.sys.command(std.sys.Process.self_path()?)
+    cmd.args.push("--internal-pdf")
+    cmd.env=.Some(["LANG=C"])
+    cmd.timeout_ns=30000000000
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+    try {child.write_all(data)?} catch {e=>{std.sys.IoChild.abort(move child);fail e}}
+    std.sys.IoChild.close(move child)?
+}
+
+fn pdf_report(payload:[u8]) -> Extraction needs {std.sys.Process} fails {std.Malformed} {
+    let error=Extraction {method:"pdf",status:"error"}
+    let output=read_pdf_bytes(payload) ?? return move error
+    require(output.status!=std.sys.Exit.Code {code:3})?
+    if !successful(output) {return move error}
+    let s=output.stdout
+    let pages:u64=0
+    for i in 0..s.len() {if s.byte(i)==12 {pages=pages+1}}
+    require(pages>0 && pages<=4096 && s.len()<=4194304)?
+    let trimmed=s.replace("\x0c","\n").trim()
+    let ocr=if scalars(s)<25*pages {"pending"} else {"not_needed"}
+    Extraction {method:"pdf",status:if trimmed=="" {"empty"} else {"ok"},pages:dec(pages),ocr,text:trimmed.clone()}
+}

@@ -1,0 +1,184 @@
+namespace mailcrawl
+
+@derive(Copy)
+priv struct PstRtfTextState { destination:bool, hidden:bool, starred:bool, uc:u64, codepage:u64 }
+
+priv fn pst_rtf_letter(c:u8) -> bool {
+    (c>=65 && c<=90) || (c>=97 && c<=122)
+}
+
+priv fn pst_rtf_hex(c:u8) -> u64 fails {std.Malformed} {
+    if c>=48 && c<=57 {return (c-48).to_u64()}
+    if c>=65 && c<=70 {return (c-55).to_u64()}
+    if c>=97 && c<=102 {return (c-87).to_u64()}
+    fail std.Malformed {at:0}
+}
+
+priv fn pst_rtf_destination(word:str) -> bool {
+    word=="fonttbl" || word=="colortbl" || word=="stylesheet" || word=="info" ||
+    word=="pict" || word=="object" || word=="objdata" || word=="fldinst" ||
+    word=="filetbl" || word=="generator" || word=="listtable" ||
+    word=="listoverridetable" || word=="datastore" || word=="xmlnstbl"
+}
+
+fn pst_rtf_text(text:str) -> str needs {Unicode} fails {std.Malformed} {
+    if text.len()>16777216 || !text.starts_with("{\\rtf1") || (text.len()>6 && std.text.is_ascii_digit(text.byte(6))) {fail std.Malformed {at:0}}
+    let states=Vec.new<PstRtfTextState>()
+    let state=PstRtfTextState {destination:false,hidden:false,starred:false,uc:1,codepage:1252}
+    let out=std.bytes.Bytes.new()
+    let i=0u64
+    let finished=false
+    let skip=0u64
+    let high=0u64
+    while i<text.len() {
+        let c=text.byte(i)
+        i+=1
+        if finished {
+            if c!=32 && c!=9 && c!=10 && c!=13 {fail std.Malformed {at:i}}
+        } else if c==123 {
+            if skip>0 {fail std.Malformed {at:i}}
+            if states.len()>=128 {fail std.Malformed {at:i}}
+            states.push(state)
+            state.starred=false
+        } else if c==125 {
+            if skip>0 || high>0 {fail std.Malformed {at:i}}
+            if state.starred {fail std.Malformed {at:i}}
+            state=states.pop() ?? fail std.Malformed {at:i}
+            if states.is_empty() {finished=true}
+        } else if c==92 {
+            if states.is_empty() || i>=text.len() {fail std.Malformed {at:i}}
+            let next=text.byte(i)
+            i+=1
+            if next==123 || next==125 || next==92 {
+                if skip>0 {skip-=1} else if !state.destination && !state.hidden {if high>0 {fail std.Malformed {at:i}}; out.push_byte(next)}
+            } else if next==39 {
+                if i+2>text.len() {fail std.Malformed {at:i}}
+                let b=pst_rtf_hex(text.byte(i))?*16+pst_rtf_hex(text.byte(i+1))?
+                i+=2
+                if skip>0 {skip-=1} else if !state.destination && !state.hidden {
+                    if high>0 {fail std.Malformed {at:i}}
+                    let run:Vec<u8>=[b.to_u8()]
+                    while i+4<=text.len() && text.byte(i)==92 && text.byte(i+1)==39 {
+                        let byte=pst_rtf_hex(text.byte(i+2))?*16+pst_rtf_hex(text.byte(i+3))?
+                        run.push(byte.to_u8())
+                        i+=4
+                    }
+                    let decoded=pst_decode_bytes(run,state.codepage)?
+                    if decoded.contains("\0") {fail std.Malformed {at:i}}
+                    out.push_str(decoded)
+                }
+            } else if next==42 {
+                state.starred=true
+            } else if next==126 || next==95 {
+                if skip>0 {skip-=1} else if !state.destination && !state.hidden {out.push_byte(32)}
+            } else if next==45 {
+                if skip>0 {skip-=1}
+            } else if pst_rtf_letter(next) {
+                let start=i-1
+                while i<text.len() && pst_rtf_letter(text.byte(i)) {i+=1}
+                let word=text[start..i]
+                let negative=false
+                if i<text.len() && text.byte(i)==45 {negative=true; i+=1}
+                let number=0u64
+                let has_number=false
+                while i<text.len() && std.text.is_ascii_digit(text.byte(i)) {
+                    has_number=true
+                    if number>1000000 {fail std.Malformed {at:i}}
+                    number=number*10+(text.byte(i)-48).to_u64()
+                    i+=1
+                }
+                if negative && !has_number {fail std.Malformed {at:i}}
+                if i<text.len() && text.byte(i)==32 {i+=1}
+                if word=="bin" {fail std.Malformed {at:start}}
+                if skip>0 {skip-=1; continue}
+                if word=="ansicpg" {
+                    if !has_number || negative {fail std.Malformed {at:start}}
+                    let _=pst_charset(number)?
+                    state.codepage=number
+                }
+                if state.starred || pst_rtf_destination(word) {state.destination=true}
+                state.starred=false
+                if word=="uc" && (!has_number || negative || number>16) {fail std.Malformed {at:start}}
+                if word=="uc" {state.uc=number}
+                if word=="u" {
+                    if !has_number || number>65535 || (negative && number>32768) {fail std.Malformed {at:start}}
+                    let unit=if negative && number!=0 {65536-number} else {number}
+                    if !state.destination && !state.hidden {
+                        if unit>=55296 && unit<=56319 {
+                            if high>0 {fail std.Malformed {at:start}}
+                            high=unit
+                        } else if unit>=56320 && unit<=57343 {
+                            if high==0 {fail std.Malformed {at:start}}
+                            out.push_str(std.utf16.utf16_to_utf8_strict([high.to_u16(),unit.to_u16()])?)
+                            high=0
+                        } else {
+                            if high>0 {fail std.Malformed {at:start}}
+                            out.push_str(std.utf16.utf16_to_utf8_strict([unit.to_u16()])?)
+                        }
+                    }
+                    skip=state.uc
+                }
+                if word=="v" {state.hidden=!(has_number && number==0)}
+                if !state.destination && !state.hidden {
+                    if word=="par" || word=="line" {out.push_byte(10)}
+                    if word=="tab" {out.push_byte(9)}
+                }
+            } else {
+                fail std.Malformed {at:i}
+            }
+        } else if c!=10 && c!=13 {
+            if states.is_empty() {fail std.Malformed {at:i}}
+            if skip>0 {skip-=1} else if !state.destination && !state.hidden {if high>0 {fail std.Malformed {at:i}}; out.push_byte(c)}
+        }
+    }
+    if !finished || !states.is_empty() || state.starred || skip>0 || high>0 {fail std.Malformed {at:i}}
+    out.to_str()?
+}
+
+test "RTF text honors formatting and suppresses non-text destinations" {
+    provide {Unicode} {
+        let text="{\\rtf1\\ansi {\\fonttbl{\\f0 Hiddenfont;}}Cobalt {\\b lantern}\\par {\\*\\hidden skipmarker}harbor}"
+        assert pst_rtf_text(text)?=="Cobalt lantern\nharbor"
+        assert pst_rtf_text("{\\rtf1\\ansi\\uc1 Synthetic purple submarine.}")?=="Synthetic purple submarine."
+        assert pst_rtf_text("{\\rtf1\\ansi first\\tab second\\line \\{braces\\} \\\\path}")?=="first\tsecond\n{braces} \\path"
+        assert pst_rtf_text("{\\rtf1\\ansi visible {\\object secret} {\\field{\\*\\fldinst hidden}{\\fldrslt shown}}}")?=="visible  shown"
+        assert pst_rtf_text("{\\rtf1\\ansi a{\\v hidden}{\\v0 shown}b}")?=="ashownb"
+    }
+}
+
+test "RTF text refuses malformed or unsupported binary" {
+    provide {Unicode} {
+        let truncated:Option<str>=try pst_rtf_text("{\\rtf1\\ansi missing")
+        assert truncated is .None
+        let extra:Option<str>=try pst_rtf_text("{\\rtf1 good}}")
+        assert extra is .None
+        let binary:Option<str>=try pst_rtf_text("{\\rtf1 {\\pict\\bin4 abcd}}")
+        assert binary is .None
+        let unicode:Option<str>=try pst_rtf_text("{\\rtf1 \\u-10179?}")
+        assert unicode is .None
+        assert pst_rtf_text("{\\rtf1\\ansi\\uc1 \\u-10179?\\u-8704? caf\\'e9}")?=="😀 café"
+        assert pst_rtf_text("{\\rtf1 \\uc1\\u233\\'e9 \\'80 \\'93a\\'94}")?=="é € “a”"
+        assert pst_rtf_text("{\\rtf1 \\uc0\\u233{\\uc2\\u231ab}\\u224}")?=="éçà"
+        assert pst_rtf_text("{\\rtf1\\ansi\\ansicpg1252 \\u233\\emdash visible}")?=="évisible"
+        assert pst_rtf_text("{\\rtf1{\\ansicpg1251 \\'e9}\\'e9}")?=="йé"
+        assert pst_rtf_text("{\\rtf1\\ansicpg932 \\'93\\'fa\\'96\\'7b}")?=="日本"
+        let truncated:Option<str>=try pst_rtf_text("{\\rtf1\\ansicpg932 \\'93}")
+        assert truncated is .None
+        let wrong_page:Option<str>=try pst_rtf_text("{\\rtf1\\ansicpg99999 \\'e9}")
+        assert wrong_page is .None
+        let fake:Option<str>=try pst_rtf_text("{\\rtfake hi}")
+        assert fake is .None
+        let broken_hex:Option<str>=try pst_rtf_text("{\\rtf1 \\'zz}")
+        assert broken_hex is .None
+        let undefined_hex:Option<str>=try pst_rtf_text("{\\rtf1 \\'81}")
+        assert undefined_hex is .None
+        let missing_fallback:Option<str>=try pst_rtf_text("{\\rtf1 \\uc1\\u233}")
+        assert missing_fallback is .None
+        assert pst_rtf_text("{\\rtf1 \\u32768?}")?==pst_rtf_text("{\\rtf1 \\u-32768?}")?
+        assert pst_rtf_text("{\\rtf1 \\u55357?\\u56832?}")?=="😀"
+        let overflow:Option<str>=try pst_rtf_text("{\\rtf1 \\u65536?}")
+        assert overflow is .None
+        let bad_number:Option<str>=try pst_rtf_text("{\\rtf1 \\u-32769?}")
+        assert bad_number is .None
+    }
+}

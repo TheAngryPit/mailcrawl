@@ -1,0 +1,18 @@
+namespace mailcrawl
+
+test "thread reading preserves body bytes and later SQLite errors take priority" {
+    provide {SQLite,std.Unsafe} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        batch(mut db,"CREATE TABLE accounts(account_id INTEGER); INSERT INTO accounts VALUES(1); CREATE TABLE threads(thread_pk INTEGER,account_id INTEGER,gmail_thread_id TEXT,change_seq INTEGER); INSERT INTO threads VALUES(1,1,'abcdef',1); CREATE TABLE messages(msg_pk INTEGER,thread_pk INTEGER,account_id INTEGER,gmail_message_id TEXT,internal_date INTEGER,gmail_history_id TEXT,body_text_raw,body_text,rfc822_message_id TEXT,in_reply_to TEXT,from_hdr TEXT,to_hdr TEXT,cc_hdr TEXT,reply_to_hdr TEXT,subject TEXT,is_from_me INTEGER,text_rule INTEGER,door TEXT); CREATE TABLE attachments(msg_pk INTEGER,att_pk INTEGER,filename TEXT,mime_type TEXT); CREATE TABLE message_labels(msg_pk INTEGER,account_id INTEGER,gmail_label_id TEXT); CREATE TABLE labels(account_id INTEGER,gmail_label_id TEXT); CREATE TABLE headers(msg_pk INTEGER,name TEXT,value TEXT); INSERT INTO messages(msg_pk,thread_pk,account_id,gmail_message_id,internal_date,body_text_raw,text_rule,door) VALUES(1,1,1,'one',1,char(65279)||'a'||char(0)||'b',1,'owner-export');")?
+        let (_,items)=load_thread(mut db,"abcdef",true)?
+        assert items.len()==1
+        assert items[0].body=="\u{feff}a\0b"
+        batch(mut db,"UPDATE messages SET door='agent-fetch'; INSERT INTO messages(msg_pk,thread_pk,account_id,gmail_message_id,internal_date,body_text_raw,text_rule,door) VALUES(2,1,1,'two',2,x'80',1,'owner-export');")?
+        assert try {let _=load_thread(mut db,"abcdef",true)?;false} catch {SqlError {code}=>code==1,_=>?}
+        batch(mut db,"UPDATE messages SET body_text_raw=cast(x'80' AS text) WHERE msg_pk=2;")?
+        assert try {let _=load_thread(mut db,"abcdef",true)?;false} catch {SqlError {code}=>code==20,_=>?}
+        batch(mut db,"UPDATE messages SET body_text_raw='ok' WHERE msg_pk=2;")?
+        assert try {let _=load_thread(mut db,"abcdef",true)?;false} catch {Failure {status,..}=>status==2,_=>?}
+    }
+}

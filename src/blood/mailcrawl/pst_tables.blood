@@ -1,0 +1,280 @@
+namespace mailcrawl
+
+@derive(Copy)
+priv struct PstColumn { key:u64, kind:u64, offset:u64, size:u64, bit:u64 }
+priv struct PstTableValue { nid:u64, data:Vec<u8> }
+priv struct PstTable { matrix:Vec<u8>, columns:Vec<PstColumn>, width:u64, bitmap:u64, index:u64, values:Vec<PstTableValue>, external:bool, last_rows:u64, rowcount:u64 }
+
+priv fn pst_table_parse(data:PstHeap,external:Option<Vec<u8>>,last_rows:u64,row_bytes:u64) -> PstTable fails {std.Malformed} {
+    pst_ndb_ck(data.pages.len()>0 && data.pages[0].len()>=12 && data.pages[0][2]==236 && data.pages[0][3]==124)?
+    let h=pst_heap_item(data,pst_ndb_le(data.pages[0],4,4)?)?
+    pst_ndb_ck(h.len()>=22 && h[0]==124)?
+    let count=h[1].to_u64()
+    pst_ndb_ck(count>0 && h.len()==22+count*8)?
+    let a=pst_ndb_le(h,2,2)?
+    let b=pst_ndb_le(h,4,2)?
+    let bitmap=pst_ndb_le(h,6,2)?
+    let width=pst_ndb_le(h,8,2)?
+    pst_ndb_ck(a<=b && b<=bitmap && bitmap<width && width-bitmap>=(count+7)/8)?
+    let cols=Vec.new<PstColumn>()
+    for i in 0..count {
+        let o=22+i*8
+        let col=PstColumn {kind:pst_ndb_le(h,o,2)?,key:pst_ndb_le(h,o+2,2)?,offset:pst_ndb_le(h,o+4,2)?,size:h[o+6].to_u64(),bit:h[o+7].to_u64()}
+        pst_ndb_ck(col.size>0 && col.offset<=bitmap && col.size<=bitmap-col.offset && col.bit<count)?
+        for existing in cols {pst_ndb_ck(existing.key!=col.key && existing.bit!=col.bit && (existing.offset+existing.size<=col.offset || col.offset+col.size<=existing.offset))?}
+        cols.push(col)
+    }
+    let id=pst_ndb_le(h,14,4)?
+    let is_external=external is .Some(_)
+    let matrix=if id==0 {Vec.new<u8>()} else if (id & 31)==0 {pst_heap_item(data,id)?} else {
+        let .Some(m)=external else {fail std.Malformed {at:0}}
+        m.clone()
+    }
+    pst_ndb_ck(matrix.len()%width==0 && matrix.len()/width<=100000)?
+    let table=PstTable {matrix:matrix,columns:cols,width:width,bitmap:bitmap,index:pst_ndb_le(h,10,4)?,values:[],external:is_external,last_rows:last_rows,rowcount:0}
+    table.rowcount=pst_table_index(data,table,row_bytes)?
+    table
+}
+priv fn pst_table_has(t:PstTable,row:u64,c:PstColumn) -> bool {
+    let i=row*t.width+t.bitmap+(c.bit/8)
+    (t.matrix[i] & (128u8 >> (c.bit%8).to_u8()))!=0
+}
+priv fn pst_table_col(t:PstTable,key:u64) -> Option<PstColumn> {
+    for c in t.columns {if c.key==key {return .Some(c)}}
+    .None
+}
+@derive(Copy)
+priv struct PstIndexRef { hid:u64, level:u64, low:u64, high:u64, check_low:bool }
+priv fn pst_table_index(data:PstHeap,t:PstTable,row_bytes:u64) -> u64 fails {std.Malformed} {
+    let header=pst_heap_item(data,t.index)?
+    pst_ndb_ck(header.len()==8 && header[0]==181 && header[1]==4 && header[2].to_u64()==row_bytes && header[3]<=7)?
+    let root=pst_ndb_le(header,4,4)?
+    let rows=t.matrix.len()/t.width
+    if root==0 {pst_ndb_ck(rows==0)?; return 0}
+    let .Some(col)=pst_table_col(t,26610) else {fail std.Malformed {at:0}}
+    pst_ndb_ck(col.kind==3 && col.size==4)?
+    let pending:Vec<PstIndexRef>=[PstIndexRef {hid:root,level:header[3].to_u64(),low:0,high:4294967296,check_low:false}]
+    let seen=Vec.filled(rows,false)
+    let count=0u64
+    let previous=0u64
+    let have=false
+    let visited=0u64
+    while !pending.is_empty() {
+        visited+=1
+        pst_ndb_ck(visited<=100000)?
+        let r=pending.pop() ?? fail std.Malformed {at:0}
+        let data_page=pst_heap_item(data,r.hid)?
+        let stride=if r.level==0 {4+row_bytes} else {8u64}
+        pst_ndb_ck(data_page.len()>0 && data_page.len()%stride==0 && pending.len()<=100000)?
+        let n=data_page.len()/stride
+        let prior=0u64
+        for i in 0..n {
+            let key=pst_ndb_le(data_page,i*stride,4)?
+            pst_ndb_ck(key>=r.low && key<r.high && (i==0 || key>prior))?
+            if i==0 && r.check_low {pst_ndb_ck(key==r.low)?}
+            prior=key
+        }
+        if r.level>0 {
+            let i=n
+            while i>0 {
+                i-=1
+                let low=pst_ndb_le(data_page,i*stride,4)?
+                let high=if i+1<n {pst_ndb_le(data_page,(i+1)*8,4)?} else {r.high}
+                let child=pst_ndb_le(data_page,i*8+4,4)?
+                pst_ndb_ck(child!=0 && high>low)?
+                pending.push(PstIndexRef {hid:child,level:r.level-1,low:low,high:high,check_low:true})
+            }
+        } else {
+            for i in 0..n {
+                let key=pst_ndb_le(data_page,i*stride,4)?
+                let slot=pst_ndb_le(data_page,i*stride+4,row_bytes)?
+                pst_ndb_ck((!have || key>previous) && slot<rows && !seen[slot] && pst_table_has(t,slot,col))?
+                pst_ndb_ck(pst_ndb_le(t.matrix,slot*t.width+col.offset,4)?==key)?
+                previous=key;have=true;seen[slot]=true;count+=1
+            }
+        }
+    }
+    for i in 0..rows {pst_ndb_ck(seen[i]==(i<count))?}
+    if t.external {
+        pst_ndb_ck(t.last_rows<=rows && count<=rows && (rows==0 || count>rows-t.last_rows))?
+    } else {pst_ndb_ck(count==rows)?}
+    count
+}
+priv fn pst_table_ids_from(t:PstTable) -> Vec<u64> fails {std.Malformed} {
+    let rows=t.rowcount
+    let .Some(c)=pst_table_col(t,26610) else {fail std.Malformed {at:0}}
+    pst_ndb_ck(c.kind==3 && c.size==4)?
+    let ids=Vec.new<u64>()
+    for i in 0..rows {
+        pst_ndb_ck(pst_table_has(t,i,c))?
+        ids.push(pst_ndb_le(t.matrix,i*t.width+c.offset,4)?)
+    }
+    ids
+}
+priv fn pst_table_string(data:PstHeap,t:PstTable,row:u64,key:u64,codepage:u64) -> str needs {Unicode} fails {std.Malformed} {
+    let .Some(c)=pst_table_col(t,key) else {return "null"}
+    if !pst_table_has(t,row,c) {return "null"}
+    pst_ndb_ck((c.kind==31 || c.kind==30) && c.size==4)?
+    let id=pst_ndb_le(t.matrix,row*t.width+c.offset,4)?
+    if id==0 {return "\"\""}
+    let bytes=if (id & 31)==0 {pst_heap_item(data,id)?} else {
+        let bytes=Vec.new<u8>()
+        let found=false
+        for value in t.values {
+            if value.nid==id {bytes=value.data.clone(); found=true;break}
+        }
+        pst_ndb_ck(found)?
+        bytes
+    }
+    let val=if c.kind==31 {pst_unicode_property(bytes)?} else {pst_string8(bytes,codepage)?}
+    std.json.encode(val)
+}
+priv fn pst_recipients_table(data:PstHeap,t:PstTable,codepage:u64) -> str needs {Unicode} fails {std.Malformed} {
+    let rows=t.rowcount
+    let out="["
+    for i in 0..rows {
+        let role="null"
+        if pst_table_col(t,3093) is .Some(c) {
+            if pst_table_has(t,i,c) {pst_ndb_ck(c.kind==3 && c.size==4)?;role="${pst_ndb_le(t.matrix,i*t.width+c.offset,4)?}"}
+        }
+        let name=pst_table_string(data,t,i,12289,codepage)?
+        let typ=pst_table_string(data,t,i,12290,codepage)?
+        let email=pst_table_string(data,t,i,12291,codepage)?
+        let smtp=pst_table_string(data,t,i,14846,codepage)?
+        if i>0 {out.push(",")}
+        out.push("{\"type\":$role,\"name\":$name,\"address_type\":$typ,\"email\":$email,\"smtp\":$smtp}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn pst_table_external(fd:std.os.Fd,mut c:PstNdbCursor,data:PstHeap,sub:u64,readvalues:bool) -> PstTable needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    pst_ndb_ck(data.pages.len()>0 && data.pages[0].len()>=12 && data.pages[0][2]==236 && data.pages[0][3]==124)?
+    let h=pst_heap_item(data,pst_ndb_le(data.pages[0],4,4)?)?
+    pst_ndb_ck(h.len()>=22)?
+    let id=pst_ndb_le(h,14,4)?
+    let nodes=pst_subnodes(fd,mut c,sub)?
+    let contents=Vec.new<u8>()
+    let last_rows=0u64
+    if id!=0 && (id & 31)!=0 {
+        let found=false
+        let capacity=8184-c.width
+        let width=pst_ndb_le(h,8,2)?
+        pst_ndb_ck(width>0 && width<=capacity)?
+        for n in nodes {
+            if n.nid!=id {continue}
+            pst_ndb_ck(n.sub==0)?
+            let iter=pst_data_iter(n.bid,16777216)
+            let prior=0u64
+            while true {
+                let .Some(page)=pst_data_next(fd,mut c,mut iter)? else {break}
+                pst_ndb_ck(prior==0 || prior==capacity || prior==(capacity/width)*width)?
+                prior=page.len()
+                pst_ndb_ck(prior>0 && prior<=capacity)?
+                let used=(page.len()/width)*width
+                pst_ndb_ck(used>0)?
+                last_rows=used/width
+                for byte in page[..used] {contents.push(byte)}
+            }
+            pst_ndb_ck(prior==capacity || prior%width==0)?
+            found=true
+            break
+        }
+        pst_ndb_ck(found)?
+    }
+    let table=pst_table_parse(data,if id!=0 && (id & 31)!=0 {.Some(contents)} else {.None},last_rows,c.width/2)?
+    let rows=table.rowcount
+    if !readvalues {return table}
+    let bytes=0u64
+    for key in [12289u64,12290,12291,14846] {
+        let .Some(col)=pst_table_col(table,key) else {continue}
+        pst_ndb_ck((col.kind==31 || col.kind==30) && col.size==4)?
+        for row in 0..rows {
+            if !pst_table_has(table,row,col) {continue}
+            let nid=pst_ndb_le(table.matrix,row*table.width+col.offset,4)?
+            if nid==0 || (nid & 31)==0 {continue}
+            pst_ndb_ck((nid & 31)==31)?
+            let cached=false
+            for value in table.values {if value.nid==nid {cached=true;break}}
+            if cached {continue}
+            let found=false
+            for n in nodes {
+                if n.nid!=nid {continue}
+                pst_ndb_ck(n.sub==0 && bytes<=16777216)?
+                let value=pst_data(fd,mut c,n.bid,16777216-bytes)?
+                bytes+=value.len()
+                table.values.push(PstTableValue {nid:nid,data:move value})
+                found=true
+                break
+            }
+            pst_ndb_ck(found)?
+        }
+    }
+    table
+}
+fn pst_table_ids_with_subnodes(fd:std.os.Fd,mut c:PstNdbCursor,data:PstHeap,sub:u64) -> Vec<u64> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    pst_table_ids_from(pst_table_external(fd,mut c,data,sub,false)?)?
+}
+fn pst_recipients_with_subnodes(fd:std.os.Fd,mut c:PstNdbCursor,data:PstHeap,sub:u64,codepage:u64) -> str needs {Unicode,std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    pst_recipients_table(data,pst_table_external(fd,mut c,data,sub,true)?,codepage)?
+}
+
+test "PST table rows preserve the order and recipient fields" {
+    provide {Unicode} {
+        let bytes=std.enc.base64_decode_vec("0gDsfAABAAAAAAAAwQBsAHYAYQByAG8AIAA92OzcYQBAAGUAeABhAG0AcABsAGUALgBjAG8AbQBiAEAAZQB4AGEAbQBwAGwAZQAuAGMAbwBtAAkAAAABAAAAAQAAACAAAABAAAAA+AMAAAABAAAAAgAAAGAAAACAAAAA+AMAAAABAAAACQAAAAAAAAC1BAQAwAAAAHwFFAAUABQAFQDgAAAAoAAAAAAAAAADAPJnAAAEAAMA82cEAAQBAwAVDAgABAIfAAEwDAAEAx8A/jkQAAQECAAAAAwAHgA4ADgAUgB8AIwAlADSAA==",.Standard) ?? fail std.Malformed {at:0}
+        let heap=PstHeap {pages:[bytes]}
+        let table=pst_table_parse(heap,.None,0,4)?
+        assert pst_table_ids_from(table)?==[9u64,3u64]
+        assert pst_recipients_table(heap,table,0)?=="[{\"type\":1,\"name\":\"Álvaro 📬\",\"address_type\":null,\"email\":null,\"smtp\":\"a@example.com\"},{\"type\":2,\"name\":\"\",\"address_type\":null,\"email\":null,\"smtp\":\"b@example.com\"}]"
+        heap.pages[0][124]=4
+        let rejected:Option<PstTable>=try pst_table_parse(heap,.None,0,4)
+        assert rejected is .None
+    }
+}
+
+test "PST table reads rows and strings on a later heap page" {
+    provide {Unicode} {
+        let first=std.enc.base64_decode_vec("EgDsfMAAAQAAAAAAZmlsbGVyAQAAAAwAEgA=",.Standard)?
+        let later=std.enc.base64_decode_vec("fABBAGwAdgBhAHIAbwBCAGUAYQB0AHIAaQB6AAkAAAABAAAAIAABAOADAAAAAQAAAEAAAQDgAwAAAAEAAAAJAAAAAAAAALUEBACAAAEAfAMMAAwADAANAKAAAQBgAAEAAAAAAAMA8mcAAAQAAwDzZwQABAEfAAEwCAAEAgYAAAACAA4AHAA2AEYATgB8AA==",.Standard)?
+        let heap=PstHeap {pages:[first,later]}
+        let table=pst_table_parse(heap,.None,0,4)?
+        assert pst_table_ids_from(table)?==[9u64,3u64]
+        assert pst_recipients_table(heap,table,0)?=="[{\"type\":null,\"name\":\"Alvaro\",\"address_type\":null,\"email\":null,\"smtp\":null},{\"type\":null,\"name\":\"Beatriz\",\"address_type\":null,\"email\":null,\"smtp\":null}]"
+        table.matrix[8]=31
+        table.matrix[9]=0
+        table.matrix[10]=0
+        table.matrix[11]=0
+        table.values.push(PstTableValue {nid:31,data:[69u8,0u8,120u8,0u8,116u8,0u8]})
+        assert pst_recipients_table(heap,table,0)?=="[{\"type\":null,\"name\":\"Ext\",\"address_type\":null,\"email\":null,\"smtp\":null},{\"type\":null,\"name\":\"Beatriz\",\"address_type\":null,\"email\":null,\"smtp\":null}]"
+        heap.pages[1][64]=2
+        let malformed:Option<PstTable>=try pst_table_parse(heap,.None,0,4)
+        assert malformed is .None
+    }
+}
+
+test "PST row index rejects missing inline rows and dead space before the last external block" {
+    let bytes=std.enc.base64_decode_vec("0gDsfAABAAAAAAAAwQBsAHYAYQByAG8AIAA92OzcYQBAAGUAeABhAG0AcABsAGUALgBjAG8AbQBiAEAAZQB4AGEAbQBwAGwAZQAuAGMAbwBtAAkAAAABAAAAAQAAACAAAABAAAAA+AMAAAABAAAAAgAAAGAAAACAAAAA+AMAAAABAAAACQAAAAAAAAC1BAQAwAAAAHwFFAAUABQAFQDgAAAAoAAAAAAAAAADAPJnAAAEAAMA82cEAAQBAwAVDAgABAIfAAEwDAAEAx8A/jkQAAQECAAAAAwAHgA4ADgAUgB8AIwAlADSAA==",.Standard)?
+    let heap=PstHeap {pages:[bytes]}
+    let table=pst_table_parse(heap,.None,0,4)?
+    for _ in 0..table.width {table.matrix.push(0)}
+    let missing:Option<u64>=try pst_table_index(heap,table,4)
+    assert missing is .None
+    table.external=true
+    table.last_rows=1
+    let before_last:Option<u64>=try pst_table_index(heap,table,4)
+    assert before_last is .None
+    table.last_rows=2
+    assert pst_table_index(heap,table,4)?==2
+}
+
+test "ANSI attachment row indexes use two-byte slots and four-byte identifiers" {
+    let bytes=std.enc.base64_decode_vec("hwDsfKAAAAAAAAAAcwB5AG4AdABoAGUAdABpAGMALgBiAGkAbgAFBAAAAQAAACAAAAAAUAAAAQAAAPgFBAAAAAC1BAIAYAAAAHwFFAAUABQAFQCAAAAAQAAAAAAAAAADAPJnAAAEAAMA82cEAAQBHwABMAgABAIDACAODAAEAwMABTcQAAQEBQAAAAwAJgA7AEEASQCHAA==",.Standard)?
+    let heap=PstHeap {pages:[bytes]}
+    let table=pst_table_parse(heap,.None,0,2)?
+    assert pst_table_ids_from(table)?==[1029u64]
+    let wrong_layout:Option<PstTable>=try pst_table_parse(heap,.None,0,4)
+    assert wrong_layout is .None
+    heap.pages[0][63]=1
+    let bad_slot:Option<PstTable>=try pst_table_parse(heap,.None,0,2)
+    assert bad_slot is .None
+}

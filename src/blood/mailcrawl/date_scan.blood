@@ -1,0 +1,111 @@
+namespace mailcrawl
+
+@derive(std.Json)
+struct FoundDate {at:i64,kind:str}
+struct DatePatterns {matchers:Vec<regex.Matcher>}
+priv struct ObservedSpan {start:u64,end:u64}
+
+fn date_patterns() -> DatePatterns fails {std.Malformed} {
+    let names="(października|φεβρουαρίου|de setembre|σεπτεμβρίου|de novembre|de desembre|ιανουαρίου|septiembre|δεκεμβρίου|de febrer|fevereiro|de juliol|αυγούστου|september|septembre|settembre|d’octubre|οκτωβρίου|listopada|listopadu|noviembre|νοεμβρίου|листопада|diciembre|de gener|stycznia|febbraio|februari|february|kwietnia|απριλίου|července|augustus|sierpnia|setembro|września|сентября|november|novembre|novembro|december|dezember|dezembro|dicembre|décembre|prosince|gennaio|janeiro|januari|january|janvier|febrero|februar|février|февраля|de març|μαρτίου|березня|d’abril|de maig|czerwca|de juny|haziran|ιουνίου|juillet|ιουλίου|augusti|ağustos|d’agost|августа|вересня|october|octobre|octubre|oktober|ottobre|outubro|октября|अक्टूबर|grudnia|декабря|januar|января|lutego|лютого|فبراير|फ़रवरी|března|aprile|апреля|квітня|अप्रैल|května|maggio|травня|giugno|června|червня|luglio|temmuz|agosto|august|серпня|سبتمبر|सितंबर|жовтня|أكتوبر|ноября|نوفمبر|aralık|грудня|ديسمبر|दिसंबर|enero|ledna|січня|يناير|जनवरी|února|şubat|maart|marca|march|marco|marts|marzo|março|марта|मार्च|abril|april|avril|dubna|nisan|أبريل|mayıs|μαΐου|junho|junio|يونيو|julho|julio|lipca|липня|يوليو|जुलाई|srpna|أغسطس|अगस्त|eylül|října|kasım|नवंबर|ocak|mars|mart|märz|مارس|maio|maja|mayo|مايو|juin|june|juni|июня|juli|july|июля|août|září|ekim|jan|feb|mar|apr|mai|maj|may|mei|мая|jun|जून|jul|aug|sep|oct|nov|十一月|dec|十二月|一月|二月|三月|四月|मई|五月|六月|七月|八月|九月|十月)"
+    let d="([0-9]{1,2})"
+    let year="([0-9]{4})"
+    let spaces="[ \\t\\n\\r\\f\\x0b]+"
+    let de=std.text.join([spaces.clone(),"de",spaces.clone()],"")
+    let patterns=[
+        "([0-9]{4})-([0-9]{2})-([0-9]{2})",
+        std.text.join([d.clone(),de.clone(),names.clone(),de.clone(),year.clone()],""),
+        std.text.join([d.clone(),"\\.\\s*",names.clone(),spaces.clone(),year.clone()],""),
+        std.text.join([d.clone(),spaces.clone(),names.clone(),spaces.clone(),year.clone()],""),
+        std.text.join([names.clone(),spaces.clone(),d.clone(),",?",spaces.clone(),year.clone()],""),
+        "([0-9]{4})年([0-9]{1,2})月([0-9]{1,2})日",
+        "([0-9]{4})년\\s*([0-9]{1,2})월\\s*([0-9]{1,2})일",
+        "at[eé] dia ([0-9]{1,2})(?: de ([a-zç]{3,12}))?(?: de ([0-9]{4}))?"
+    ]
+    let out=Vec.new<regex.Matcher>()
+    for p in patterns {out.push(pattern(p)?)}
+    DatePatterns {matchers:move out}
+}
+
+test "calendar matcher compiles each language and date layout" {
+    let re=date_patterns()?
+    assert re.matchers.len()==8
+    assert regex.find(re.matchers[1],"plazo 15 de marzo de 2025") is .Some(_)
+}
+priv fn date_boundary(text:str,left:u64,right:u64,k:u64) -> bool {
+    if k==0 || k==7 {
+        return (left==0 || !ascii_word(text.byte(left-1))) && (right==text.len() || !ascii_word(text.byte(right)))
+    }
+    (left==0 || !std.text.is_ascii_digit(text.byte(left-1))) && (k>=5 || right==text.len() || !std.text.is_ascii_digit(text.byte(right)))
+}
+
+priv fn parsed_day(k:u64,one:str,two:str,three:str,hint:CalendarDay) -> CalendarDay {
+    let a=std.num.parse_u64(one) ?? 0
+    let b=std.num.parse_u64(two) ?? 0
+    let c=std.num.parse_u64(three) ?? 0
+    if k==0 || k==5 || k==6 {return CalendarDay {year:a,month:b,day:c}}
+    if k==4 {return CalendarDay {year:c,month:month_name(one),day:b}}
+    if k==7 {
+        let year=if three=="" {hint.year} else {c}
+        let month=if two=="" {hint.month} else {month_name(two)}
+        if two=="" && three=="" && a<hint.day {
+            month=month+1
+            if month==13 {month=1;year=year+1}
+        }
+        return CalendarDay {year:year,month:month,day:a}
+    }
+    CalendarDay {year:c,month:month_name(two),day:a}
+}
+
+fn scan_dates(patterns:DatePatterns,text:str,hint:CalendarDay,mut dates:Vec<FoundDate>) needs {Unicode} {
+    let spans=Vec.new<ObservedSpan>()
+    let digit=false
+    for i in 0..text.len() {if std.text.is_ascii_digit(text.byte(i)) {digit=true;break}}
+    if !digit {return}
+    for k in 0..patterns.matchers.len() {
+        let from:u64=0
+        while from<text.len() && dates.len()<8 {
+            let cap=patterns.matchers[k].captures_at(text,from) ?? break
+            let (left,right)=cap.group(0) ?? break
+            if right<=from {break}
+            if !date_boundary(text,left,right,k) {
+                from=left+std.text.scalar_len(text.byte(left))
+                continue
+            }
+            from=right
+            let overlap=false
+            for s in spans {if s.end>left && s.start<right {overlap=true;break}}
+            if overlap {continue}
+            let day=parsed_day(k,cap.text(text,1) ?? "",cap.text(text,2) ?? "",cap.text(text,3) ?? "",hint)
+            let stamp=day_stamp(day)
+            if stamp==0 {continue}
+            let kind=if k==7 {"deadline"} else {date_kind(text,left)}
+            dates.push(FoundDate {at:stamp,kind:move kind})
+            spans.push(ObservedSpan {start:left,end:right})
+        }
+    }
+}
+test "calendar dates preserve language, priority, scope and day precision" {
+    provide {Unicode} {
+        let p=date_patterns()?
+        let hint=CalendarDay {year:2024,month:12,day:31}
+        let examples=["plazo 15 de marzo de 2025","échéance 15 mars 2025","frist 15. märz 2025",
+            "期限 2025年3月15日","마감 2025년 3월 15일","due March 15, 2025","prazo 15 de março de 2025",
+            "até dia 15 de março de 2025","deadline 2025-03-15","reunião 15 março 2025","会議 2025年3月15日",
+            "बैठक 15 मार्च 2025","recall 2025-03-15","plazox 15 de marzo de 2025","xéchéance 15 mars 2025"]
+        for n in 0..examples.len() {
+            let hits=Vec.new<FoundDate>()
+            scan_dates(p,std.text.lower(examples[n]),hint,mut hits)
+            assert hits.len()==1
+            assert hits[0].at==1741996800
+            let expected=if n==7 {"date"} else if n<9 {"deadline"} else if n<12 {"meeting"} else {"date"}
+            assert append_suffix(examples[n],hits[0].kind)==append_suffix(examples[n],expected)
+        }
+        let dates=Vec.new<FoundDate>()
+        scan_dates(p,"prazo ١٥ de marzo de ٢٠٢٥ 2025-02-29 até dia 5 2024-02-29",hint,mut dates)
+        assert dates.len()==2 && dates[0].at==1709164800 && dates[1].at==1736035200
+        assert date_hint(dates[0].at,0).day==29
+        assert day_stamp(date_hint(4102444800,0))==4102444800
+        assert day_stamp(CalendarDay {year:2100,month:2,day:29})==0
+        assert text_prefix("🐝Olá",2)=="🐝O"
+    }
+}

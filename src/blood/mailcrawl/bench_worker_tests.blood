@@ -1,0 +1,18 @@
+namespace mailcrawl
+test "benchmark scripted vector and worker RSS are bounded" {
+ provide {BenchSystem} {
+  let a=bench_scripted("vec-only")
+  let b=bench_scripted("image")
+  assert a[0]==1.0 && b[1]==1.0 && a.len()==768
+  assert bench_rss()?>0
+ }
+}
+test "benchmark truncation respects character and token limits" {
+ assert bench_truncate("á b  c d",2)=="á b"
+ assert bench_truncate("one two",2)=="one two"
+ assert bench_truncate("123456789",2)=="12345678"
+}
+test "benchmark worker protocol decodes little-endian lengths" {
+ let bytes=[5u8,4,3,2,1,0,0,0]
+ assert bench_u64(bytes,0)==0x0000000102030405u64
+}

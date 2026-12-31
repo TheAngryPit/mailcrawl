@@ -1,0 +1,74 @@
+namespace mailcrawl
+@derive(std.Json)
+struct BenchEmbedReport {images:u64,images_per_min:f64,load_s:f64,model_id:str,name:str,peak_rss_mb:f64,texts:u64,texts_per_min:f64}
+@derive(std.Json)
+struct BenchPair {cosine_mean:Option<f64>,cosine_min:Option<f64>,knn_top10_overlap:f64,left:str,right:str}
+@derive(std.Json)
+struct BenchDecision {accuracy:Option<f64>,compared:u64,embedder:str,matched:u64}
+@derive(std.Json)
+struct BenchLayer {layer:u64,compared:u64,jaccard_at_1:Option<f64>,overlap_at_1:Option<f64>,recall:Map<str,f64>,vote_f1_at_10:Option<f64>}
+@derive(std.Json)
+struct BenchLabelReport {embedder:str,categories:BenchLabelScore,layers:Vec<BenchLayer>}
+@derive(std.Json)
+struct BenchCounts {counts:Map<str,u64>,layer:u64}
+@derive(std.Json)
+struct BenchBase {account:str,embedders:Vec<BenchEmbedReport>,markdown:str,ok:bool,pairs:Vec<BenchPair>,n_image_only:u64,n_with_images:u64,sample:u64,sampled_images:u64,sampled_texts:u64,source_read_only:bool,truth:str,vector_db:str}
+fn bench_report_stats(row:BenchMeasured) -> BenchEmbedReport {
+ let text_s=row.stats.text_ns.to_f64()/1000000000.0
+ let image_s=row.stats.image_ns.to_f64()/1000000000.0
+ BenchEmbedReport {images:row.images,images_per_min:if image_s>0.0 {row.images.to_f64()*60.0/image_s} else {0.0},load_s:row.stats.load_ns.to_f64()/1000000000.0,model_id:row.model.clone(),name:row.name.clone(),peak_rss_mb:row.stats.rss_bytes.to_f64()/1048576.0,texts:row.texts,texts_per_min:if text_s>0.0 {row.texts.to_f64()*60.0/text_s} else {0.0}}
+}
+fn bench_cell(x:Option<f64>) -> str {if x is .Some(n) {std.text.fmt_f64_fixed(n,3)} else {"n/a"}}
+fn bench_layer(n:u64,s:BenchLabelScore) -> BenchLayer {BenchLayer {layer:n,compared:s.compared,jaccard_at_1:s.jaccard_at_1,overlap_at_1:s.overlap_at_1,recall:s.recall.clone(),vote_f1_at_10:s.vote_f1_at_10}}
+fn bench_report(mut db:Connection,a:Args,sample:u64,truth:str,inputs:Vec<BenchInput>,labels:Map<u64,BenchLabels>,measured:Vec<BenchMeasured>,path:str) -> str needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+ let reports=Vec<BenchEmbedReport>.new()
+ let decisions=Vec<BenchDecision>.new()
+ let label_reports=Vec<BenchLabelReport>.new()
+ for row in measured {
+  reports.push(bench_report_stats(row))
+  if truth=="labels" {label_reports.push(BenchLabelReport {embedder:row.name.clone(),categories:bench_label_score(row.vectors,labels,0),layers:[bench_layer(1,bench_label_score(row.vectors,labels,1)),bench_layer(2,bench_label_score(row.vectors,labels,2))]})}
+  else {let (compared,matched)=bench_accuracy(row.vectors);decisions.push(BenchDecision {embedder:row.name.clone(),compared,matched,accuracy:if compared==0 {.None} else {.Some(matched.to_f64()/compared.to_f64())}})}
+ }
+ let pairs=Vec<BenchPair>.new()
+ for i in 0..measured.len() {for j in i+1..measured.len() {
+  let left=measured[i];let right=measured[j]
+  require(left.items.len()==right.items.len())?
+  let sum=0.0f64;let min=1.0f64
+  for n in 0..left.items.len() {let score=bench_cosine(left.items[n],right.items[n]);sum=sum+score;if score<min {min=score}}
+  pairs.push(BenchPair {left:left.name.clone(),right:right.name.clone(),cosine_min:if left.items.is_empty() {.None} else {.Some(min)},cosine_mean:if left.items.is_empty() {.None} else {.Some(sum/left.items.len().to_f64())},knn_top10_overlap:bench_overlap(left.vectors,right.vectors)})
+ }}
+ let md=std.bytes.Bytes.new()
+ if truth=="labels" {md.push_str("| embedder | load_s | texts/min | images/min | peak_rss_mb |\n| --- | --- | --- | --- | --- |\n")}
+ else {md.push_str("| embedder | load_s | texts/min | images/min | peak_rss_mb | human_accuracy |\n| --- | --- | --- | --- | --- | --- |\n")}
+ for i in 0..reports.len() {
+  let r=reports[i]
+  md.push_str(std.text.join(["| ",r.name.clone()," | ",std.text.fmt_f64_fixed(r.load_s,3)," | ",std.text.fmt_f64_fixed(r.texts_per_min,3)," | ",std.text.fmt_f64_fixed(r.images_per_min,3)," | ",std.text.fmt_f64_fixed(r.peak_rss_mb,3)," |"],""))
+  if truth!="labels" {md.push_str(std.text.join([" ",bench_cell(decisions[i].accuracy)," (n=",dec(decisions[i].compared),") |"],""))}
+  md.push_byte(10)
+ }
+ if truth=="labels" {
+  md.push_str("\n| embedder | layer | overlap@1 | jaccard@1 | vote_f1@10 |\n| --- | --- | --- | --- | --- |\n")
+  for report in label_reports {
+   for layer in report.layers {md.push_str(std.text.join(["| ",report.embedder.clone()," | ",dec(layer.layer)," | ",bench_cell(layer.overlap_at_1)," | ",bench_cell(layer.jaccard_at_1)," | ",bench_cell(layer.vote_f1_at_10)," |\n"],""))}
+   let s=report.categories
+   md.push_str(std.text.join(["| ",report.embedder.clone()," | categories | ",bench_cell(s.overlap_at_1)," | ",bench_cell(s.jaccard_at_1)," | ",bench_cell(s.vote_f1_at_10)," |\n"],""))
+  }
+ }
+ md.push_str("\n| pair | cosine_min | cosine_mean | knn_top10_overlap |\n| --- | --- | --- | --- |\n")
+ for pair in pairs {md.push_str(std.text.join(["| ",pair.left.clone()," vs ",pair.right.clone()," | ",bench_cell(pair.cosine_min)," | ",bench_cell(pair.cosine_mean)," | ",std.text.fmt_f64_fixed(pair.knn_top10_overlap,3)," |\n"],""))}
+ let images=0u64;let with_images=0u64;let image_only=0u64;let human=0u64
+ for input in inputs {images=images+input.images.len();if !input.images.is_empty() {with_images=with_images+1};if input.row.image_only {image_only=image_only+1};if input.row.human!="" {human=human+1}}
+ let base=BenchBase {account:a.account.clone(),embedders:reports,markdown:md.to_str()?,ok:true,pairs,n_image_only:image_only,n_with_images:with_images,sample,sampled_images:images,sampled_texts:inputs.len(),source_read_only:true,truth:truth.clone(),vector_db:path.clone()}
+ if truth!="labels" {return sql(mut db,"SELECT json_set(?1,'$.decisions',json(?2),'$.n_human',cast(?3 AS integer))",[std.json.encode(base),std.json.encode(decisions),dec(human)])?}
+ let cats=Map<str,u64>.new();let layer1=Map<str,u64>.new();let layer2=Map<str,u64>.new();let n_labelled=0u64
+ for input in inputs {
+  if labels.get_cloned(input.row.pk) is .Some(found) {
+   n_labelled=n_labelled+1
+   for cat in found.categories {cats.insert(cat.clone(),(cats.get_cloned_str(cat) ?? 0)+1)}
+   for node in bench_label_set(found,1) {layer1.insert(node.clone(),(layer1.get_cloned_str(node) ?? 0)+1)}
+   for node in bench_label_set(found,2) {layer2.insert(node.clone(),(layer2.get_cloned_str(node) ?? 0)+1)}
+  }
+ }
+ let layers:Vec<BenchCounts>=[BenchCounts {layer:1,counts:move layer1},BenchCounts {layer:2,counts:move layer2}]
+ sql(mut db,"SELECT json_set(?1,'$.labels',json(?2),'$.n_labelled',cast(?3 AS integer),'$.per_category',json(?4),'$.per_layer',json(?5))",[std.json.encode(base),std.json.encode(label_reports),dec(n_labelled),std.json.encode(cats),std.json.encode(layers)])?
+}

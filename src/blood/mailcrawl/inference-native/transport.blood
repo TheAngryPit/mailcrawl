@@ -1,0 +1,170 @@
+namespace inference
+pub const CHILD_ARG:str = "--blood-inference-child"
+pub const MAX_IMAGE:u64 = 8388608
+pub const MAX_TEXT:u64 = 2097216
+pub const FRAME_RESPONSE:u64 = 6144
+pub linear struct Client {priv child:std.sys.IoChild,priv failed:bool}
+pub fn Client.open(model:str) -> Client needs {std.sys.Process} fails {std.Malformed,std.sys.IoError} {
+ Client.open_limit(model,2048)?
+}
+pub fn Client.open_limit(model:str,max_tokens:u64) -> Client needs {std.sys.Process} fails {std.Malformed,std.sys.IoError} {Client.open_mode(model,max_tokens,.Mlx)?}
+pub fn Client.open_mode(model:str,max_tokens:u64,mode:EngineMode) -> Client needs {std.sys.Process} fails {std.Malformed,std.sys.IoError} {
+ require(model.starts_with("/") && model.len()>1 && model.len()<4096 && max_tokens>=1 && max_tokens<=8192)?
+ let exe=std.sys.Process.self_path()?
+ spawn_client(exe,model,max_tokens,mode)?
+}
+priv fn spawn_client(exe:str,model:str,max_tokens:u64,mode:EngineMode) -> Client needs {std.sys.Process} fails {std.sys.IoError} {
+ let cmd=std.sys.command(exe)
+ std.sys.arg(mut cmd,CHILD_ARG)
+ cmd.env=.Some(["PATH=/nonexistent", "HF_HUB_OFFLINE=1",std.text.join(["MAILCRAWL_MLX_MODEL=",model.clone()],""),std.text.join(["MAILCRAWL_MLX_MAX_TOKENS=",std.text.show(max_tokens)],""),std.text.join(["MAILCRAWL_MLX_MODE=",if mode==.Gemma {"gemma"} else if mode==.Mlx8 {"mlx8"} else {"mlx"}],"")])
+ cmd.cwd="/"
+ std.sys.timeout(mut cmd,120000000000)
+ let opt=std.sys.SpawnOptions.piped()
+ opt.stderr=.Null
+ Client {child:std.sys.spawn_io(cmd,opt)?,failed:false}
+}
+pub fn Client.abort(move c:Client) needs {std.sys.Process} {
+ let Client {child,failed:_}=move c
+ std.sys.IoChild.abort(move child)
+}
+pub fn Client.finish(move c:Client) needs {std.sys.Process} fails {std.Malformed,std.sys.IoError} {
+ let Client {child,failed}=move c
+ let status=std.sys.IoChild.close_exit(move child)?
+ require(!failed && status==std.sys.Exit.Code {code:0})?
+}
+fn frame_size(header:[u8]) -> u64 {
+ header[1].to_u64()*16777216+header[2].to_u64()*65536+header[3].to_u64()*256+header[4].to_u64()
+}
+pub fn Client.request(mut c:Client,kind:u8,payload:[u8]) -> Vec<f64> fails {std.Malformed,std.sys.IoError} {
+ let .Some(vector)=c.request_optional(kind,payload)? else {fail std.Malformed {at:0}}
+ move vector
+}
+priv const SKIPPED_IMAGE:u8=2
+
+fn skipped_image(kind:u8,frame:[u8]) -> bool {
+ kind==1 && frame.len()==5 && frame[0]==SKIPPED_IMAGE && frame_size(frame)==0
+}
+pub fn Client.request_optional(mut c:Client,kind:u8,payload:[u8]) -> Option<Vec<f64>> fails {std.Malformed,std.sys.IoError} {
+ require(!c.failed && (kind==0 || kind==1) && payload.len()>0 && payload.len()<=if kind==0 {MAX_TEXT} else {MAX_IMAGE})?
+ errdefer {c.failed=true}
+ let .Some(rows)=exchange(mut c.child,kind,payload,1)? else {return .None}
+ rows.try_pop()
+}
+pub fn child_read(size:u64) -> std.bytes.Bytes needs {std.sys.Stdio} fails {std.Malformed,std.sys.IoError} {
+ let bytes=std.bytes.Bytes.with_capacity(size)
+ while bytes.len()<size {
+  require(std.sys.Stdio.read_in_max(mut bytes,size-bytes.len())?>0)?
+ }
+ bytes
+}
+pub fn child_response(v:Vec<f64>) needs {std.sys.Stdio} fails {std.sys.IoError} {
+ let buf=std.bytes.Bytes.with_capacity(6149)
+ buf.push_byte(0)
+ buf.push_u32_be(6144)
+ for x in v {buf.push_u64_le(x.to_bits())}
+ std.sys.Stdio.write_out(buf)?
+}
+fn read_request() -> Option<(u8,std.bytes.Bytes)> needs {std.sys.Stdio} fails {std.Malformed,std.sys.IoError} {
+ let header=std.bytes.Bytes.with_capacity(5)
+ if std.sys.Stdio.read_in_max(mut header,5)?==0 {return .None}
+ while header.len()<5 {require(std.sys.Stdio.read_in_max(mut header,5-header.len())?>0)?}
+ let kind=header.view_of()[0]
+ let n=frame_size(header.view_of())
+ require(valid_request(kind,n))?
+ .Some((kind,child_read(n)?))
+}
+pub fn child_run(model:str,max_tokens:u64,mode:EngineMode) needs {MLX,Image,std.Unsafe,std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.json.Bad,std.sys.IoError,std.NotFound} {
+ let .Some((kind,bytes))=read_request()? else {return}
+ MLX.set_handler(MLX.error_symbol(),0,0)
+ let session=Session.open(Config {model_dir:model.clone(),max_tokens,mode})?
+ defer Session.close(move session)
+ answer(mut session,kind,move bytes)?
+ loop {
+  let .Some((next,data))=read_request()? else {break}
+  checkpoint()?
+  answer(mut session,next,move data)?
+ }
+}
+fn answer(mut session:Session,kind:u8,move bytes:std.bytes.Bytes) needs {MLX,Image,std.Unsafe,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,std.NotFound} {
+  if kind==TEXT_BATCH {
+   let texts=unpack_texts(bytes)?
+   let vectors=session.encode_texts(texts.view_of())?
+   checkpoint()?
+   child_vectors(vectors)?
+   return
+  }
+  let v=if kind==0 {session.encode_text(bytes.into_str()?)?} else {
+   let decoded=try {decode_image(bytes)?} catch {
+    std.Malformed {..}=>{
+     std.sys.Stdio.write_out([SKIPPED_IMAGE,0,0,0,0])?
+     return
+    }
+   }
+   session.encode_pixels(decoded,true)?
+  }
+  checkpoint()?
+  child_response(v)?
+}
+pub fn child_main() needs {MLX,Image,std.Unsafe,std.sys.Fs,std.sys.Stdio,std.sys.Env} fails {std.sys.IoError} {
+  try {
+   let model=std.sys.Env.var("MAILCRAWL_MLX_MODEL") ?? ""
+   let max_tokens=std.num.parse_u64(std.sys.Env.var("MAILCRAWL_MLX_MAX_TOKENS") ?? "2048") ?? 0
+   let name=std.sys.Env.var("MAILCRAWL_MLX_MODE") ?? "mlx"
+   require(name=="mlx" || name=="gemma" || name=="mlx8")?
+   child_run(model,max_tokens,if name=="gemma" {.Gemma} else if name=="mlx8" {.Mlx8} else {.Mlx})?
+  } catch {
+   std.Malformed {at}=>{
+    let status=if at==BUSY {3u8} else if at==PAUSED {4u8} else {1u8}
+    std.sys.Stdio.write_out([status,0,0,0,0])?
+   },
+   _ => {std.sys.Stdio.write_out([1u8,0,0,0,0])?}
+  }
+}
+pub const IMAGE_PROBE_ARG:str = "--blood-image-probe"
+pub fn probe_image(bytes:[u8]) -> Option<ImageInfo> needs {std.sys.Process} fails {std.Malformed,std.sys.IoError} {
+ require(bytes.len()>0 && bytes.len()<=MAX_IMAGE)?
+ let cmd=std.sys.command(std.sys.Process.self_path()?)
+ std.sys.arg(mut cmd,IMAGE_PROBE_ARG)
+ cmd.env=.Some(["PATH=/nonexistent"])
+ cmd.cwd="/"
+ std.sys.timeout(mut cmd,120000000000)
+ let opt=std.sys.SpawnOptions.piped()
+ opt.stderr=.Null
+ let child=std.sys.spawn_io(cmd,opt)?
+ defer std.sys.IoChild.abort(move child)
+ let header=std.bytes.Bytes.new()
+ header.push_byte(1)
+ header.push_u32_be(bytes.len().to_u32())
+ child.write_all(header)?
+ child.write_all(bytes)?
+ let result=std.bytes.Bytes.with_capacity(32)
+ while result.len()<5 {require(child.read_stdout_within(mut result,120000000000)?>0)?}
+ let v=result.view_of()
+ if v[0]==1 {require(frame_size(v)==0 && result.len()==5)?;return .None}
+ require(v[0]==0 && frame_size(v)==12 && result.len()<=17)?
+ while result.len()<17 {require(child.read_stdout_within(mut result,120000000000)?>0 && result.len()<=17)?}
+ let v=result.view_of()
+ let width=v[5].to_u64()*16777216+v[6].to_u64()*65536+v[7].to_u64()*256+v[8].to_u64()
+ let height=v[9].to_u64()*16777216+v[10].to_u64()*65536+v[11].to_u64()*256+v[12].to_u64()
+ let frames=v[13].to_u64()*16777216+v[14].to_u64()*65536+v[15].to_u64()*256+v[16].to_u64()
+ require(width>=32 && height>=32 && width<=8192 && height<=8192 && frames>=1 && frames<=64 && width*height*frames<=25000000)?
+ .Some(ImageInfo {width,height,frames})
+}
+priv fn probe_worker() needs {Image,std.sys.Stdio} fails {std.Malformed,std.sys.IoError} {
+ let header=child_read(5)?
+ let h=header.view_of()
+ let size=frame_size(h)
+ require(h[0]==1 && size>0 && size<=MAX_IMAGE)?
+ let bytes=child_read(size)?
+ let info=inspect_image(bytes)?
+ let response=std.bytes.Bytes.new()
+ response.push_byte(0)
+ response.push_u32_be(12)
+ response.push_u32_be(info.width.to_u32())
+ response.push_u32_be(info.height.to_u32())
+ response.push_u32_be(info.frames.to_u32())
+ std.sys.Stdio.write_out(response)?
+}
+pub fn image_probe_main() needs {Image,std.sys.Stdio} fails {std.sys.IoError} {
+ try {probe_worker()?} catch {_ => {std.sys.Stdio.write_out([1u8,0,0,0,0])?}}
+}

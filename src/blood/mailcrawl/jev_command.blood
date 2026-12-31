@@ -1,0 +1,49 @@
+namespace mailcrawl
+fn jev_run(mut db:Connection,a:Args,lab:Option<JevHttp>) -> str needs {SQLite,std.Unsafe,Unicode,http.Client,std.sys.Clock} fails {SqlError,std.Malformed,Failure} {
+ let cfg=section(a.settings,"inference")?
+ let enabled=cfg.get_bool("jev-battery") ?? false
+ let client=flag(a,"client","fake")
+ if client!="fake" && client!="http" {fail invalid("unknown Jev client")}
+ if client=="http" && !(section(cfg,"jev")?.get_bool("allow_remote") ?? false) {fail invalid("Jev HTTP requires explicit allow_remote")}
+ if client=="http" && lab is .None {fail invalid("Jev HTTP needs a synthetic loopback fixture")}
+ let wanted=get(a,"thread")
+ if wanted!="" && sql(mut db,"SELECT count(*) FROM threads WHERE gmail_thread_id=?",[wanted.clone()])?!="1" {fail invalid("unknown thread")}
+ let targets=if wanted!="" {query(mut db,"SELECT gmail_thread_id FROM threads WHERE gmail_thread_id=?",[wanted.clone()])?} else {
+  query(mut db,"SELECT gmail_thread_id FROM threads t WHERE image_only=0 AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.thread_pk=t.thread_pk AND d.superseded_by IS NULL AND (d.origin<>'rule' OR d.next_state<>'needs_review')) ORDER BY t.thread_pk",[])?
+ }
+ let now=decision_time(mut db,a)?
+ let policy=time_policy(a)?
+ if enabled {
+  for tid in targets {
+   if sql(mut db,"SELECT image_only FROM threads WHERE gmail_thread_id=?",[tid.clone()])?!="0" {continue}
+   jev_process(mut db,tid.clone(),client,lab,now,policy)?
+  }
+ }
+ if wanted!="" {
+  if !enabled || sql(mut db,"SELECT image_only FROM threads WHERE gmail_thread_id=?",[wanted.clone()])?!="0" {
+   return sql(mut db,"SELECT json_object('ok',json('true'),'thread',?,'decision_id',NULL,'next_state','needs_review','origin',NULL,'source_detail',NULL)",[wanted])?
+  }
+  return sql(mut db,"SELECT json_object('ok',json('true'),'thread',?1,'decision_id',(SELECT decision_id FROM decisions JOIN threads USING(thread_pk) WHERE gmail_thread_id=?1 AND superseded_by IS NULL),'next_state',coalesce((SELECT next_state FROM decisions JOIN threads USING(thread_pk) WHERE gmail_thread_id=?1 AND superseded_by IS NULL),'needs_review'),'origin',(SELECT origin FROM decisions JOIN threads USING(thread_pk) WHERE gmail_thread_id=?1 AND superseded_by IS NULL),'source_detail',(SELECT source_detail FROM decisions JOIN threads USING(thread_pk) WHERE gmail_thread_id=?1 AND superseded_by IS NULL))",[wanted])?
+ }
+ let decided=0u64
+ if enabled {for tid in targets {if sql(mut db,"SELECT EXISTS(SELECT 1 FROM decisions d JOIN threads t USING(thread_pk) WHERE t.gmail_thread_id=? AND d.superseded_by IS NULL AND d.next_state<>'needs_review')",[tid.clone()])?=="1" {decided=decided+1}}}
+ sql(mut db,"SELECT json_object('ok',json('true'),'account',?,'eligible',cast(? AS integer),'decided',cast(? AS integer),'review',cast(? AS integer))",[a.account.clone(),dec(targets.len()),dec(decided),dec(targets.len()-decided)])?
+}
+
+fn jev_process(mut db:Connection,tid:str,client:str,lab:Option<JevHttp>,now:i64,policy:TimePolicy) needs {SQLite,std.Unsafe,Unicode,http.Client,std.sys.Clock} fails {SqlError,std.Malformed,Failure} {
+ exec(mut db,"BEGIN",[])?
+ errdefer rollback(mut db)
+ if jev_ready_pk(mut db,tid)? is .Some(pk) {
+  let produced=if client=="fake" {JevProduced {battery:jev_produce_fake(mut db,pk)?,left:false}} else {jev_produce_http(mut db,pk,lab ?? fail invalid("Jev HTTP needs a synthetic loopback fixture"))?}
+  let draft=jev_draft_source(produced.battery,produced.left)?
+  let _=jev_decide(mut db,tid.clone(),draft,now,policy)?
+ }
+ exec(mut db,"COMMIT",[])?
+}
+
+fn jev_ready_pk(mut db:Connection,tid:str) -> Option<str> needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+ let row=lookup_decision(mut db,tid)?
+ if !can_infer(mut db,row)? {return .None}
+ if row.pk.is_empty() {fail SqlError {code:20}}
+ .Some(row.pk.clone())
+}

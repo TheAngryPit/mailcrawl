@@ -1,0 +1,141 @@
+namespace inference
+pub fn vision_name(i:u64,suffix:str) -> str fails {std.Malformed} {
+ let b=std.bytes.Bytes.new()
+ b.push_str("vision_tower.encoder.layers.")
+ b.push_u64(i)
+ b.push_byte(46)
+ b.push_str(suffix)
+ b.into_str()?
+}
+pub fn Graph.vision_norm(mut g:Graph,x:u64,key:str) -> u64 needs {MLX} fails {std.Malformed} {
+ let f=g.cast(x,10)?
+ let sq=g.times(f,f)?
+ let variance=g.mean(sq,-1,true)?
+ let eps=g.scalar(0.000001)
+ let variance=g.plus(variance,eps)?
+ let inv=g.rsqrt(variance)?
+ let norm=g.times(f,inv)?
+ let weighted=if key=="" {norm} else {
+  let w=g.weight(key)?
+  let w=g.cast(w,10)?
+  g.times(norm,w)?
+ }
+ g.cast(weighted,12)?
+}
+pub fn Graph.rotary_part(mut g:Graph,x:u64,cos:u64,sin:u64,n:i32) -> u64 needs {MLX} fails {std.Malformed} {
+ let a=g.slice(x,[0i32,0,0,0],[1i32,n,12,16],[1i32,1,1,1])?
+ let b=g.slice(x,[0i32,0,0,16],[1i32,n,12,32],[1i32,1,1,1])?
+ let neg=g.neg(b)?
+ let rotated=g.concat([neg,a],-1)?
+ let a=g.times(x,cos)?
+ let b=g.times(rotated,sin)?
+ g.plus(a,b)?
+}
+pub fn Graph.axial(mut g:Graph,x:u64,cosx:u64,sinx:u64,cosy:u64,siny:u64,n:i32) -> u64 needs {MLX} fails {std.Malformed} {
+ let a=g.slice(x,[0i32,0,0,0],[1i32,n,12,32],[1i32,1,1,1])?
+ let b=g.slice(x,[0i32,0,0,32],[1i32,n,12,64],[1i32,1,1,1])?
+ let a=g.rotary_part(a,cosx,sinx,n)?
+ let b=g.rotary_part(b,cosy,siny,n)?
+ g.concat([a,b],-1)?
+}
+pub fn Graph.vision_layer(mut g:Graph,x:u64,i:u64,n:i32,cx:u64,sx:u64,cy:u64,sy:u64) -> u64 needs {MLX} fails {std.Malformed} {
+ let norm=g.norm(x,vision_name(i,"input_layernorm.weight")?)?
+ let q=g.linear(norm,vision_name(i,"self_attn.q_proj.linear.weight")?)?
+ let q=g.reshape(q,[1i32,n,12,64])?
+ let q=g.vision_norm(q,vision_name(i,"self_attn.q_norm.weight")?)?
+ let q=g.axial(q,cx,sx,cy,sy,n)?
+ let q=g.permute(q,[0i32,2,1,3])?
+ let k=g.linear(norm,vision_name(i,"self_attn.k_proj.linear.weight")?)?
+ let k=g.reshape(k,[1i32,n,12,64])?
+ let k=g.vision_norm(k,vision_name(i,"self_attn.k_norm.weight")?)?
+ let k=g.axial(k,cx,sx,cy,sy,n)?
+ let k=g.permute(k,[0i32,2,1,3])?
+ let v=g.linear(norm,vision_name(i,"self_attn.v_proj.linear.weight")?)?
+ let v=g.reshape(v,[1i32,n,12,64])?
+ let v=g.vision_norm(v,"")?
+ let v=g.permute(v,[0i32,2,1,3])?
+ let a=g.attention(q,k,v,0)?
+ let a=g.permute(a,[0i32,2,1,3])?
+ let a=g.reshape(a,[1i32,n,768])?
+ let a=g.linear(a,vision_name(i,"self_attn.o_proj.linear.weight")?)?
+ let a=g.norm(a,vision_name(i,"post_attention_layernorm.weight")?)?
+ let h=g.plus(x,a)?
+ let norm=g.norm(h,vision_name(i,"pre_feedforward_layernorm.weight")?)?
+ let gate=g.linear(norm,vision_name(i,"mlp.gate_proj.linear.weight")?)?
+ let gate=g.gelu(gate)?
+ let up=g.linear(norm,vision_name(i,"mlp.up_proj.linear.weight")?)?
+ let a=g.times(gate,up)?
+ let a=g.linear(a,vision_name(i,"mlp.down_proj.linear.weight")?)?
+ let a=g.norm(a,vision_name(i,"post_feedforward_layernorm.weight")?)?
+ g.plus(h,a)?
+}
+pub fn Graph.vision(mut g:Graph,pixels:[f32],width:u64,height:u64) -> (u64,u64) needs {MLX} fails {std.Malformed} {
+ let ph=height/16
+ let pw=width/16
+ let count=ph*pw
+ let n=count.to_i32()
+ let input=g.floats(pixels,[1i32,3,height.to_i32(),width.to_i32()])
+ let x=g.reshape(input,[1i32,3,ph.to_i32(),16,pw.to_i32(),16])?
+ let x=g.permute(x,[0i32,2,4,3,5,1])?
+ let x=g.reshape(x,[1i32,n,768])?
+ let half=g.scalar(0.5)
+ let x=g.sub(x,half)?
+ let two=g.scalar(2.0)
+ let x=g.times(x,two)?
+ let x=g.cast(x,12)?
+ let x=g.linear(x,"vision_tower.patch_embedder.input_proj.weight")?
+ let xi=Vec<i32>.new()
+ let yi=Vec<i32>.new()
+ let cosx=Vec<f32>.new()
+ let sinx=Vec<f32>.new()
+ let cosy=Vec<f32>.new()
+ let siny=Vec<f32>.new()
+ for y in 0..ph {
+  for x0 in 0..pw {
+   xi.push(x0.to_i32());yi.push(y.to_i32())
+   for j in 0..32 {
+    let t=(j%16).to_f64()*2.0/32.0
+    let scale=100.0f64.pow(t)
+    let ax=x0.to_f64()/scale
+    let ay=y.to_f64()/scale
+    cosx.push(ax.cos().to_f32());sinx.push(ax.sin().to_f32())
+    cosy.push(ay.cos().to_f32());siny.push(ay.sin().to_f32())
+   }
+  }
+ }
+ let xi=g.indices(xi.view_of(),[n])
+ let yi=g.indices(yi.view_of(),[n])
+ let table=g.weight("vision_tower.patch_embedder.position_embedding_table")?
+ let xt=g.slice(table,[0i32,0,0],[1i32,10240,768],[1i32,1,1])?
+ let xt=g.reshape(xt,[10240i32,768])?
+ let yt=g.slice(table,[1i32,0,0],[2i32,10240,768],[1i32,1,1])?
+ let yt=g.reshape(yt,[10240i32,768])?
+ let xp=g.take(xt,xi,0)?
+ let yp=g.take(yt,yi,0)?
+ let h=g.plus(x,xp)?
+ let h=g.plus(h,yp)?
+ let cx=g.floats(cosx.view_of(),[1i32,n,1,32])
+ let sx=g.floats(sinx.view_of(),[1i32,n,1,32])
+ let cy=g.floats(cosy.view_of(),[1i32,n,1,32])
+ let sy=g.floats(siny.view_of(),[1i32,n,1,32])
+ let cx=g.cast(cx,12)?;let sx=g.cast(sx,12)?
+ let cy=g.cast(cy,12)?;let sy=g.cast(sy,12)?
+ let start=g.arrays.len()
+ for i in 0..16 {
+  h=g.vision_layer(h,i,n,cx,sx,cy,sy)?
+  g.sweep(start,h)?
+ }
+ let h=g.cast(h,10)?
+ let h=g.reshape(h,[1i32,(ph/3).to_i32(),3,(pw/3).to_i32(),3,768])?
+ let h=g.mean(h,4,false)?
+ let h=g.mean(h,2,false)?
+ let soft=count/9
+ let h=g.reshape(h,[1i32,soft.to_i32(),768])?
+ let h=g.cast(h,12)?
+ let scale=g.scalar(27.7128129)
+ let scale=g.cast(scale,12)?
+ let h=g.times(h,scale)?
+ let h=g.bare_norm(h)?
+ let h=g.linear(h,"embed_vision.embedding_projection.weight")?
+ (h,soft)
+}

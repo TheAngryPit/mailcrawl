@@ -1,0 +1,78 @@
+namespace mailcrawl
+
+fn old_thread_identity_sql() -> str {
+    std.text.join([
+        "SELECT json_object('pk',cast(t.thread_pk as text),'history',coalesce(cast(t.change_seq as text),'')) ",
+        "FROM threads t JOIN accounts USING(account_id) WHERE t.gmail_thread_id=? ",
+        "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.thread_pk=t.thread_pk AND m.account_id IS NOT t.account_id)"
+    ],"")
+}
+
+fn identity_rows(mut db:Connection,tid:str) -> (str,str) needs {SQLite,std.Unsafe} fails {SqlError} {
+    (sql(mut db,old_thread_identity_sql(),[tid.clone()])?,sql(mut db,thread_identity_sql(),[tid.clone()])?)
+}
+
+fn missing_identity(mut db:Connection,tid:str) -> bool needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    try {let _=load_thread(mut db,tid,false)?;false} catch {Failure {detail,..}=>detail=="thread not found",_=>?}
+}
+
+test "thread lookup uses the account and thread index" {
+    provide {SQLite,std.Unsafe} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        batch(mut db,schema_v18())?
+        let stmt=mailcrawl.rows.open(db,std.text.join(["EXPLAIN QUERY PLAN ",thread_identity_sql()],""))?
+        defer mailcrawl.rows.Cursor.close(move stmt)
+        stmt.bind(1,"abcdef")?
+        let indexed=false
+        while stmt.next()? {
+            let detail=stmt.text(3)?
+            if detail.contains("SEARCH t USING") && detail.contains("account_id=? AND gmail_thread_id=?") {indexed=true}
+        }
+        assert indexed
+    }
+}
+
+test "account scoped lookup preserves identifiers, history and contamination refusal" {
+    provide {SQLite,std.Unsafe} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        batch(mut db,schema_v18())?
+        assert missing_identity(mut db,"abcdef")?
+        exec(mut db,"INSERT INTO accounts(account_id,alias,email_hash,created_at) VALUES(7,'personal','x',1)",[])?
+        exec(mut db,"INSERT INTO threads(thread_pk,account_id,gmail_thread_id,change_seq,derived_expires_at_ms) VALUES(31,7,'abcdef',10,1),(32,7,'ABCDEF',25,NULL)",[])?
+        let (old,new)=identity_rows(mut db,"abcdef")?
+        assert old==new && json_text(json_value(new)?,"history")=="10"
+        let (missing_old,missing_new)=identity_rows(mut db,"missing")?
+        assert missing_old=="" && missing_new==""
+        let (stamp,items)=load_thread(mut db,"abcdef",false)?
+        assert stamp=="10" && items.is_empty()
+        exec(mut db,"UPDATE threads SET change_seq=42 WHERE thread_pk=31",[])?
+        let (_,fresh)=identity_rows(mut db,"abcdef")?
+        assert json_text(json_value(fresh)?,"history")=="42"
+        let (_,upper)=identity_rows(mut db,"ABCDEF")?
+        assert json_text(json_value(upper)?,"history")=="25"
+        exec(mut db,"INSERT INTO accounts(account_id,alias,email_hash,created_at) VALUES(8,'other','y',1)",[])?
+        exec(mut db,"INSERT INTO messages(msg_pk,account_id,gmail_message_id,thread_pk,raw_sha256,provenance_hash,imported_at,door) VALUES(80,8,'a1',31,'x','x',1,'owner-export')",[])?
+        let (bad_old,bad_new)=identity_rows(mut db,"abcdef")?
+        assert bad_old=="" && bad_new==""
+        assert missing_identity(mut db,"abcdef")?
+        assert archive_identity(mut db)?==""
+        exec(mut db,"UPDATE messages SET account_id=7, internal_date=1767225600 WHERE msg_pk=80",[])?
+        let (a,b)=identity_rows(mut db,"abcdef")?
+        assert a==b && a!=""
+        let (_,rows)=load_thread(mut db,"abcdef",true)?
+        assert rows.len()==1 && rows[0].mid=="a1"
+        exec(mut db,"UPDATE messages SET door='agent-fetch' WHERE msg_pk=80",[])?
+        let strict=try {let _=load_thread(mut db,"abcdef",true)?;false} catch {Failure {detail,..}=>detail=="selected thread contains mail outside the owner export",_=>?}
+        assert strict
+        exec(mut db,"INSERT INTO threads(thread_pk,account_id,gmail_thread_id) VALUES(33,8,'abcdef')",[])?
+        let old_duplicate=try {let _=sql(mut db,old_thread_identity_sql(),["abcdef"])?;false} catch {SqlError {code}=>code==20}
+        let new_duplicate=try {let _=sql(mut db,thread_identity_sql(),["abcdef"])?;false} catch {SqlError {code}=>code==20}
+        assert old_duplicate && new_duplicate && archive_identity(mut db)?==""
+        exec(mut db,"DELETE FROM messages",[])?
+        exec(mut db,"DELETE FROM threads",[])?
+        exec(mut db,"DELETE FROM accounts",[])?
+        assert archive_identity(mut db)?=="" && missing_identity(mut db,"abcdef")?
+    }
+}

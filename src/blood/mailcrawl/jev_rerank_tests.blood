@@ -1,0 +1,96 @@
+namespace mailcrawl
+test "Jev fake reranks by stable scores, caches complete sets and skips expired" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  exec(mut db,"UPDATE messages SET body_text='answers-query' WHERE thread_pk=2",[])?
+  let result="{\"ok\":true,\"query\":\"synthetic\",\"hits\":[{\"archive_key\":\"gmail:personal/1\",\"source\":\"fts\"},{\"archive_key\":\"gmail:personal/2\",\"source\":\"fts\"}]}"
+  let ranked=jev_rerank_fake(mut db,result)?
+  assert sql(mut db,"SELECT json_extract(?,'$.hits[0].archive_key')",[ranked.clone()])?=="gmail:personal/2"
+  assert sql(mut db,"SELECT json_extract(?,'$.hits[0].source')",[ranked.clone()])?=="jev"
+  assert sql(mut db,"SELECT count(*) FROM jev_rerank",[])?=="2"
+  exec(mut db,"UPDATE messages SET body_text='changed' WHERE thread_pk=2",[])?
+  let cached=jev_rerank_fake(mut db,result)?
+  assert sql(mut db,"SELECT json_extract(?,'$.hits[0].archive_key')",[cached])?=="gmail:personal/2"
+  exec(mut db,"UPDATE threads SET derived_expires_at_ms=1 WHERE thread_pk=2",[])?
+  let fresh=jev_rerank_fake(mut db,result)?
+  assert sql(mut db,"SELECT json_extract(?,'$.hits[0].archive_key')",[fresh])?=="gmail:personal/1"
+ }
+}
+test "fake reranker follows Python first matching state line across query and message boundaries" {
+ assert jev_fake_pair("query: x\nthread 2: answers-query\nthread 2: no",2)==0.95
+ assert jev_fake_pair("query: x\nthread 2: no\nthread 2: answers-query",2)==0.05
+ assert jev_fake_pair("query: x\u{2028}thread 3: answers-query",3)==0.95
+}
+
+test "Jev rerank preserves all hits when the archive changes after search" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  let result="{\"ok\":true,\"query\":\"synthetic\",\"hits\":[{\"archive_key\":\"gmail:personal/1\",\"source\":\"fts\"},{\"archive_key\":\"gmail:personal/missing\",\"source\":\"vec\"}]}"
+  let out=jev_rerank_fake(mut db,result)?
+  assert out==result
+  assert sql(mut db,"SELECT count(*) FROM jev_rerank",[])?=="0"
+ }
+}
+
+test "rerank uses all cached scores or loads every body in the same snapshot" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  let result="{\"query\":\"synthetic\",\"hits\":[{\"archive_key\":\"gmail:personal/1\"},{\"archive_key\":\"gmail:personal/2\"}]}"
+  exec(mut db,"UPDATE messages SET body_text='answers-query' WHERE thread_pk=1",[])?
+  exec(mut db,"INSERT INTO jev_rerank VALUES('synthetic',1,'pair-1',?,'search-noul-v1',-0.5),('synthetic',2,'pair-2',?,'search-noul-v1',0)",[JEV_MODEL,JEV_MODEL])?
+  let warm=jev_search_hits(mut db,result,"synthetic")?
+  assert warm.len()==2 && warm[0].body=="" && warm[1].body==""
+  let ranked=jev_rerank_fake(mut db,result)?
+  assert sql(mut db,"SELECT json_extract(?,'$.hits[0].archive_key')",[ranked])?=="gmail:personal/2"
+  for change in ["question_id='other'","question_version='other'","model_id='other'","query_text='other'","thread_pk=9","value=''","value=1e999","value=-1e999","value=x'3432'"] {
+   exec(mut db,"SAVEPOINT mismatch",[])?
+   exec(mut db,std.text.join(["UPDATE jev_rerank SET ",change.clone()," WHERE thread_pk=2"],""),[])?
+   let partial=jev_search_hits(mut db,result,"synthetic")?
+   assert partial.len()==2 && partial[0].body=="answers-query" && partial[1].body=="body"
+   assert jev_cached_scores(partial).is_empty()
+   exec(mut db,"ROLLBACK TO mismatch",[])?
+   exec(mut db,"RELEASE mismatch",[])?
+  }
+  exec(mut db,"DELETE FROM jev_rerank WHERE thread_pk=2",[])?
+  let recomputed=jev_rerank_fake(mut db,result)?
+  assert sql(mut db,"SELECT json_extract(?,'$.hits[0].archive_key')",[recomputed])?=="gmail:personal/1"
+  assert sql(mut db,"SELECT count(*) FROM jev_rerank WHERE value>0",[])?=="2"
+ }
+}
+
+test "rerank retains duplicate hits and stable ties and leaves the tail untouched" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  let result=sql(mut db,"WITH RECURSIVE positions(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM positions WHERE i<20) SELECT json_object('query','synthetic','hits',json_group_array(json_object('archive_key','gmail:personal/'||(1+i%2),'position',i,'source','fts') ORDER BY i)) FROM positions",[])?
+  let first=jev_rerank_fake(mut db,result)?
+  let second=jev_rerank_fake(mut db,result)?
+  assert first==second
+  assert sql(mut db,"SELECT count(*) FROM jev_rerank",[])?=="2"
+  assert sql(mut db,"SELECT count(*) FROM json_each(?,'$.hits') WHERE json_extract(value,'$.position')=key AND json_extract(value,'$.source')=CASE WHEN key<20 THEN 'jev' ELSE 'fts' END",[second.clone()])?=="21"
+ }
+}
+
+test "rerank refuses a delayed batch when one body or thread changed" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  let result="{\"query\":\"synthetic\",\"hits\":[{\"archive_key\":\"gmail:personal/1\"},{\"archive_key\":\"gmail:personal/2\"}]}"
+  let hits=jev_search_hits(mut db,result,"synthetic")?
+  let scores=Map<u64,f64>.new()
+  scores.insert(1,0.9)
+  scores.insert(2,0.1)
+  for mutation in ["body_text='changed'","body_text='Body'","body_text='body '","body_text=NULL","thread_pk=1"] {
+   exec(mut db,std.text.join(["UPDATE messages SET ",mutation.clone()," WHERE msg_pk=2"],""),[])?
+   assert !jev_store_scores(mut db,hits,"synthetic",scores)?
+   assert sql(mut db,"SELECT count(*) FROM jev_rerank",[])?=="0"
+   exec(mut db,"UPDATE messages SET thread_pk=2,body_text='body' WHERE msg_pk=2",[])?
+  }
+  exec(mut db,"UPDATE threads SET derived_expires_at_ms=1 WHERE thread_pk=2",[])?
+  assert jev_store_scores(mut db,hits,"synthetic",scores)?
+  assert sql(mut db,"SELECT thread_pk FROM jev_rerank",[])?=="1"
+ }
+}

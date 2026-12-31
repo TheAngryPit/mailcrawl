@@ -1,0 +1,36 @@
+namespace mailcrawl
+test "knowledge refuses duplicate message" {
+ provide {Unicode} {
+ let input=std.json.Value.parse("{\"id\": \"abcdef\", \"historyId\": \"5\", \"messages\": [{\"id\": \"a1\", \"threadId\": \"abcdef\", \"labelIds\": [\"INBOX\"], \"internalDate\": \"1767225600000\", \"payload\": {\"mimeType\": \"multipart/mixed\", \"headers\": [{\"name\": \"From\", \"value\": \"Ada <ada@example.com>\"}, {\"name\": \"To\", \"value\": \"owner@example.com\"}, {\"name\": \"Subject\", \"value\": \"Project\"}], \"parts\": [{\"mimeType\": \"text/plain\", \"filename\": \"\", \"body\": {\"data\": \"SGVsbG8\"}}]}}, {\"id\": \"a1\", \"threadId\": \"abcdef\", \"labelIds\": [\"INBOX\"], \"internalDate\": \"1767225600000\", \"payload\": {\"mimeType\": \"multipart/mixed\", \"headers\": [{\"name\": \"From\", \"value\": \"Ada <ada@example.com>\"}, {\"name\": \"To\", \"value\": \"owner@example.com\"}, {\"name\": \"Subject\", \"value\": \"Project\"}], \"parts\": [{\"mimeType\": \"text/plain\", \"filename\": \"\", \"body\": {\"data\": \"SGVsbG8\"}}]}}]}")?
+ let rejected=try {knowledge_normalize(input,"owner@example.com",[])?;false} catch {Failure {..}=>true,std.Malformed {..}=>true}
+ assert rejected
+ }
+}
+test "knowledge refuses unhandled timestamp" {
+ provide {Unicode} {
+ let input=std.json.Value.parse("{\"id\": \"abcdef\", \"historyId\": \"5\", \"messages\": [{\"id\": \"a1\", \"threadId\": \"abcdef\", \"labelIds\": [\"INBOX\"], \"internalDate\": \"1767225600000\", \"payload\": {\"mimeType\": \"multipart/mixed\", \"headers\": [{\"name\": \"From\", \"value\": \"Ada <ada@example.com>\"}, {\"name\": \"To\", \"value\": \"owner@example.com\"}, {\"name\": \"Subject\", \"value\": \"Project\"}], \"parts\": [{\"mimeType\": \"text/plain\", \"filename\": \"\", \"body\": {\"data\": \"SGVsbG8\"}}]}, \"messageTimestamp\": \"2026-01-01T00:00:00Z\"}]}")?
+ let rejected=try {knowledge_normalize(input,"owner@example.com",[])?;false} catch {Failure {..}=>true,std.Malformed {..}=>true}
+ assert rejected
+ }
+}
+test "knowledge refuses unsupported charset" {
+ provide {Unicode} {
+ let input=std.json.Value.parse("{\"id\": \"abcdef\", \"historyId\": \"5\", \"messages\": [{\"id\": \"a1\", \"threadId\": \"abcdef\", \"labelIds\": [\"INBOX\"], \"internalDate\": \"1767225600000\", \"payload\": {\"mimeType\": \"multipart/mixed\", \"headers\": [{\"name\": \"From\", \"value\": \"Ada <ada@example.com>\"}, {\"name\": \"To\", \"value\": \"owner@example.com\"}, {\"name\": \"Subject\", \"value\": \"Project\"}], \"parts\": [{\"mimeType\": \"text/plain\", \"filename\": \"\", \"body\": {\"data\": \"SGVsbG8\"}, \"headers\": [{\"name\": \"Content-Type\", \"value\": \"text/plain; charset=windows-1252\"}]}]}}]}")?
+ let rejected=try {knowledge_normalize(input,"owner@example.com",[])?;false} catch {Failure {..}=>true,std.Malformed {..}=>true}
+ assert rejected
+ }
+}
+test "knowledge refuses unsupported HTML" {
+ provide {Unicode} {
+ let input=std.json.Value.parse("{\"id\": \"abcdef\", \"historyId\": \"5\", \"messages\": [{\"id\": \"a1\", \"threadId\": \"abcdef\", \"labelIds\": [\"INBOX\"], \"internalDate\": \"1767225600000\", \"payload\": {\"mimeType\": \"multipart/mixed\", \"headers\": [{\"name\": \"From\", \"value\": \"Ada <ada@example.com>\"}, {\"name\": \"To\", \"value\": \"owner@example.com\"}, {\"name\": \"Subject\", \"value\": \"Project\"}], \"parts\": [{\"mimeType\": \"text/html\", \"filename\": \"\", \"body\": {\"data\": \"SGVsbG8\"}}]}}]}")?
+ let rejected=try {knowledge_normalize(input,"owner@example.com",[])?;false} catch {Failure {..}=>true,std.Malformed {..}=>true}
+ assert rejected
+ }
+}
+test "knowledge refuses invalid base64" {
+ provide {Unicode} {
+ let input=std.json.Value.parse("{\"id\": \"abcdef\", \"historyId\": \"5\", \"messages\": [{\"id\": \"a1\", \"threadId\": \"abcdef\", \"labelIds\": [\"INBOX\"], \"internalDate\": \"1767225600000\", \"payload\": {\"mimeType\": \"multipart/mixed\", \"headers\": [{\"name\": \"From\", \"value\": \"Ada <ada@example.com>\"}, {\"name\": \"To\", \"value\": \"owner@example.com\"}, {\"name\": \"Subject\", \"value\": \"Project\"}], \"parts\": [{\"mimeType\": \"text/plain\", \"filename\": \"\", \"body\": {\"data\": \"!!!!\"}}]}}]}")?
+ let rejected=try {knowledge_normalize(input,"owner@example.com",[])?;false} catch {Failure {..}=>true,std.Malformed {..}=>true}
+ assert rejected
+ }
+}

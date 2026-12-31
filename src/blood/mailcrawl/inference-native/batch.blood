@@ -1,0 +1,59 @@
+namespace inference
+
+pub const MAX_ROWS:u64=32
+const PADDED_TOKENS:u64=8192
+
+@derive(Copy)
+struct Layout { rows:u64=0, width:u64=0, tokens:u64=0 }
+
+fn Layout.add(layout:Layout,n:u64) -> Option<Layout> {
+ if n==0 || n>PADDED_TOKENS || layout.rows>=MAX_ROWS {return .None}
+ let width=if n>layout.width {n} else {layout.width}
+ if (layout.rows+1)*width>PADDED_TOKENS {return .None}
+ .Some(Layout {rows:layout.rows+1,width,tokens:layout.tokens+n})
+}
+
+fn Layout.padded(layout:Layout) -> bool {layout.tokens<layout.width*layout.rows}
+
+@derive(Copy)
+struct Attention {rows:i32,width:i32,global_mask:u64,local_mask:u64}
+
+fn visible(length:u64,q:u64,k:u64) -> bool {
+ if q>=length {return k==0}
+ k<length && k+512>=q && q+512>=k
+}
+
+fn Graph.plan_attention(mut g:Graph,layout:Layout,lengths:[u64]) -> Attention needs {MLX} {
+ let rows=layout.rows.to_i32()
+ let width=layout.width.to_i32()
+ let global_mask=0u64
+ let local_mask=0u64
+ if layout.padded() {
+  let keys=Vec<u8>.with_capacity(layout.rows*layout.width)
+  for length in lengths {
+   for k in 0..layout.width {keys.push(if k<length {1u8} else {0u8})}
+  }
+  global_mask=g.track(MLX.data_u8(keys.view_of(),[rows,1,1,width],4,0))
+  local_mask=global_mask
+  if layout.width>513 {
+   let local=Vec<u8>.with_capacity(layout.rows*layout.width*layout.width)
+   for length in lengths {
+    for q in 0..layout.width {
+     for k in 0..layout.width {local.push(if visible(length,q,k) {1u8} else {0u8})}
+    }
+   }
+   local_mask=g.track(MLX.data_u8(local.view_of(),[rows,1,width,width],4,0))
+  }
+ } else if layout.width>513 {local_mask=g.local_mask(width)}
+ Attention {rows,width,global_mask,local_mask}
+}
+
+fn Graph.pool(mut g:Graph,hidden:u64,layout:Layout,lengths:[u64]) -> u64 needs {MLX} fails {std.Malformed} {
+ if !layout.padded() {return g.mean(hidden,1,false)?}
+ let means=Vec<u64>.with_capacity(lengths.len())
+ for i in 0..lengths.len() {
+  let row=g.slice(hidden,[i.to_i32(),0,0],[i.to_i32()+1,lengths[i].to_i32(),512],[1i32,1,1])?
+  means.push(g.mean(row,1,false)?)
+ }
+ g.concat(means.view_of(),0)?
+}

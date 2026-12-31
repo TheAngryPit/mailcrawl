@@ -1,0 +1,83 @@
+namespace mailcrawl
+
+priv fn mcr2_prepare_catalog(mut db:Connection) -> bool needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed,std.sys.IoError} {
+    let pending=mcr_table(mut db,"mcr2_reclaim")?
+    if pending {
+        require(sql(mut db,"SELECT sql FROM sqlite_schema WHERE name='mcr2_reclaim'",[])?=="CREATE TABLE mcr2_reclaim(pending INTEGER PRIMARY KEY)")?
+    }
+    if !mcr_table(mut db,"docs")? {
+        require(!mcr_table(mut db,"docs_fts")?)?
+        mcr2_catalog(mut db)?
+        return false
+    }
+    let layout=sql(mut db,"SELECT [notnull] FROM pragma_table_info('docs') WHERE name='body'",[])?
+    let fts=sql(mut db,"SELECT lower(replace(sql,' ','')) FROM sqlite_schema WHERE name='docs_fts'",[])?
+    if layout=="0" {
+        require(fts.contains("content=''"))?
+        return pending
+    }
+    require(layout=="1" && fts.contains("content='docs'"))?
+    mcr2_upgrade(mut db)?
+}
+
+priv fn mcr2_upgrade(mut db:Connection) -> bool needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed,std.sys.IoError} {
+    let cursor=0i64
+    require(sql(mut db,"SELECT EXISTS(SELECT 1 FROM docs WHERE rowid<=0 OR length(item)!=64 OR (checksum='' AND (subject<>'' OR sender<>'' OR body<>'')))",[])?=="0")?
+    while true {
+        let rows=query(mut db,"SELECT json_object('n',d.rowid,'id',d.item,'size',i.size,'pst',EXISTS(SELECT 1 FROM origins o WHERE o.item=d.item AND source GLOB 'pst:*'),'ok',length(d.checksum)) FROM docs d LEFT JOIN items i ON i.id=d.item WHERE d.rowid>? ORDER BY d.rowid LIMIT 256",[std.json.encode(cursor)])?
+        if rows.len()==0 {break}
+        for row in rows {
+            let v=json_value(row)?
+            cursor=json_integer(v,"n",-1)
+            let id=json_text(v,"id")
+            let size=json_integer(v,"size",-1)
+            require(cursor>0 && size>=0)?
+            if json_integer(v,"ok",-1)==0 {continue}
+            let old=mcr2_checked_text(mut db,id)?
+            if json_integer(v,"pst",0)==1 && mcr2_defer_body("record",size.to_u64()) {
+                let bytes=mcr2_buffer(mut db,id)?
+                let t=mcr2_text("record",bytes.view_of())?
+                require(t.body==old.body && t.sender==old.sender && t.subject==old.subject)?
+            }
+        }
+    }
+    batch(mut db,"DROP TABLE docs_fts; DROP INDEX IF EXISTS unavailable; ALTER TABLE docs RENAME TO mcr2_old_docs;")?
+    mcr2_catalog(mut db)?
+    batch(mut db,"INSERT INTO docs_fts(rowid,subject,sender,body) SELECT rowid,subject,sender,body FROM mcr2_old_docs WHERE checksum<>'' ORDER BY rowid; INSERT INTO docs_fts(docs_fts) VALUES('integrity-check');")?
+    exec(mut db,"INSERT INTO docs(rowid,item,subject,sender,body,checksum) SELECT d.rowid,d.item,d.subject,d.sender,CASE WHEN checksum<>'' AND i.size<=CAST(? AS INTEGER) AND EXISTS(SELECT 1 FROM origins o WHERE o.item=d.item AND source GLOB 'pst:*') THEN NULL ELSE d.body END,d.checksum FROM mcr2_old_docs d JOIN items i ON i.id=d.item ORDER BY d.rowid",[dec(mcr2_body_limit())])?
+    require(sql(mut db,"SELECT (SELECT count(*) FROM docs)=(SELECT count(*) FROM mcr2_old_docs)",[])?=="1")?
+    batch(mut db,"DROP TABLE mcr2_old_docs;")?
+    // Avoid copying every attachment when the conversion removed no bodies
+    // and less than one twentieth of the database is on the free list.
+    if sql(mut db,"SELECT EXISTS(SELECT 1 FROM docs WHERE body IS NULL) OR (SELECT freelist_count FROM pragma_freelist_count)*20 >= (SELECT page_count FROM pragma_page_count)",[])?!="1" {return false}
+    batch(mut db,"CREATE TABLE mcr2_reclaim(pending INTEGER PRIMARY KEY);")?
+    true
+}
+
+priv fn mcr2_commit(mut db:Connection,reclaim:bool) -> bool needs {SQLite,std.Unsafe} fails {SqlError} {
+    exec(mut db,"COMMIT",[])?
+    if reclaim {
+        // A committed import must not be reported as failed if space reclamation is busy.
+        return try {batch(mut db,"VACUUM; DROP TABLE IF EXISTS mcr2_reclaim;")?;true} catch {SqlError {code}=>false}
+    }
+    true
+}
+
+test "MCR2 upgrades legacy text with stable search rowids" {
+    provide {Unicode,SQLite,std.Unsafe} {
+        let db=connect(":memory:",true,5000)?
+        defer close(move db)
+        mcr2_schema(mut db)?
+        batch(mut db,"BEGIN IMMEDIATE; CREATE TABLE docs(rowid INTEGER PRIMARY KEY,item TEXT UNIQUE NOT NULL,subject TEXT NOT NULL,sender TEXT NOT NULL,body TEXT NOT NULL,checksum TEXT NOT NULL); CREATE VIRTUAL TABLE docs_fts USING fts5(subject,sender,body,content='docs');")?
+        let raw="{\"subject\":\"Orchard\",\"body\":\"Apricot\"}"
+        let id=mcr2_put(mut db,"pst:1","record",raw)?
+        let t=mcr2_text("record",raw)?
+        exec(mut db,"INSERT INTO docs VALUES(257,?,'Orchard','','Apricot',?)",[id.clone(),mcr2_checksum(id,t)])?
+        assert mcr2_prepare_catalog(mut db)?
+        assert sql(mut db,"SELECT rowid FROM docs WHERE body IS NULL",[])?=="257"
+        assert mcr2_open(mut db,"Apricot")?.contains("Orchard")
+        assert mcr2_commit(mut db,true)?
+        assert !mcr_table(mut db,"mcr2_reclaim")?
+        assert !mcr2_prepare_catalog(mut db)?
+    }
+}

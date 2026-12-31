@@ -1,0 +1,56 @@
+namespace mailcrawl
+
+trait VectorProvider {
+ fn text_rows(mut p:Self,texts:[str]) -> Vec<Vec<f64>> fails {std.Malformed,std.sys.IoError}
+ fn image_row(mut p:Self,bytes:[u8]) -> Option<Vec<f64>> fails {std.Malformed,std.sys.IoError}
+}
+
+struct LocalFixture {name:str}
+
+impl VectorProvider for LocalFixture {
+ fn text_rows(mut p:Self,texts:[str]) -> Vec<Vec<f64>> fails {std.Malformed,std.sys.IoError} {
+  let outputs=Vec<Vec<f64>>.with_capacity(texts.len())
+  for text in texts {outputs.push(computed_embedding(p.name,text))}
+  move outputs
+ }
+ fn image_row(mut p:Self,bytes:[u8]) -> Option<Vec<f64>> fails {std.Malformed,std.sys.IoError} {
+  if p.name=="scripted" {.Some(bench_scripted("image"))} else {.Some(image_fake(bytes)?)}
+ }
+}
+
+impl VectorProvider for inference.Client {
+ fn text_rows(mut p:Self,texts:[str]) -> Vec<Vec<f64>> fails {std.Malformed,std.sys.IoError} {
+  if texts.len()==1 {return [p.request(0,texts[0])?]}
+  p.texts(texts)?
+ }
+ fn image_row(mut p:Self,bytes:[u8]) -> Option<Vec<f64>> fails {std.Malformed,std.sys.IoError} {
+  p.request_optional(1,bytes)?
+ }
+}
+
+struct ThreadVectors {classification:Vec<f64>,search:Vec<f64>,has_av:bool=false}
+
+fn encode_pair<P:VectorProvider + ?Discard>(mut provider:P,move first:str,move second:str,paired:bool) -> ThreadVectors fails {std.Malformed,std.sys.IoError} {
+ let rows=if paired {
+  provider.text_rows([move first,move second])?
+ } else {
+  let a=provider.text_rows([move first])?
+  let b=provider.text_rows([move second])?
+  require(a.len()==1 && b.len()==1)?
+  a.push(b.try_pop() ?? fail std.Malformed {at:0})
+  move a
+ }
+ require(rows.len()==2)?
+ let search=rows.try_pop() ?? fail std.Malformed {at:0}
+ let classification=rows.try_pop() ?? fail std.Malformed {at:0}
+ ThreadVectors {classification:move classification,search:move search}
+}
+
+fn paired_vectors(a:Args) -> bool fails {Failure} {
+ positive_setting(section(a.settings,"inference")?,"batch_size",1)?>1
+}
+
+fn index_identity(name:str,tokens:u64,paired:bool) -> str {
+ let id=embedding_id(name,tokens)
+ if paired && (name=="mlx" || name=="gemma") {append_suffix(id,"/paired-v1")} else {move id}
+}

@@ -1,0 +1,82 @@
+namespace mailcrawl
+priv fn mcr_depth(k:u64,linked:bool) -> u64 {
+ if linked {std.num.min(4096u64,k*2)} else {k}
+}
+
+priv fn mcr_ranks(k:u64) -> str {
+ std.text.join([
+  "mapped AS (SELECT coalesce(g.msg_pk,i.pk) AS pk,i.source,i.lex,i.vec FROM incoming i ",
+  "LEFT JOIN mcr_gmail g ON g.pst_pk=i.pk AND g.msg_pk IN (SELECT pk FROM incoming)), ",
+  "best AS (SELECT pk,min(source) AS source,min(lex) AS lx,min(vec) AS vx FROM mapped GROUP BY pk,lex IS NULL), ",
+  "numbered AS (SELECT pk,source,lx,row_number() OVER (PARTITION BY lx IS NULL ORDER BY coalesce(lx,vx),pk) AS pos FROM best), ",
+  "combined AS (SELECT pk,source,CASE WHEN lx IS NOT NULL THEN pos END AS lex,",
+  "CASE WHEN lx IS NULL THEN pos END AS vec FROM numbered WHERE lx IS NOT NULL OR pos<=",dec(k),")"
+ ],"")
+}
+
+fn semantic_hybrid_sql(linked:bool,k:u64) -> str {
+ let grouping=if linked {mcr_ranks(k)} else {"combined AS (SELECT * FROM incoming)"}
+ "WITH candidates AS MATERIALIZED (\n SELECT m.msg_pk FROM messages m JOIN threads t USING(thread_pk)\n WHERE (?3='' OR m.from_hdr LIKE '%'||?3||'%' ESCAPE '\\')\n AND (?4='' OR EXISTS(SELECT 1 FROM message_labels ml JOIN labels l USING(account_id,gmail_label_id)\n WHERE ml.msg_pk=m.msg_pk AND l.gmail_label_id NOT LIKE 'pseudo:%' AND (l.name=?4 OR l.gmail_label_id=?4)))\n AND (?5='' OR EXISTS(SELECT 1 FROM attachments a WHERE a.msg_pk=m.msg_pk AND\n (lower(a.mime_type)=lower(?5) OR lower(a.mime_type) LIKE lower(?5)||';%')))\n AND (?6='' OR m.internal_date>=cast(?6 AS integer)) AND (?7='' OR m.internal_date<=cast(?7 AS integer))\n AND (?8='' OR t.image_only=1)\n), exact AS MATERIALIZED (\n SELECT rowid AS pk,bm25(msg_fts,10.0,1.0,10.0,1.0) AS score FROM msg_fts\n WHERE msg_fts MATCH ?2\n), ranked AS (\n SELECT pk,score,'fts' AS source FROM exact\n UNION ALL SELECT rowid,0,'trigram' FROM msg_trigram\n WHERE length(trim(?1,char(9,10,11,12,13,28,29,30,31,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)))>=3 AND msg_trigram MATCH ?2 AND rowid NOT IN (SELECT pk FROM exact)\n), media_candidates AS MATERIALIZED (\n SELECT cast(j.key AS INTEGER) AS seq,m.msg_pk AS pk,a.att_pk,\n json_object('attachment_id',a.att_pk,'kind',CASE j.value->>'kind' WHEN 2 THEN 'audio' ELSE 'video' END,'start_ms',j.value->>'start_ms','end_ms',j.value->>'end_ms') AS detail\n FROM json_each(?9) j JOIN messages m ON m.thread_pk=(j.value->>'pk') JOIN candidates c USING(msg_pk) JOIN attachments a USING(msg_pk)\n WHERE (j.value->>'kind') IN (2,3) AND a.file_sha256=(j.value->>'digest') AND (?5='' OR lower(a.mime_type)=lower(?5) OR lower(a.mime_type) LIKE lower(?5)||';%')\n), neighbours AS MATERIALIZED (\n SELECT cast(j.key AS INTEGER) AS seq,CASE WHEN (j.value->>'kind') IN (2,3) THEN (SELECT pk FROM media_candidates WHERE seq=j.key ORDER BY att_pk LIMIT 1) ELSE (SELECT m.msg_pk FROM messages m JOIN candidates c USING(msg_pk) WHERE m.thread_pk=(j.value->>'pk') ORDER BY internal_date DESC,m.msg_pk DESC LIMIT 1) END AS pk FROM json_each(?9) j\n), incoming AS (\n SELECT pk,source,row_number() OVER (ORDER BY source,score,pk) AS lex,NULL AS vec\n FROM ranked WHERE pk IN (SELECT msg_pk FROM candidates)\n UNION ALL SELECT pk,'vec',NULL,row_number() OVER (ORDER BY seq) FROM neighbours WHERE pk IS NOT NULL\n), $grouping, ordered AS (\n SELECT pk,CASE WHEN ?10 THEN 'fused' ELSE min(source) END AS source,\n CASE WHEN ?10 THEN -sum(coalesce(?11/(60.0+lex),?12/(60.0+vec))) ELSE coalesce(min(lex),min(vec)+1e12) END AS score\n FROM combined GROUP BY pk\n)\n, hits AS (\n SELECT (SELECT detail FROM media_candidates WHERE pk=m.msg_pk ORDER BY att_pk LIMIT 1) AS media,m.archive_key,m.gmail_message_id,t.gmail_thread_id,\n substr(trim(trim(coalesce(m.subject,''),char(9,10,11,12,13,28,29,30,31,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))||' '||trim(coalesce(m.body_text,''),char(9,10,11,12,13,28,29,30,31,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))),1,240) AS snippet,\n r.source,m.subject FROM ordered r JOIN messages m ON m.msg_pk=r.pk JOIN threads t USING(thread_pk) JOIN candidates c ON c.msg_pk=r.pk ORDER BY r.score,r.pk\n)\nSELECT json_object('hits',json(coalesce((SELECT json_group_array(json_patch(json_object('archive_key',archive_key,'gmail_message_id',gmail_message_id,'gmail_thread_id',gmail_thread_id,'snippet',snippet,'source',source,'subject',subject),json_object('media',json(media)))) FROM hits),'[]')),'ok',json('true'),'query',?1)\n"
+}
+@derive(std.Json)
+struct SemanticHit {pk:u64, distance:f64,digest:str="",kind:u64=0,start_ms:u64=0,end_ms:u64=0}
+fn semantic_nearest(mut db:Connection,table:str,vector:[u8],k:u64) -> Vec<SemanticHit> needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+ require(table=="vec_search" || table=="vec_classification")?
+ semantic_catalog_dim(mut db,vector.len()/4)?
+ let key=if table=="vec_search" {"sid"} else {"cid"}
+ let statement=std.text.join(["SELECT json_object('pk',thread_pk,'distance',distance) FROM ",table.clone(),
+  " WHERE embedding MATCH ? AND k=cast(? as integer) AND rowid IN (SELECT v.",key," FROM mc_vector_status v JOIN threads t ON t.thread_pk=v.pk WHERE v.fresh=1 AND (t.derived_expires_at_ms IS NULL OR t.derived_expires_at_ms>cast(unixepoch('subsec')*1000 AS integer)))"],"")
+ let ranked=if table=="vec_search" && mcr_table(mut db,"blood_media_segments")? && sql(mut db,"SELECT EXISTS(SELECT 1 FROM blood_media_segments)",[])?=="1" {
+  std.text.join([
+   "WITH live AS MATERIALIZED (SELECT pk,sid FROM mc_vector_status WHERE fresh=1), ",
+   "media AS (SELECT thread_pk,digest,kind,start_ms,end_ms,min(vec_distance_cosine(embedding,?1)) AS score ",
+   "FROM blood_media_segments WHERE thread_pk IN (SELECT pk FROM live) GROUP BY thread_pk), ",
+   "candidates AS (SELECT thread_pk,distance AS score,'' AS digest,0 AS kind,0 AS start_ms,0 AS end_ms ",
+   "FROM vec_search WHERE embedding MATCH ?1 AND k=cast(?2 AS integer) AND rowid IN (SELECT sid FROM live) ",
+   "UNION ALL SELECT thread_pk,score,digest,kind,start_ms,end_ms FROM media) ",
+   "SELECT json_object('pk',thread_pk,'distance',min(score),'digest',digest,'kind',kind,'start_ms',start_ms,'end_ms',end_ms) ",
+   "FROM candidates GROUP BY thread_pk ORDER BY min(score),thread_pk LIMIT cast(?2 AS integer)"
+  ],"")
+ } else {move statement}
+ let rows=blob_query(mut db,ranked,vector,[dec(k)])?
+ let found=Vec<SemanticHit>.new()
+ for row in rows {
+  let hit=try {std.json.decode<SemanticHit>(row)?} catch {_=>fail std.Malformed {at:0}}
+  if !hit.distance.is_finite() {fail std.Malformed {at:0}}
+  found.push(move hit)
+ }
+ found
+}
+fn semantic_search(mut db:Connection,a:Args,models:ModelPaths) -> str needs {std.sys.Fs,std.os.Libc,std.sys.Env,SQLite,VecExtension,std.Unsafe,std.sys.Process,http.Client} fails {SqlError,std.Malformed,std.sys.IoError,Failure} {
+ if !has(a,"semantic") {return read_archive(mut db,a)?}
+ let (_,enabled,name)=semantic_flags(a)?
+ if !enabled {return read_archive(mut db,a)?}
+ let k=std.num.parse_u64(flag(a,"k","10")) ?? 0
+ if k<1 || k>4096 {fail invalid("k must be from 1 to 4096")}
+ let kw=std.num.parse_f64(flag(a,"keyword-weight","1")) ?? fail invalid("invalid keyword weight")
+ let vw=std.num.parse_f64(flag(a,"vec-weight","1")) ?? fail invalid("invalid vector weight")
+ if !kw.is_finite() || !vw.is_finite() {fail invalid("expected finite weights")}
+ semantic_register(mut db)?
+ let tokens=embedding_tokens(a)?
+ let fingerprint=engine_identity(name,models,tokens,paired_vectors(a)?)?
+ exec(mut db,"BEGIN",[])?
+ errdefer rollback(mut db)
+ semantic_check_identity(mut db,fingerprint,false)?
+ let linked=mcr_table(mut db,"mcr_gmail")? && sql(mut db,"SELECT EXISTS(SELECT 1 FROM mcr_gmail WHERE pst_pk IS NOT NULL)",[])?=="1"
+ let ids=Vec<SemanticHit>.new()
+ if sql(mut db,"SELECT count(*) FROM sqlite_schema WHERE name='vec_search'",[])?=="1" && sql(mut db,"SELECT count(*) FROM vec_search",[])?!="0" {
+  let query=bench_truncate(std.text.join([QUERY_PREFIX,trim_spaces(a.value)],""),tokens)
+  let v=if name=="mlx-vlm" {vlm_query(query)?} else if name=="api" {engine_vector(models,query)?} else if name=="fake" || name=="scripted" {computed_embedding(name,query)} else {
+   let client=inference.Client.open_mode(model_location(models,name),tokens,semantic_mode(name))?
+   defer inference.Client.abort(move client)
+   client.request(0,query)?
+  }
+  if name=="mlx-vlm" && mcr_table(mut db,"blood_media_segments")? {segment_map(mut db)?}
+  ids=semantic_nearest(mut db,"vec_search",semantic_blob_dim(v,if name=="api" {models.api_dim} else {768u64})?,mcr_depth(k,linked))?
+ }
+ let fts=quote_query(a.value)
+ require(fts!="")?
+ let result=sql(mut db,semantic_hybrid_sql(linked,k),[a.value.clone(),fts,like_escape(a.sender),a.label.clone(),a.mime.clone(),a.since.clone(),a.until.clone(),a.image.clone(),std.json.encode(ids),if has(a,"semantic") {"1"} else {"0"},flag(a,"keyword-weight","1"),flag(a,"vec-weight","1")])?
+ exec(mut db,"COMMIT",[])?
+ move result
+}

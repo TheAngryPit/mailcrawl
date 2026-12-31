@@ -1,0 +1,75 @@
+namespace mailcrawl
+
+test "gog directory pins each EML, charges one parse per consecutive file and rolls back an unsafe index" {
+    provide {Unicode,Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc} {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let home=dir.join("archive")?
+        let root=dir.join("export")?
+        std.sys.Fs.create_dir_mode(home,448)?
+        std.sys.Fs.create_dir_mode(root,448)?
+        std.sys.Fs.create_dir_mode(dir.join("export/messages")?,448)?
+        create_archive(home,"personal","owner@example.com")?
+        let db=connect(account_path(home,"personal"),false,0)?
+        defer close(move db)
+        options(mut db,true)?
+        let block="a"
+        for i in 0..16 {block=append_suffix(block,block)}
+        block.push("done")
+        let mbox=fixture("901",block)
+        let at=mbox.find("\n") ?? mbox.len()
+        let eml=dir.join("export/message.eml")?
+        write_sample(eml,mbox[at+1..].clone())?
+        write_sample(dir.join("export/labels.json")?,"[{\"id\":\"INBOX\",\"name\":\"INBOX\",\"type\":\"system\"}]")?
+        let record="{\"id\":\"first\",\"threadId\":\"t1\",\"internalDate\":1640995200000,\"labelIds\":[\"INBOX\"],\"eml\":\"message.eml\"}\n"
+        let second=record.replace("first","second")
+        let index=dir.join("export/messages/index.jsonl")?
+        write_sample(index,append_suffix(record,second))?
+        let imported=ingest_gog(mut db,empty_intake()?,root,home,root,1)?
+        assert imported.n_new==2
+        assert sql(mut db,"SELECT count(*) FROM attachments WHERE extract_status='ok'",[])?=="2"
+        assert sql(mut db,"SELECT count(*) FROM msg_fts WHERE msg_fts MATCH 'bicicleta'",[])?=="2"
+        let repeated=ingest_gog(mut db,empty_intake()?,root,home,root,1)?
+        assert repeated.n_dup==2
+        let fd=std.sys.Fs.open(index,.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,record.replace("first","third"))?
+        std.sys.Fs.symlink(eml,dir.join("export/link.eml")?)?
+        std.sys.Fs.write_all(fd,record.replace("first","fourth").replace("message.eml","link.eml"))?
+        let failed=try {let _=ingest_gog(mut db,empty_intake()?,root,home,root,1)?;false} catch {
+            Failure {name:"unsafe_path",..}=>true,_=>?
+        }
+        assert failed
+        assert SQLite.autocommit(db.db)==1
+        assert sql(mut db,"SELECT count(*) FROM messages",[])?=="2"
+        assert sql(mut db,"SELECT count(*) FROM import_runs",[])?=="2"
+    }
+}
+
+test "manifest reads example messages and refuses an inconsistent count before writing" {
+    provide {Unicode,Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc} {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let home=dir.join("archive")?
+        let root=dir.join("export")?
+        std.sys.Fs.create_dir_mode(home,448)?
+        std.sys.Fs.create_dir_mode(root,448)?
+        create_archive(home,"personal","owner@example.com")?
+        let db=connect(account_path(home,"personal"),false,0)?
+        defer close(move db)
+        options(mut db,true)?
+        let doc="{\"schema\":\"mailcrawl.gog-export.v0\",\"example_manifest\":{\"messages\":1},\"example_labels\":[],\"example_messages\":[{\"example_message_id\":\"one\",\"example_thread_id\":\"t1\",\"example_from\":\"a@example.com\",\"example_body\":\"synthetic text\",\"example_date\":1640995200,\"example_label_ids\":[]}]}"
+        let path=dir.join("export/export.json")?
+        write_sample(path,doc.replace("messages\":1","messages\":2"))?
+        let failed=try {let _=ingest_gog(mut db,empty_intake()?,root,home,root,1)?;false} catch {
+            Failure {name:"manifest_mismatch",..}=>true,_=>?
+        }
+        assert failed && sql(mut db,"SELECT count(*) FROM messages",[])?=="0"
+        let other=dir.join("second")?
+        std.sys.Fs.create_dir_mode(other,448)?
+        write_sample(dir.join("second/export.json")?,doc)?
+        let r=ingest_gog(mut db,empty_intake()?,other,home,other,1)?
+        assert r.n_new==1
+        assert sql(mut db,"SELECT body_text FROM messages",[])?=="synthetic text"
+    }
+}

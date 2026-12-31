@@ -1,0 +1,66 @@
+namespace mailcrawl
+test "header whitespace" {
+    assert raw_header("  A\r\n B\rC\t")=="A\n B\nC"
+}
+test "html blockquote" {
+    assert basic_html("<p>A</p><blockquote>B</blockquote><div class='q'>C</div>")?=="A\n> B\n\nC"
+}
+test "html numeric reference" {
+    assert basic_html("<p>Test &#x1F41D; &#32; 1</p>")?=="Test 🐝   1"
+}
+test "body cut" {
+    assert body_clean("one\n> two\n-- \nthree")=="one"
+    assert body_clean("a\nDe: A\nEnviada: ontem\nb")=="a"
+}
+test "continued parameters" {
+    provide {Unicode} {
+        assert param("attachment; filename*0*=utf-8''a%C3; filename*1*=%A7%C3%A3o.txt","filename")?=="ação.txt"
+    }
+}
+test "subject prefixes" {
+    assert subject_clean("Fwd: RE:  orçamento  final ")=="orçamento final"
+}
+test "attachment methods" {
+    assert slot("application/pdf")=="pdf"
+    assert slot("application/msword")=="office"
+    assert slot("image/jpeg")=="ocr"
+    assert slot("text/calendar")=="ics"
+    assert slot("application/octet-stream")==""
+}
+test "unicode lengths" {assert scalars("aé🐝")==3}
+
+test "body cleaning requires a sender between the reply markers" {
+    for marker in ["On wrote:","On  wrote:","Em escreveu:","Em  escreveu:"] {
+        let body=std.text.join(["Antes",marker.clone(),"Depois"],"\n")
+        assert body_clean(body)==body
+    }
+    for marker in ["On   wrote:","On X wrote:","Em   escreveu:","Em A escreveu:"] {
+        assert body_clean(std.text.join(["Antes",marker.clone(),"Depois"],"\n"))=="Antes"
+    }
+}
+
+test "body cleaning handles Unicode whitespace without stripping the signature delimiter" {
+    assert body_clean(" Antes\r\n > citação\rDepois ")=="Antes\nDepois"
+    assert body_clean("a\n　Em S escreveu: \nb")=="a"
+    assert body_clean("a\nFrom: client@example.com\n Sent: 1\nb")=="a"
+    assert body_clean("a\n -----Original Message----- \nb")=="a"
+    assert body_clean("a\n--  \nb")=="a\n--  \nb"
+    assert body_clean("a\n-- \nb")=="a"
+    assert body_clean(" 　 ")==""
+    assert body_clean("a  b\n\n\n\nc")=="a  b\n\nc"
+}
+
+test "subject cleaning preserves Unicode words and normalizes spacing around prefixes" {
+    assert subject_clean("　fWd : Re:　A   B C  ")=="A B C"
+    assert subject_clean("Re: Fw: Pão 🐝")=="Pão 🐝"
+    assert subject_clean("RE : feedback: mail")=="feedback: mail"
+    assert subject_clean("Other : Fwd: item")=="Other : Fwd: item"
+}
+
+test "mail trimming preserves invisible non-whitespace and handles every separator" {
+    let spaces="\t\n\u{b}\u{c}\r\u{1c}\u{1d}\u{1e}\u{1f} \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"
+    let kept="\u{200b}Bee 🐝\u{feff}"
+    assert trim_spaces(std.text.join([spaces.clone(),kept.clone(),spaces.clone()],""))==kept
+    assert trim_spaces(spaces)==""
+    assert trim_spaces("")==""
+}

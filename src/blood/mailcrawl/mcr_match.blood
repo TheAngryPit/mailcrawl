@@ -1,0 +1,113 @@
+namespace mailcrawl
+
+priv fn mcr_atext(c:u8) -> bool {
+    (c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) ||
+    c==33 || c==35 || c==36 || c==37 || c==38 || c==39 || c==42 ||
+    c==43 || c==45 || c==47 || c==61 || c==63 || c==94 || c==95 ||
+    c==96 || c==123 || c==124 || c==125 || c==126
+}
+
+priv fn mcr_message_id(input:str) -> str {
+    let value=input.trim()
+    let start=0u64
+    let end=value.len()
+    if end>=2 && value.byte(0)==60 && value.byte(end-1)==62 {
+        start=1
+        end=end-1
+    }
+    if start==end {return ""}
+    let at=false
+    let atom=false
+    let i=start
+    while i<end {
+        let c=value.byte(i)
+        if mcr_atext(c) {atom=true}
+        else if c==46 {
+            if !atom {return ""}
+            atom=false
+        } else if c==64 {
+            if at || !atom {return ""}
+            at=true
+            atom=false
+        } else {return ""}
+        i=i+1
+    }
+    if !at || !atom {return ""}
+    value[start..end].clone()
+}
+
+priv struct McrIdentity {mid:str,sender:str,subject:str,body:str}
+
+priv fn mcr_match(g:McrIdentity,p:McrIdentity,parts:bool,candidates:u64) -> bool {
+    if parts || candidates!=1 || g.sender.is_empty() || g.subject.trim().is_empty() || g.body.trim().is_empty() {return false}
+    let id=mcr_message_id(g.mid)
+    if id.is_empty() || id!=mcr_message_id(p.mid) {return false}
+    g.sender==p.sender && g.subject==p.subject && g.body.replace("\r\n","\n")==p.body.replace("\r\n","\n")
+}
+
+test "MCR matching requires a unique exact message with no parts" {
+    let base=McrIdentity {mid:"abc@example.com",sender:"sender@example.com",subject:"subject",body:"one\ntwo"}
+    let other=McrIdentity {mid:" <abc@example.com> ",sender:"sender@example.com",subject:"subject",body:"one\r\ntwo"}
+    assert mcr_match(base,other,false,1)
+    assert !mcr_match(base,other,true,1)
+    assert !mcr_match(base,other,false,0)
+    assert !mcr_match(base,other,false,2)
+    other.sender="different@example.com"
+    assert !mcr_match(base,other,false,1)
+    other.sender=base.sender.clone()
+    other.subject="Subject"
+    assert !mcr_match(base,other,false,1)
+    other.subject=base.subject.clone()
+    other.body="different"
+    assert !mcr_match(base,other,false,1)
+    other.body=base.body.clone()
+    other.mid="ABC@example.com"
+    assert !mcr_match(base,other,false,1)
+    other.sender=""
+    assert !mcr_match(other,other,false,1)
+    other.sender=base.sender.clone()
+    other.subject=" "
+    assert !mcr_match(other,other,false,1)
+    other.subject=base.subject.clone()
+    other.body=""
+    assert !mcr_match(other,other,false,1)
+}
+
+test "MCR matching refuses malformed message identifiers" {
+    for id in ["", "abc", "@example.com", "abc@", "a..b@example.com", "abc@.example.com", "abc@example.com.", "abc@@example.com", "<abc@example.com", "abc@example.com>", "<<abc@example.com>>", "abc @example.com"] {
+        assert !mcr_match(McrIdentity {mid:id.clone(), sender:"a", subject:"s", body:"b"},McrIdentity {mid:id.clone(), sender:"a", subject:"s", body:"b"},false,1)
+    }
+}
+
+test "MCR matching always refuses parts and nonunique candidates" {
+    verify.property(seed: 4436, trials: 1024) { mut t =>
+        let sender=t.utf8(128)
+        let subject=t.utf8(128)
+        let body=t.utf8(512)
+        let count=if t.bool() {0u64} else {2u64}
+        let row=McrIdentity {mid:"a@example.com",sender:move sender,subject:move subject,body:move body}
+        !mcr_match(row,row,false,count) && !mcr_match(row,row,true,1)
+    }
+}
+
+// MS-PST PidTagSubject stores a marker and prefix length before the
+// visible subject. Keep the prefix itself, including Re: or Fwd:.
+priv fn mcr_pst_subject(value:str) -> str {
+    if value.len()==0 || value.byte(0)!=1 {return value.clone()}
+    if value.len()<3 {return ""}
+    let length=value.byte(1).to_u64()
+    if length==0 || length>=128 || length-1>value.len()-2 {return ""}
+    value[2..value.len()].clone()
+}
+
+test "MCR reads PST subject metadata without losing a visible prefix" {
+    assert mcr_pst_subject("\u{1}\u{5}Re: Letter")=="Re: Letter"
+    assert mcr_pst_subject("\u{1}\u{1}Olá")=="Olá"
+    assert mcr_pst_subject("Re: Letter")=="Re: Letter"
+    assert mcr_pst_subject("\u{1}")==""
+    assert mcr_pst_subject("\u{1}\u{7}bad")==""
+    verify.property(seed: 4438, trials: 1024) { mut t =>
+        let text=t.utf8(128)
+        mcr_pst_subject(std.text.join(["\u{1}\u{1}",text.clone()],""))==text
+    }
+}

@@ -1,0 +1,23 @@
+namespace mailcrawl
+
+test "MCR vector depth respects the sqlite-vec limit" {
+    assert mcr_depth(4096,true)==4096 && mcr_depth(2049,true)==4096
+    verify.property(seed: 4437, trials: 1024) { mut t =>
+        let k=1+t.bytes(4095).len()
+        let n=mcr_depth(k,true)
+        mcr_depth(k,false)==k && n>=k && n<=4096 && (n==4096 || n==2*k)
+    }
+}
+
+test "MCR vector fusion keeps the best rank once per source" {
+    provide {SQLite,std.Unsafe} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        batch(mut db,"CREATE TABLE mcr_gmail(msg_pk INTEGER PRIMARY KEY,pst_pk INTEGER UNIQUE); INSERT INTO mcr_gmail VALUES(9,1)")?
+        let data="WITH incoming(pk,source,lex,vec) AS (VALUES(1,'vec',NULL,1),(3,'vec',NULL,2),(9,'vec',NULL,3),(4,'vec',NULL,4),(1,'fts',1,NULL),(9,'fts',2,NULL),(7,'fts',3,NULL)), "
+        let result=sql(mut db,std.text.join([data,mcr_ranks(2)," SELECT group_concat(pk||':'||coalesce(lex,vec),',') FROM (SELECT * FROM combined ORDER BY lex IS NULL,coalesce(lex,vec))"],""),[])?
+        assert result=="9:1,7:2,9:1,3:2"
+        let lone=sql(mut db,std.text.join(["WITH incoming(pk,source,lex,vec) AS (VALUES(1,'vec',NULL,1)), ",mcr_ranks(1)," SELECT pk FROM combined"],""),[])?
+        assert lone=="1"
+    }
+}

@@ -1,0 +1,145 @@
+namespace mailcrawl
+
+// MS-OXRTFCP 2.1.2.1 and 2.2.3.2.
+fn pst_rtf_decode(packed:[u8]) -> (Vec<u8>,str) fails {std.Malformed} {
+    pst_ndb_ck(packed.len()>=16 && pst_ndb_le(packed,0,4)?==packed.len()-4)?
+    let raw=pst_ndb_le(packed,4,4)?
+    pst_ndb_ck(raw<=16777216)?
+    let kind=pst_ndb_le(packed,8,4)?
+    if kind==0x414c454d {
+        pst_ndb_ck(raw<=packed.len()-16)?
+        let result=Vec.with_capacity<u8>(raw)
+        for b in packed[16..16+raw] {result.push(b)}
+        return (result,"mela")
+    }
+    pst_ndb_ck(kind==0x75465a4c && pst_ndb_raw_crc(packed[16..]).to_u64()==pst_ndb_le(packed,12,4)?)?
+    let pre="{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript \\fdecor MS Sans SerifSymbolArialTimes New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \\pard\\plain\\f0\\fs20\\b\\i\\u\\tab\\tx"
+    let initial=std.bytes.of_str(pre)
+    pst_ndb_ck(initial.len()==207)?
+    let dict=Vec.filled(4096,0u8)
+    let valid=Vec.filled(4096,false)
+    for i in 0..initial.len() {dict[i]=initial[i];valid[i]=true}
+    let out=Vec.with_capacity<u8>(raw)
+    let cursor=16u64
+    let write=207u64
+    let ended=false
+    while !ended {
+        pst_ndb_ck(cursor<packed.len())?
+        let control=packed[cursor]
+        cursor+=1
+        for bit in 0..8 {
+            if ((control >> bit.to_u8()) & 1)==0 {
+                pst_ndb_ck(cursor<packed.len() && out.len()<raw)?
+                let byte=packed[cursor]
+                cursor+=1
+                out.push(byte)
+                dict[write]=byte
+                valid[write]=true
+                write=(write+1) & 4095
+            } else {
+                pst_ndb_ck(cursor<=packed.len() && packed.len()-cursor>=2)?
+                let ref=(packed[cursor].to_u64()<<8) | packed[cursor+1].to_u64()
+                cursor+=2
+                let read=ref >> 4
+                if read==write {ended=true;break}
+                let n=(ref & 15)+2
+                pst_ndb_ck(n<=raw-out.len())?
+                for _ in 0..n {
+                    pst_ndb_ck(valid[read])?
+                    let byte=dict[read]
+                    read=(read+1) & 4095
+                    out.push(byte)
+                    dict[write]=byte
+                    valid[write]=true
+                    write=(write+1) & 4095
+                }
+            }
+        }
+    }
+    pst_ndb_ck(out.len()==raw)?
+    (out,"decoded")
+}
+
+test "MS-OXRTFCP overlapping dictionary reference" {
+    let bytes=[0x1au8,0,0,0,0x1c,0,0,0,0x4c,0x5a,0x46,0x75,0xe2,0xd4,0x4b,0x51,0x41,0x00,0x04,0x20,0x57,0x58,0x59,0x5a,0x0d,0x6e,0x7d,0x01,0x0e,0xb0]
+    let (plain,kind)=pst_rtf_decode(bytes)?
+    assert kind=="decoded"
+    assert plain==std.bytes.of_str("{\\rtf1 WXYZWXYZWXYZWXYZWXYZ}")
+}
+
+test "RTF uncompressed accepts payload length and ignores CRC" {
+    let bytes=[0x0fu8,0,0,0,3,0,0,0,0x4d,0x45,0x4c,0x41,1,2,3,4,65,66,67]
+    let (plain,kind)=pst_rtf_decode(bytes)?
+    assert kind=="mela" && plain==[65u8,66,67]
+}
+
+test "RTF compressed corruption and bounds are rejected" {
+    let good=[0x1au8,0,0,0,0x1c,0,0,0,0x4c,0x5a,0x46,0x75,0xe2,0xd4,0x4b,0x51,0x41,0x00,0x04,0x20,0x57,0x58,0x59,0x5a,0x0d,0x6e,0x7d,0x01,0x0e,0xb0]
+    let crc=good
+    crc[20]^=1
+    let rejected:Option<(Vec<u8>,str)>=try pst_rtf_decode(crc)
+    assert rejected is .None
+    let size=good
+    size[4]=27
+    let short:Option<(Vec<u8>,str)>=try pst_rtf_decode(size)
+    assert short is .None
+    size[4]=29
+    let long:Option<(Vec<u8>,str)>=try pst_rtf_decode(size)
+    assert long is .None
+    size[4]=0
+    size[5]=0
+    size[6]=1
+    size[7]=1
+    let huge:Option<(Vec<u8>,str)>=try pst_rtf_decode(size)
+    assert huge is .None
+    let truncated:Option<(Vec<u8>,str)>=try pst_rtf_decode(good[..29])
+    assert truncated is .None
+    let invalid=good
+    invalid[8]=0
+    let bad_type:Option<(Vec<u8>,str)>=try pst_rtf_decode(invalid)
+    assert bad_type is .None
+}
+
+priv fn pst_rtf_test_frame(content:Vec<u8>,raw:u64) -> Vec<u8> {
+    let size=content.len()+12
+    let crc=pst_ndb_raw_crc(content)
+    let out=Vec.new<u8>()
+    for i in 0..4 {out.push(((size >> (i*8)) & 255).to_u8())}
+    for i in 0..4 {out.push(((raw >> (i*8)) & 255).to_u8())}
+    for b in [0x4cu8,0x5a,0x46,0x75] {out.push(b)}
+    for i in 0..4 {out.push(((crc >> (i*8).to_u32()) & 255).to_u8())}
+    for b in content {out.push(b)}
+    out
+}
+
+test "RTF compressed rejects valid-CRC truncated and uninitialized references" {
+    let truncated=pst_rtf_test_frame([0u8,65],1)
+    let missing_end:Option<(Vec<u8>,str)>=try pst_rtf_decode(truncated)
+    assert missing_end is .None
+    let uninitialized=pst_rtf_test_frame([1u8,0x12,0xc0],2)
+    let missing_dict:Option<(Vec<u8>,str)>=try pst_rtf_decode(uninitialized)
+    assert missing_dict is .None
+    let too_long=pst_rtf_test_frame([1u8,0,15],3)
+    let overrun:Option<(Vec<u8>,str)>=try pst_rtf_decode(too_long)
+    assert overrun is .None
+}
+
+test "RTF dictionary wraps at 4096 bytes" {
+    let content=Vec.new<u8>()
+    let expected=Vec.new<u8>()
+    for i in 0..513 {
+        content.push(0)
+        for j in 0..8 {
+            let b=((i*8+j) & 255).to_u8()
+            content.push(b)
+            expected.push(b)
+        }
+    }
+    content.push(1)
+    let end=(207+expected.len()) & 4095
+    content.push((end >> 4).to_u8())
+    content.push(((end & 15)<<4).to_u8())
+    let frame=pst_rtf_test_frame(content,expected.len())
+    let (actual,kind)=pst_rtf_decode(frame)?
+    assert kind=="decoded" && actual==expected
+}

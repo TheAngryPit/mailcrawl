@@ -1,0 +1,17 @@
+namespace mailcrawl
+
+test "SQLite FFI opens an in-memory database and executes a statement" {
+ provide {SQLite} {
+  let out=[0u64;1]
+  assert SQLite.open(":memory:\0",mut out,6,0)==0 && out[0]!=0
+  let db=out[0]
+  assert SQLite.schema(db,"CREATE TABLE sample(value INTEGER); INSERT INTO sample VALUES (42);\0",0,0,0)==0
+  let stmt=[0u64;1]
+  let tail=[0u64;1]
+  assert SQLite.compile(db,"SELECT value FROM sample WHERE value=42\0",-1,mut stmt,mut tail)==0
+  assert SQLite.step(stmt[0])==100
+  assert SQLite.step(stmt[0])==101
+  assert SQLite.finalize(stmt[0])==0
+  assert SQLite.close(db)==0
+ }
+}

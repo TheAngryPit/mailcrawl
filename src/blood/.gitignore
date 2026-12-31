@@ -1,0 +1,16 @@
+.DS_Store
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+*.mbox
+*.pst
+*.eml
+*.safetensors
+*.zip
+.venv/
+__pycache__/
+.blood/
+bin/
+static/
+native

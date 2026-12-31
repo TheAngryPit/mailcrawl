@@ -1,0 +1,59 @@
+namespace mailcrawl
+
+test "CrawlKit float32 bytes agree with vec0 on ties, signed zeros and rounded values" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  semantic_create_dim(mut db,768)?
+  let vals=Vec<f64>.new()
+  for i in 0..768 {
+   let x=if i==0 {1.0} else if i==1 {1.0+1.0/16777216.0} else if i==2 {1.0+3.0/16777216.0} else if i==3 {-0.0} else {(i.to_f64()*0.017).sin()/10.0}
+   vals.push(x)
+  }
+  let json=std.json.encode(vals)
+  let blob=semantic_blob(vals)?
+  assert blob.len()==3072
+  let text_hex=sql(mut db,"SELECT hex(vec_f32(?))",[json.clone()])?
+  let output=blob_query(mut db,"SELECT hex(vec_f32(?))",blob,[])?
+  assert output.len()==1 && output[0]==text_hex
+  exec(mut db,"INSERT INTO vec_search(embedding,thread_pk,prefix,dim) VALUES(?,1,'',768)",[json.clone()])?
+  let insert="INSERT INTO vec_search(embedding,thread_pk,prefix,dim) VALUES(?,cast(? as integer),?,768) RETURNING hex(embedding)"
+  let written=blob_query(mut db,insert,blob,["2","fixture"])?
+  assert written.len()==1 && written[0]==text_hex
+  let hit="SELECT json_object('pk',thread_pk,'d',distance) FROM vec_search WHERE embedding MATCH ? AND k=cast(? as integer)"
+  let old=query(mut db,hit,[json,"2"])?
+  assert blob_query(mut db,hit,blob,["2"])?==old
+  let missing=try {let _=blob_query(mut db,hit,blob,[])?;false} catch {SqlError {code}=>code==25}
+  assert missing && blob_query(mut db,hit,blob,["2"])?==old
+  let bad=try {let _=blob_query(mut db,hit,blob[..3070],["2"])?;false} catch {SqlError {..}=>true}
+  assert bad && blob_query(mut db,hit,blob,["2"])?==old
+ }
+}
+
+test "invalid lengths overflow underflow and zero vectors are refused" {
+ let z=Vec.filled(768,0.0f64)
+ for value in [0.0f64,1.0e40,1.0e-80,std.f64.from_bits(0x7ff0000000000000),std.f64.from_bits(0x7ff8000000000001)] {
+  z[0]=value
+  let rejected=try {let _=semantic_blob(z)?;false} catch {std.Malformed {..}=>true}
+  assert rejected
+ }
+ z[0]=1.0
+ z.push(1.0)
+ assert try {let _=semantic_blob(z)?;false} catch {std.Malformed {..}=>true}
+}
+
+test "image embeddings bind as binary and preserve the normalized mean" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  semantic_create_dim(mut db,768)?
+  let images:Vec<u64>=[11,12]
+  let x=Vec.filled(768,0.0f64)
+  let y=Vec.filled(768,0.0f64)
+  x[1]=1.0
+  y[2]=1.0
+  let mean=semantic_image_put(mut db,1,images,[x,y])?
+  assert (mean[1]-0.5f64.sqrt()).abs()<0.0000000001 && mean[1]==mean[2]
+  assert sql(mut db,"SELECT count(*) FROM vec_image WHERE thread_pk=1 AND att_pk IN (11,12) AND length(embedding)=3072",[])?=="2"
+ }
+}

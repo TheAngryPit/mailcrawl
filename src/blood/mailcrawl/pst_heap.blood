@@ -1,0 +1,122 @@
+namespace mailcrawl
+
+priv struct PstHeap { pages:Vec<Vec<u8>> }
+@derive(Copy)
+priv struct PstPropertyPage { hid:u64, level:u8, low:u64, high:u64, check_low:bool }
+
+fn pst_heap_open(fd:std.os.Fd,mut c:PstNdbCursor,bid:u64) -> PstHeap needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let iter=pst_data_iter(bid,8388608)
+    let pages=Vec.new<Vec<u8>>()
+    while true {
+        let .Some(page)=pst_data_next(fd,mut c,mut iter)? else {break}
+        pst_ndb_ck(!page.is_empty() && page.len()<=8184-c.width && pages.len()<65536)?
+        pages.push(move page)
+    }
+    pst_ndb_ck(!pages.is_empty())?
+    PstHeap {pages:move pages}
+}
+
+fn pst_heap_item(heap:PstHeap,hid:u64) -> Vec<u8> fails {std.Malformed} {
+    pst_ndb_ck(hid<=4294967295 && (hid & 31)==0)?
+    let page=hid >> 16
+    let index=(hid >> 5) & 2047
+    pst_ndb_ck(page<heap.pages.len() && index>0)?
+    let data=heap.pages[page]
+    let minimum=if page==0 {12u64} else if page>=8 && ((page-8)%128)==0 {66u64} else {2u64}
+    pst_ndb_ck(data.len()>=minimum)?
+    let map=pst_ndb_le(data,0,2)?
+    pst_ndb_ck(map>=minimum && map<=data.len() && data.len()-map>=4)?
+    let count=pst_ndb_le(data,map,2)?
+    let free=pst_ndb_le(data,map+2,2)?
+    pst_ndb_ck(index<=count && count<=2047 && free<=count && 2*(count+1)<=data.len()-map-4)?
+    let start=pst_ndb_le(data,map+4+2*(index-1),2)?
+    let end=pst_ndb_le(data,map+4+2*index,2)?
+    pst_ndb_ck(start>=minimum && start<=end && end<=map)?
+    let out=Vec.new<u8>()
+    for byte in data[start..end] {out.push(byte)}
+    out
+}
+
+fn pst_pc_rows(heap:PstHeap) -> Vec<u8> fails {std.Malformed} {
+    pst_ndb_ck(!heap.pages.is_empty() && heap.pages[0].len()>=12 && heap.pages[0][2]==236 && heap.pages[0][3]==188)?
+    let header=pst_heap_item(heap,pst_ndb_le(heap.pages[0],4,4)?)?
+    pst_ndb_ck(header.len()==8 && header[0]==181 && header[1]==2 && header[2]==6 && header[3]<=7)?
+    let root=pst_ndb_le(header,4,4)?
+    let rows=Vec.new<u8>()
+    if root==0 {return rows}
+    let stack:Vec<PstPropertyPage>=[PstPropertyPage {hid:root,level:header[3],low:0,high:65536,check_low:false}]
+    let previous=0u64
+    let seen=false
+    let visited=0u64
+    while !stack.is_empty() {
+        let ref=stack.pop() ?? fail std.Malformed {at:0}
+        visited+=1
+        pst_ndb_ck(visited<=100000 && stack.len()<=100000)?
+        let block=pst_heap_item(heap,ref.hid)?
+        let step=if ref.level==0 {8u64} else {6u64}
+        pst_ndb_ck(!block.is_empty() && block.len()%step==0)?
+        let count=block.len()/step
+        let prior=0u64
+        for i in 0..count {
+            let key=pst_ndb_le(block,i*step,2)?
+            pst_ndb_ck(key>=ref.low && key<ref.high && (i==0 || key>prior))?
+            if i==0 && ref.check_low {pst_ndb_ck(key==ref.low)?}
+            prior=key
+        }
+        if ref.level==0 {
+            for i in 0..count {
+                let key=pst_ndb_le(block,i*step,2)?
+                pst_ndb_ck(!seen || key>previous)?
+                previous=key
+                seen=true
+                for b in block[i*8..i*8+8] {rows.push(b)}
+                pst_ndb_ck(rows.len()<=8388608)?
+            }
+        } else {
+            let i=count
+            while i>0 {
+                i-=1
+                let low=pst_ndb_le(block,i*step,2)?
+                let high=if i+1<count {pst_ndb_le(block,(i+1)*step,2)?} else {ref.high}
+                let child=pst_ndb_le(block,i*step+2,4)?
+                pst_ndb_ck(child!=0 && high>low)?
+                stack.push(PstPropertyPage {hid:child,level:ref.level-1,low:low,high:high,check_low:true})
+            }
+        }
+    }
+    rows
+}
+
+test "PST property tree traverses variable-sized heap pages in key order" {
+    let first=std.enc.base64_decode_vec("LgDsvCAAAAAAAAAAtQIGAkAAAAA3AGAAAAAAECAAAQA3AIAAAAA3AB8AYAABAAQAAAAMABQAIAAmAC4A",.Standard)?
+    let second=std.enc.base64_decode_vec("FAAAEEAAAQAAEB8AgAABAEEAQgAEAAAAAgAIABAAEgAUAA==",.Standard)?
+    let heap=PstHeap {pages:[first,second]}
+    let rows=pst_pc_rows(heap)?
+    assert rows.len()==16
+    assert pst_ndb_le(rows,0,2)?==55 && pst_ndb_le(rows,8,2)?==4096
+    assert pst_heap_item(heap,pst_ndb_le(rows,4,4)?)?==[65u8,0u8]
+    assert pst_heap_item(heap,pst_ndb_le(rows,12,4)?)?==[66u8,0u8]
+    let invalid:Option<Vec<u8>>=try pst_heap_item(heap,0x20020)
+    assert invalid is .None
+    heap.pages[0][20]=56
+    let broken:Option<Vec<u8>>=try pst_pc_rows(heap)
+    assert broken is .None
+}
+
+test "PST property heap handles bitmap header pages" {
+    let pages=Vec.new<Vec<u8>>()
+    for _ in 0..8 {pages.push([0u8,0u8])}
+    let bitmap=Vec.filled(76,0u8)
+    bitmap[0]=68
+    bitmap[66]=65
+    bitmap[67]=66
+    bitmap[68]=1
+    bitmap[72]=66
+    bitmap[74]=68
+    pages.push(move bitmap)
+    let heap=PstHeap {pages:move pages}
+    assert pst_heap_item(heap,0x80020)?==[65u8,66u8]
+    heap.pages[8][72]=2
+    let invalid:Option<Vec<u8>>=try pst_heap_item(heap,0x80020)
+    assert invalid is .None
+}

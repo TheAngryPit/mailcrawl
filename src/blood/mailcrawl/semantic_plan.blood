@@ -1,0 +1,112 @@
+namespace mailcrawl
+
+struct SemanticThread {
+    pk:u64, seq:u64, image_only:bool, title:str, body:str, signature:str,
+    existing:u64=0
+}
+linear struct PendingVectors { cursor:mailcrawl.rows.Cursor, ready:bool=false, done:bool=false, deferred:Option<SemanticThread>=.None }
+
+
+fn semantic_catalog_dim(mut db:Connection,dim:u64) needs {SQLite,std.Unsafe} fails {SqlError} {
+    batch(mut db,std.text.join([
+        "CREATE TEMP TABLE IF NOT EXISTS mc_vector_slots(pk INTEGER,kind INTEGER,id INTEGER,good INTEGER,PRIMARY KEY(pk,kind,id)) WITHOUT ROWID;",
+        "DELETE FROM mc_vector_slots;",
+        "INSERT INTO mc_vector_slots SELECT thread_pk,1,rowid,dim IS ",dec(dim)," FROM vec_classification WHERE thread_pk IS NOT NULL",
+        " UNION ALL SELECT thread_pk,2,rowid,dim IS ",dec(dim)," FROM vec_search WHERE thread_pk IS NOT NULL",
+        " UNION ALL SELECT thread_pk,4,rowid,dim IS ",dec(dim)," FROM vec_image WHERE thread_pk IS NOT NULL;",
+        "CREATE TEMP TABLE IF NOT EXISTS mc_vector_status(pk INTEGER PRIMARY KEY,seq INTEGER,image_only INTEGER,sig TEXT,existing INTEGER,fresh INTEGER,cid INTEGER,sid INTEGER);",
+        "DELETE FROM mc_vector_status;",
+        "WITH totals AS MATERIALIZED (",
+        " SELECT pk,COUNT(*) FILTER (WHERE kind=1) nc,COUNT(*) FILTER (WHERE kind=2) ns,COUNT(*) FILTER (WHERE kind=4) ni,min(good) good,",
+        " max(id) FILTER (WHERE kind=1) cid,max(id) FILTER (WHERE kind=2) sid FROM mc_vector_slots GROUP BY pk),",
+        " active AS MATERIALIZED (SELECT thread_pk pk,coalesce(t.change_seq,0) seq,coalesce(t.image_only,0) image_only,",
+        " (SELECT json_group_array(json_array(a.att_pk,a.mime_type,a.size_bytes,a.is_inline,a.stored_path,a.file_sha256) ORDER BY a.att_pk)",
+        " FROM attachments a JOIN messages m USING(msg_pk) WHERE m.thread_pk=t.thread_pk)||'|messages='||(SELECT count(*) FROM messages m WHERE m.thread_pk=t.thread_pk) sig",
+        " FROM threads t WHERE EXISTS(SELECT 1 FROM messages m WHERE m.thread_pk=t.thread_pk)",
+        " AND (t.derived_expires_at_ms IS NULL OR t.derived_expires_at_ms>cast(unixepoch('subsec')*1000 as integer)))",
+        " INSERT INTO mc_vector_status SELECT a.pk,a.seq,a.image_only,a.sig,coalesce((nc>0)+2*(ns>0)+4*(ni>0),0),",
+        " coalesce(nc=1 AND ns=1 AND good=1 AND f.image_count=ni AND f.change_seq=a.seq AND f.image_only=a.image_only AND f.attachment_signature=(coalesce((SELECT fingerprint FROM blood_vector_identity WHERE id=1),'')||'|'||a.sig),0),cid,sid",
+        " FROM active a LEFT JOIN totals v ON v.pk=a.pk LEFT JOIN blood_vector_freshness f ON f.thread_pk=a.pk;"
+    ],""))?
+}
+
+fn semantic_stream(db:Connection,knn:bool,tid:str) -> PendingVectors needs {SQLite,std.Unsafe} fails {SqlError} {
+    let extra=if knn {" AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.thread_pk=p.pk AND d.superseded_by IS NULL AND (d.origin<>'rule' OR d.next_state<>'needs_review')) AND (?1='' OR p.pk=(SELECT thread_pk FROM threads WHERE gmail_thread_id=?1))"} else {""}
+    let q=mailcrawl.rows.open(db,std.text.join([
+        "SELECT p.pk,p.seq,p.image_only,p.sig,p.existing,substr(coalesce(m.subject,''),1,1048577),substr(coalesce(m.body_text,''),1,1048577)",
+        " FROM mc_vector_status p CROSS JOIN messages m ON m.thread_pk=p.pk WHERE p.fresh=0",extra,
+        " ORDER BY p.pk,m.internal_date,m.msg_pk"
+    ],""))?
+    errdefer mailcrawl.rows.Cursor.close(move q)
+    if knn {q.bind(1,tid)?}
+    PendingVectors {cursor:move q}
+}
+
+fn PendingVectors.close(move stream:PendingVectors) needs {SQLite} {
+    let PendingVectors {cursor,..}=move stream
+    mailcrawl.rows.Cursor.close(move cursor)
+}
+
+fn semantic_advance(mut stream:PendingVectors) needs {SQLite} fails {SqlError} {
+    stream.ready=stream.cursor.next()?
+    stream.done=!stream.ready
+}
+
+fn pending_vectors(mut stream:PendingVectors) -> Vec<SemanticThread> needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let out=Vec.new<SemanticThread>()
+    let size=0u64
+    if stream.deferred is .Some(item) {
+        size=item.signature.len()+item.title.len()+item.body.len()
+        out.push(item.clone())
+        stream.deferred=.None
+    }
+    if !stream.ready && !stream.done {semantic_advance(mut stream)?}
+    while stream.ready && out.len()<64 && size<4194304 {
+        let key=stream.cursor.text(0)?
+        let pk=std.num.parse_u64(key) ?? fail std.Malformed {at:0}
+        let seq=std.num.parse_u64(stream.cursor.text(1)?) ?? fail std.Malformed {at:0}
+        let image_only=stream.cursor.text(2)?=="1"
+        let signature=stream.cursor.text(3)?
+        let existing=std.num.parse_u64(stream.cursor.text(4)?) ?? fail std.Malformed {at:0}
+        let title=""
+        let body=std.bytes.Bytes.new()
+        let over=false
+        while stream.ready && stream.cursor.text(0)?==key {
+            if !over && title=="" {
+                title=trim_spaces(stream.cursor.text(5)?)
+                over=title.len()>1048576
+            }
+            if !over {
+                let raw=stream.cursor.text(6)?
+                if raw.len()>1048576 && bench_character_count(raw,1048576)>1048576 {over=true}
+                else {
+                    let part=trim_spaces(raw)
+                    if part!="" {
+                        if body.len()>0 {body.push_byte(10)}
+                        if part.len()+body.len()>1048576 {over=true}
+                        else {body.push_bytes(part)}
+                    }
+                }
+            }
+            semantic_advance(mut stream)?
+        }
+        if over {continue}
+        let item=SemanticThread {pk,seq,image_only,title:move title,body:body.to_str()?,signature:move signature,existing}
+        let item_size=item.signature.len()+item.title.len()+item.body.len()
+        require(item_size<=4194304)?
+        if size+item_size>4194304 && !out.is_empty() {
+            stream.deferred=.Some(move item)
+            break
+        }
+        size=size+item_size
+        out.push(move item)
+    }
+    move out
+}
+
+fn remove_vector_slots(mut db:Connection,item:SemanticThread) needs {SQLite,std.Unsafe} fails {SqlError} {
+    let pk=dec(item.pk)
+    if item.existing & 1!=0 {exec(mut db,"DELETE FROM vec_classification WHERE rowid IN (SELECT id FROM mc_vector_slots WHERE pk=? AND kind=1)",[pk.clone()])?}
+    if item.existing & 2!=0 {exec(mut db,"DELETE FROM vec_search WHERE rowid IN (SELECT id FROM mc_vector_slots WHERE pk=? AND kind=2)",[pk.clone()])?}
+    if item.existing & 4!=0 {exec(mut db,"DELETE FROM vec_image WHERE rowid IN (SELECT id FROM mc_vector_slots WHERE pk=? AND kind=4)",[pk.clone()])?}
+}

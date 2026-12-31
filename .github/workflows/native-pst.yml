@@ -1,0 +1,53 @@
+name: native-pst
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ["src/blood/pst-native/**", ".github/workflows/native-pst.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  native-pst:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Blood compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 "$archive" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Check out the pinned synthetic PST generator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Ahright11/ost2pst
+          ref: 0bc4ec0c810cc7b7a2a88e83ac11827f6c45da52
+          path: generator
+          persist-credentials: false
+
+      - name: Build and exercise the sandboxed Blood reader
+        working-directory: src/blood/pst-native
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/fixtures"
+          PYTHONPATH="$GITHUB_WORKSPACE/generator" python3 -B generate-contacts.py "$RUNNER_TEMP/fixtures/contacts.pst"
+          python3 -B build.py "$RUNNER_TEMP/reader" "$RUNNER_TEMP/fixtures" --contacts-only
+          python3 -B generate-attachment-methods.py "$GITHUB_WORKSPACE/generator" "$RUNNER_TEMP/fixtures"
+          ./test.sh "$RUNNER_TEMP/reader/pst-projection" "$RUNNER_TEMP/fixtures" --formats-only
+          PYTHONPATH="$GITHUB_WORKSPACE/generator" python3 -B generate-stream.py "$RUNNER_TEMP/fixtures" --boundary-only
+          ./test.sh "$RUNNER_TEMP/reader/pst-projection" "$RUNNER_TEMP/fixtures" --boundary-only

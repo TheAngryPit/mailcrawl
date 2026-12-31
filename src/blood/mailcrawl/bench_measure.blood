@@ -1,0 +1,70 @@
+namespace mailcrawl
+struct BenchStream {vectors:Vec<BenchVector>,items:Vec<Vec<f64>>}
+struct BenchMeasured {name:str,model:str,stats:BenchStats,texts:u64,images:u64,vectors:Vec<BenchVector>,items:Vec<Vec<f64>>}
+fn bench_texts<P:VectorProvider + ?Discard>(mut worker:P,inputs:Vec<BenchInput>,batch:u64) -> Vec<Vec<f64>> fails {std.Malformed,std.sys.IoError} {
+ require(batch>0)?
+ let items=Vec<Vec<f64>>.with_capacity(inputs.len())
+ let offset=0u64
+ while offset<inputs.len() {
+  let group=Vec<str>.new()
+  let bytes=4u64
+  while offset<inputs.len() && group.len()<batch && group.len()<inference.MAX_ROWS {
+   let body=inputs[offset].row.body.trim()
+   let size=CLASSIFY_PREFIX.len()+body.len()
+   require(size<=inference.MAX_TEXT)?
+   if bytes+4+size>inference.MAX_PACKET {break}
+   bytes=bytes+4+size
+   group.push(std.text.join([CLASSIFY_PREFIX,body.clone()],""))
+   offset=offset+1
+  }
+  require(group.len()>0)?
+  let vectors=worker.text_rows(group.view_of())?
+  require(vectors.len()==group.len())?
+  for vector in move vectors {items.push(move vector)}
+ }
+ move items
+}
+fn bench_stream(mut worker:BenchWorker,inputs:Vec<BenchInput>,batch:u64) -> BenchStream fails {std.Malformed,std.sys.IoError} {
+ let items=bench_texts(mut worker,inputs,batch)?
+ let ids=Vec<u64>.new()
+ for input in inputs {ids.push(input.row.pk)}
+ ids.sort()
+ let image_vectors=Map<u64,Vec<Vec<f64>>>.new()
+ for id in ids {
+  for input in inputs {
+   if input.row.pk!=id {continue}
+   for image in input.images {
+    let v=worker.image_row(image.bytes)? ?? fail std.Malformed {at:0}
+    let collection=image_vectors.get_cloned(id) ?? []
+    collection.push(v.clone());image_vectors.insert(id,move collection);items.push(move v)
+   }
+  }
+ }
+ let vectors=Vec<BenchVector>.new()
+ for i in 0..inputs.len() {
+  let value=items[i].clone()
+  let imgs=image_vectors.get_cloned(inputs[i].row.pk) ?? []
+  if inputs[i].row.image_only && !imgs.is_empty() {
+   value=Vec.filled(768,0.0f64)
+   for v in imgs {for n in 0..768 {value[n]=value[n]+v[n]}}
+   let norm=0.0f64
+   for n in 0..768 {norm=norm+value[n]*value[n]}
+   require(norm>0.0 && norm.is_finite())?
+   norm=norm.sqrt()
+   for n in 0..768 {value[n]=value[n]/norm}
+  }
+  vectors.push(BenchVector {pk:inputs[i].row.pk,human:inputs[i].row.human.clone(),vector:move value})
+ }
+ BenchStream {vectors:move vectors,items:move items}
+}
+fn bench_measure(name:str,model_path:str,inputs:Vec<BenchInput>,max_tokens:u64,batch:u64) -> BenchMeasured needs {std.sys.Process} fails {std.Malformed,std.sys.IoError} {
+ let worker=bench_open(name,model_path,max_tokens)?
+ let stream=try {bench_stream(mut worker,inputs,batch)?} catch {
+  std.Malformed {at}=>{bench_abort(move worker);fail std.Malformed {at}},
+  std.sys.IoError {..}=>{bench_abort(move worker);fail std.Malformed {at:0}}
+ }
+ let stats=bench_stop(move worker)?
+ let count=0u64
+ for input in inputs {count=count+input.images.len()}
+ BenchMeasured {name:name.clone(),model:semantic_model_id(name),stats,texts:inputs.len(),images:count,vectors:stream.vectors,items:stream.items}
+}

@@ -1,0 +1,101 @@
+namespace mailcrawl
+
+priv fn mcr_table(mut db:Connection,name:str) -> bool needs {SQLite,std.Unsafe} fails {SqlError} {
+    sql(mut db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",[name.clone()])?=="1"
+}
+
+priv fn mcr_enabled(mut db:Connection) -> bool needs {SQLite,std.Unsafe} fails {SqlError} {
+    if db.account!="pstlab" || !mcr_table(mut db,"mcr1")? {return false}
+    sql(mut db,"SELECT EXISTS(SELECT 1 FROM mcr1 WHERE kind='pst')",[])?=="1"
+}
+
+priv fn mcr_bind(mut db:Connection,source:str) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    require(source.len()==64)?
+    if mcr_table(mut db,"mcr_gmail")? {
+        require(sql(mut db,"SELECT NOT EXISTS(SELECT 1 FROM mcr_gmail WHERE binding<>?)",[source.clone()])?=="1")?
+    } else {
+        require(sql(mut db,"SELECT NOT EXISTS(SELECT 1 FROM messages WHERE door='agent-fetch')",[])?=="1")?
+    }
+}
+
+priv fn mcr_prepare(mut db:Connection,source:str) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    mcr_bind(mut db,source)?
+    batch(mut db,std.text.join([
+        "CREATE TABLE IF NOT EXISTS mcr_gmail(msg_pk INTEGER PRIMARY KEY REFERENCES messages(msg_pk) ON DELETE CASCADE,",
+        "binding TEXT NOT NULL,digest TEXT NOT NULL REFERENCES mcr1(digest),mid TEXT NOT NULL,",
+        "pst_pk INTEGER UNIQUE REFERENCES messages(msg_pk) ON DELETE SET NULL);",
+        "CREATE INDEX IF NOT EXISTS mcr_gmail_mid ON mcr_gmail(mid);",
+        "CREATE INDEX IF NOT EXISTS mcr_pst_mid ON messages(trim(trim(rfc822_message_id),'<>')) WHERE gmail_message_id GLOB 'pst:*';"
+    ],""))?
+}
+
+priv fn mcr_reconcile(mut db:Connection,mid:str) needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed} {
+    if mid=="" {return}
+    exec(mut db,"UPDATE mcr_gmail SET pst_pk=NULL WHERE mid=? AND pst_pk IS NOT NULL",[mid.clone()])?
+    let gmail=query(mut db,"SELECT msg_pk FROM mcr_gmail WHERE mid=? LIMIT 2",[mid.clone()])?
+    if gmail.len()!=1 {return}
+    let pst=query(mut db,"SELECT msg_pk FROM messages WHERE gmail_message_id GLOB 'pst:*' AND trim(trim(rfc822_message_id),'<>')=? LIMIT 2",[mid.clone()])?
+    if pst.len()!=1 {return}
+    let rows=Vec.new<std.json.Value>()
+    for pk in [gmail[0].clone(),pst[0].clone()] {
+        let data=sql(mut db,std.text.join([
+            "SELECT json_object('mid',m.rfc822_message_id,'sender',s.address_norm,'subject',m.subject,'body',m.body_text_raw) ",
+            "FROM messages m LEFT JOIN senders s ON s.sender_id=m.sender_id WHERE m.msg_pk=? ",
+            "AND coalesce(length(CAST(m.body_text_raw AS BLOB)),0)<2097152 AND NOT EXISTS(SELECT 1 FROM attachments a WHERE a.msg_pk=m.msg_pk)"
+        ],""),[pk.clone()])?
+        if data=="" {return}
+        rows.push(json_value(data)?)
+    }
+    let g=mcr_identity(rows[0])
+    let p=mcr_identity(rows[1])
+    p.subject=mcr_pst_subject(p.subject)
+    if g.body=="" || g.subject!=p.subject || g.sender!=p.sender {return}
+    if p.body=="" {
+        let marker=sql(mut db,"SELECT count(*) FROM pst_records WHERE msg_pk=?",[pst[0].clone()])?
+        if marker!="1" {return}
+        let raw=pst_restore(mut db,pst[0])?
+        let (body,rich)=pst_original_body(json_value(raw)?)?
+        if !rich || body.len()>=2097152 {return}
+        p.body=move body
+    }
+    if mcr_match(g,p,false,pst.len()) {
+        exec(mut db,"UPDATE mcr_gmail SET pst_pk=? WHERE msg_pk=?",[pst[0].clone(),gmail[0].clone()])?
+    }
+}
+
+priv fn mcr_link(mut db:Connection,gid:str,digest:str,source:str) needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed} {
+    let pk=sql(mut db,"SELECT msg_pk FROM messages WHERE account_id=1 AND gmail_message_id=? AND raw_sha256=? AND door='agent-fetch'",[gid.clone(),digest.clone()])?
+    require(pk!="")?
+    let mid=mcr_message_id(sql(mut db,"SELECT coalesce(rfc822_message_id,'') FROM messages WHERE msg_pk=?",[pk.clone()])?)
+    exec(mut db,"INSERT INTO mcr_gmail(msg_pk,binding,digest,mid) VALUES(?,?,?,?)",[pk.clone(),source.clone(),digest.clone(),mid.clone()])?
+    mcr_reconcile(mut db,mid)?
+}
+
+priv fn mcr_verify_window(mut db:Connection,home:str,ids:Vec<str>,binding:str) needs {SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,std.Malformed,std.sys.IoError} {
+    if ids.len()==0 {return}
+    let objects=query(mut db,std.text.join([
+        "SELECT json_object('digest',b.digest,'bytes',b.bytes) FROM json_each(?) j ",
+        "JOIN messages m ON m.account_id=1 AND m.gmail_message_id=j.value ",
+        "JOIN mcr_gmail g ON g.msg_pk=m.msg_pk AND g.binding=? AND g.digest=m.raw_sha256 ",
+        "JOIN mcr1 b ON b.digest=g.digest AND b.kind=CASE m.raw_form WHEN 'mime' THEN 'eml' ELSE 'gmail-record' END"
+    ],""),[std.json.encode(ids),binding.clone()])?
+    require(objects.len()==ids.len())?
+    for entry in objects {
+        let v=json_value(entry)?
+        let digest=json_text(v,"digest")
+        let bytes=json_integer(v,"bytes",0)
+        require(bytes>0 && bytes<=67108864)?
+        let size=bytes.to_u64()
+        let map=raw_map(mut db,home,digest,size)?
+        let sha=std.crypto.Sha256.new()
+        for i in 0..((size+262143)/262144) {
+            let block=raw_block(map,size,i)?
+            sha.update(block)
+        }
+        require(std.enc.hex_32(sha.finish())==digest)?
+    }
+}
+
+priv fn mcr_identity(v:std.json.Value) -> McrIdentity {
+    McrIdentity {mid:json_text(v,"mid"),sender:json_text(v,"sender"),subject:json_text(v,"subject"),body:json_text(v,"body")}
+}

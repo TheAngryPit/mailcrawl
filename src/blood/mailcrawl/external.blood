@@ -1,0 +1,33 @@
+namespace mailcrawl
+
+fn program_for(a:Args,program:str) -> str needs {std.sys.Fs,std.os.Libc} fails {Failure,std.sys.IoError,std.Malformed} {
+    let lab=lab_root(a.home)?
+    if lab_root(a.user_home)?!=lab {fail invalid("external tools need a private fixture home")}
+    let path=program.clone()
+    if !program.starts_with("/") {
+        require(program=="executor" || program=="crawlbar")?
+        path=join_path(join_path(lab,"bin"),program)
+        if !std.sys.Fs.exists(path)? {path=join_path(a.user_home,program)}
+    }
+    require(lab_root(path)?==lab)?
+    let meta=private_item(path,.File)?
+    require((meta.mode & 64)!=0)?
+    path.clone()
+}
+
+fn run_external(a:Args,program:str,argv:[str],seconds:u64) -> std.sys.Output needs {std.sys.Process,std.sys.Fs,std.os.Libc} fails {Failure,std.sys.IoError,std.Malformed} {
+    let exe=program_for(a,program)?
+    let cmd=std.sys.command(exe)
+    for argument in argv {
+        require(!argument.contains("\0"))?
+        cmd.args.push(argument.clone())
+    }
+    cmd.cwd=a.user_home.clone()
+    cmd.env=.Some([append_suffix("HOME=",a.user_home),append_suffix("CFFIXED_USER_HOME=",a.user_home),append_suffix("TMPDIR=",a.user_home),"PATH=/usr/bin:/bin","LANG=en_US.UTF-8"])
+    cmd.timeout_ns=seconds*1000000000
+    std.sys.Process.run_status(cmd)?
+}
+
+fn successful(result:std.sys.Output) -> bool {
+    !result.timed_out && result.status==std.sys.Exit.Code {code:0}
+}

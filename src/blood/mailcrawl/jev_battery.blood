@@ -1,0 +1,42 @@
+namespace mailcrawl
+const JEV_MODEL:str="jev-1.13.0"
+const JEV_BATTERY:str="battery-v1"
+@derive(std.Json)
+struct JevEvidence {battery:str,grey:bool,left_machine:bool,model:str}
+@derive(std.Json)
+struct JevDraft {next_state:str,lane:str,rule_id:str,rules_version:str,origin:str,source_detail:str,evidence:Vec<JevEvidence>}
+struct JevBattery {reply:f64,deadline:f64,receipt:f64,bulk:f64,category_conf:f64,urgency_conf:f64}
+fn jev_fake(state:str) -> JevBattery {
+ let reply=if state.contains("verify your password") {0.5} else if state.contains("please reply") {0.95} else {0.05}
+ JevBattery {reply,deadline:if state.contains("stated deadline") {0.95} else {0.05},receipt:if state.contains("invoice receipt") {0.95} else {0.05},bulk:if state.contains("bulk marketing") {0.95} else {0.05},category_conf:0.9,urgency_conf:0.9}
+}
+fn jev_grey(b:JevBattery) -> bool {
+ for value in [b.reply,b.deadline,b.receipt,b.bulk] {
+  if !value.is_finite() || (value>0.4 && value<0.6) {return true}
+ }
+ !b.category_conf.is_finite() || !b.urgency_conf.is_finite() || b.category_conf<0.6 || b.urgency_conf<0.6
+}
+fn jev_draft_source(b:JevBattery,left:bool) -> std.json.Value fails {std.Malformed} {
+ let grey=jev_grey(b)
+ let (state,lane)=if grey {("needs_review","imbox")} else if b.bulk>=0.6 {("noise","feed")} else if b.deadline>=0.6 {("action","imbox")} else if b.reply>=0.6 {("reply","imbox")} else {("reference","paper_trail")}
+ let draft=JevDraft {next_state:state,lane,rule_id:"jev",rules_version:JEV_BATTERY,origin:"model",source_detail:JEV_MODEL,evidence:[JevEvidence {battery:JEV_BATTERY,grey,left_machine:left,model:JEV_MODEL}]}
+ try {std.json.Value.parse(std.json.encode(draft))?} catch {_=>fail std.Malformed {at:0}}
+}
+fn jev_response(document:std.json.Value) -> JevBattery fails {Failure} {
+ if json_text(document,"model")!=JEV_MODEL {fail invalid("jev model is not pinned")}
+ let answers=json_part(document,"answers")
+ if !answers.is_object() {fail invalid("jev response has no answers")}
+ let v=Vec<f64>.new()
+ for key in ["asks-reply","asks-deadline","is-receipt","is-bulk"] {
+  let value=json_part(json_part(answers,key),"noul").as_f64() ?? fail invalid("jev response missed a noul answer")
+  if !value.is_finite() {fail invalid("jev response has non-finite values")}
+  v.push(value)
+ }
+ let choice=json_part(answers,"category")
+ if json_part(choice,"choice").as_str() is .None {fail invalid("jev response missed category")}
+ let category=json_part(choice,"confidence").as_f64() ?? -1.0
+ let urgency_answer=json_part(answers,"urgency")
+ if !urgency_answer.is_object() {fail invalid("jev response missed urgency")}
+ let urgency=json_part(urgency_answer,"confidence").as_f64() ?? -1.0
+ JevBattery {reply:v[0],deadline:v[1],receipt:v[2],bulk:v[3],category_conf:category,urgency_conf:urgency}
+}

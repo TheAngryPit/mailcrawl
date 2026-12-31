@@ -1,0 +1,30 @@
+namespace inference
+priv fn clip(text:str) -> str {clip_limit(text,2048)}
+test "clip preserves Unicode and limits words and scalars" {
+ assert clip("olá 🐝 hello") == "olá 🐝 hello"
+ let x=std.bytes.Bytes.new()
+ for _ in 0..8200 {x.push_str("🐝")}
+ let clipped=clip(x.to_str()?)
+ assert clipped.len()==8192*4
+ let words=std.bytes.Bytes.new()
+ for _ in 0..2050 {words.push_str("a ")}
+ assert clip(words.to_str()?).len()==4095
+}
+test "image validation rejects invalid and oversized dimensions before decode" {
+ provide {Image,std.Unsafe} {
+  let bad=try {let _=decode_image([137u8,80,78,71,13,10,26,10])?;false} catch {std.Malformed {..} => true}
+  assert bad
+  let header=[137u8,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,1,0,0,0,1,0,0,8,2,0,0,0,0,0,0,0]
+  let huge=try {let _=decode_image(header)?;false} catch {std.Malformed {..} => true}
+  assert huge
+ }
+}
+test "MLX errors return a code inside the isolated child" {
+ provide {MLX} {
+  MLX.set_handler(MLX.error_symbol(),0,0)
+  let a=MLX.empty()
+  let value=[0.0f32]
+  assert MLX.item(mut value,a)!=0
+  let _=MLX.free(a)
+ }
+}

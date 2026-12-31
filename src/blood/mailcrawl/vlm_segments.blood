@@ -1,0 +1,178 @@
+namespace mailcrawl
+
+struct SegmentKey {thread:u64,digest:str,kind:u32,ordinal:u64,slot:u64,start_ms:u64,end_ms:u64}
+struct SegmentBatch {packets:Vec<std.bytes.Bytes>=[],keys:Vec<SegmentKey>=[],hashes:Vec<str>=[],size:u64=0}
+
+fn segment_flush(mut db:Connection,mut group:SegmentBatch,scratch:str,move texts:Vec<std.bytes.Bytes>) -> Vec<std.bytes.Bytes>
+ needs {SQLite,std.Unsafe,std.sys.Env,std.sys.Process} fails {SqlError,std.Malformed,std.sys.IoError} {
+ let n=group.packets.len()
+ if n+texts.len()>32 {
+  let _=segment_flush(mut db,mut group,scratch,[])?
+  return vlm_run_all(texts,scratch,false)?
+ }
+ for text in move texts {group.packets.push(move text)}
+ let rows=vlm_run_all(group.packets,scratch,false)?
+ require(rows.len()==group.packets.len())?
+ for key in group.keys {
+  let blob=semantic_blob(vlm_vector(rows[key.slot]))?
+  let _=blob_query(mut db,"INSERT INTO blood_media_segments(embedding,thread_pk,digest,kind,ordinal,start_ms,end_ms) VALUES(?,?,?,?,?,?,?)",blob,[dec(key.thread),key.digest.clone(),dec(key.kind.to_u64()),dec(key.ordinal),dec(key.start_ms),dec(key.end_ms)])?
+ }
+ group.packets.clear()
+ group.keys.clear()
+ group.hashes.clear()
+ group.size=0
+ let answers=Vec.new<std.bytes.Bytes>()
+ for i in n..rows.len() {answers.push(rows[i].clone())}
+ move answers
+}
+
+fn segment_packet(kind:u32,data:[u8]) -> std.bytes.Bytes fails {std.Malformed} {
+ let packet=std.bytes.Bytes.new()
+ if kind==2 {
+  require(data.len()>0 && data.len()<=320000 && data.len()%2==0)?
+  if data.len()<322 {
+   let padded=std.bytes.Bytes.new()
+   padded.push_bytes(data)
+   while padded.len()<322 {padded.push_byte(0)}
+   media_field(mut packet,kind,padded)?
+  } else {media_field(mut packet,kind,data)?}
+ } else {
+  require(kind==3 && data.len()>0 && data.len()<=1769472 && data.len()%442368==0)?
+  for i in 0..data.len()/442368 {media_field(mut packet,kind,data[i*442368..(i+1)*442368])?}
+ }
+ move packet
+}
+
+priv fn segment_read(mut db:Connection,mut group:SegmentBatch,mut child:std.sys.IoChild,thread:u64,digest:str,kind:u32,scratch:str,timing:MediaClock)
+ needs {SQLite,std.Unsafe,std.sys.Env,std.sys.Process} fails {SqlError,std.Malformed,std.sys.IoError} {
+ let width=if kind==2 {320000u64} else {1769472u64}
+ let piece=std.bytes.Bytes.with_capacity(width)
+ let chunk=std.bytes.Bytes.new()
+ let ordinal=0u64
+ loop {
+  chunk.clear()
+  let eof=child.read_stdout_within(mut chunk,15000000000)?==0
+  let pos=0u64
+  while pos<chunk.len() || eof && piece.len()>0 {
+   let take=std.num.min(width-piece.len(),chunk.len()-pos)
+   piece.push_bytes(chunk.view_of()[pos..pos+take])
+   pos=pos+take
+   if piece.len()==width || eof {
+    require(ordinal<1440)?
+    let packet=segment_packet(kind,piece)?
+    let hash=std.enc.hex_32(std.crypto.sha256(packet))
+    if group.size+packet.len()>16777216 || group.keys.len()>=256 || group.packets.len()>=32 {
+     let _=segment_flush(mut db,mut group,scratch,[])?
+    }
+    let slot=group.hashes.len()
+    for i in 0..group.hashes.len() {
+     if group.hashes[i]==hash {slot=i;break}
+    }
+    if slot==group.hashes.len() {
+     group.hashes.push(move hash)
+     group.size=group.size+packet.len()
+     group.packets.push(move packet)
+    }
+    let (start_ms,end_ms)=segment_window(timing,kind,ordinal,piece.len())?
+    if end_ms>start_ms {group.keys.push(SegmentKey {thread,digest:digest.clone(),kind,ordinal,slot,start_ms,end_ms})}
+    ordinal=ordinal+1
+    piece.clear()
+   }
+  }
+  if eof {break}
+ }
+ require(ordinal>0)?
+}
+
+priv fn segment_track(mut db:Connection,mut group:SegmentBatch,thread:u64,media:VlmAttachment,path:str,kind:u32,ffmpeg:str,scratch:str)
+ needs {SQLite,std.Unsafe,std.sys.Env,std.sys.Process} fails {SqlError,std.Malformed,std.sys.IoError,Failure} {
+ let (_,format)=media_format(media.mime)?
+ let timing=track_clock(ffmpeg,path,format,kind)?
+ let cmd=std.sys.command(ffmpeg)
+ cmd.cwd="/"
+ cmd.env=.Some(["PATH=/nonexistent"])
+ for arg in ["-nostdin","-v","error","-xerror","-max_alloc","67108864","-threads","1","-filter_threads","1","-protocol_whitelist","file","-f",format.clone(),"-i",path.clone()] {std.sys.arg(mut cmd,arg)}
+ if kind==2 {
+  for arg in ["-map","0:a:0","-ac","1","-ar","16000","-f","s16le"] {std.sys.arg(mut cmd,arg)}
+ } else {
+  for arg in ["-map","0:v:0","-vf","fps=fps=1/5:round=up,scale=384:384:force_original_aspect_ratio=decrease,pad=384:384:(ow-iw)/2:(oh-ih)/2:white","-fps_mode","passthrough","-pix_fmt","rgb24","-threads","1","-f","rawvideo"] {std.sys.arg(mut cmd,arg)}
+ }
+ std.sys.arg(mut cmd,"pipe:1")
+ cmd.timeout_ns=600000000000
+ let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+ {
+  errdefer std.sys.IoChild.abort(move child)
+  child.close_stdin()
+  segment_read(mut db,mut group,mut child,thread,media.digest,kind,scratch,timing)?
+ }
+ let status=std.sys.IoChild.close_exit(move child)?
+ if status!=(std.sys.Exit.Code {code:0}) {fail invalid("FFmpeg media decoding failed")}
+}
+
+priv fn segment_soundtrack(ffmpeg:str,path:str) -> bool needs {std.sys.Process} fails {std.Malformed,std.sys.IoError,Failure} {
+ let cmd=std.sys.command(join_path(folder_of(ffmpeg)?,"ffprobe"))
+ cmd.cwd="/"
+ cmd.env=.Some(["PATH=/nonexistent"])
+ for arg in ["-v","error","-max_alloc","67108864","-protocol_whitelist","file","-f","mov","-select_streams","a:0","-show_entries","stream=index","-of","csv=p=0",path.clone()] {std.sys.arg(mut cmd,arg)}
+ std.sys.timeout(mut cmd,8000000000)
+ let result=std.sys.run_bytes(cmd,64)?
+ if result.truncated || result.timed_out || result.status!=(std.sys.Exit.Code {code:0}) {fail invalid("Cannot inspect video soundtrack with sibling ffprobe")}
+ result.stdout.len()>0
+}
+
+fn segment_index(mut db:Connection,mut group:SegmentBatch,item:SemanticThread,home:str,scratch:str) -> bool
+ needs {SQLite,std.Unsafe,std.sys.Env,std.sys.Process,std.sys.Fs,std.os.Libc} fails {SqlError,std.Malformed,std.sys.IoError,Failure} {
+ let media=vlm_attachments(mut db,item)?
+ exec(mut db,"DELETE FROM blood_media_segments WHERE thread_pk=?1 AND digest NOT IN (SELECT a.file_sha256 FROM attachments a JOIN messages m USING(msg_pk) WHERE m.thread_pk=?1 AND a.file_sha256 IS NOT NULL AND (lower(a.mime_type) LIKE 'audio/%' OR lower(a.mime_type) LIKE 'video/%'))",[dec(item.pk)])?
+ if media.is_empty() {return false}
+ let ffmpeg=std.sys.Env.var_non_empty("MAILCRAWL_VLM_FFMPEG") ?? "/opt/homebrew/bin/ffmpeg"
+ if !ffmpeg.starts_with("/") {fail invalid("Use an absolute FFmpeg path")}
+ for attachment in media {
+  let cached=sql(mut db,"SELECT EXISTS(SELECT 1 FROM blood_media_segments WHERE thread_pk=? AND digest=?)",[dec(item.pk),attachment.digest.clone()])?
+  if cached=="1" {continue}
+  let path=vlm_stage(attachment,home,scratch)?
+  defer unlink_owned(path)
+  if attachment.mime=="video/mp4" {
+   if segment_soundtrack(ffmpeg,path)? {segment_track(mut db,mut group,item.pk,attachment,path,2,ffmpeg,scratch)?}
+   segment_track(mut db,mut group,item.pk,attachment,path,3,ffmpeg,scratch)?
+  } else {segment_track(mut db,mut group,item.pk,attachment,path,2,ffmpeg,scratch)?}
+ }
+ true
+}
+
+@derive(Copy)
+struct MediaClock {offset:u64,duration:u64}
+
+fn segment_window(timing:MediaClock,kind:u32,ordinal:u64,length:u64) -> (u64,u64) fails {std.Malformed} {
+ require(ordinal<1440 && (kind==2 || kind==3))?
+ let start=ordinal*(if kind==2 {10000u64} else {20000u64})
+ let span=if kind==2 {(length+31)/32} else {length/442368*5000}
+ let end=std.num.min(start+span,timing.duration)
+ (timing.offset+start,timing.offset+end)
+}
+
+priv fn clock_ms(raw:str) -> u64 fails {std.Malformed} {
+ if raw=="N/A" || raw.starts_with("-") {return 0}
+ let parts=std.text.split(raw,".")
+ require(parts.len()==2 && parts[1].len()==6)?
+ let whole=std.num.parse_u64(parts[0]) ?? fail std.Malformed {at:0}
+ let fraction=std.num.parse_u64(parts[1]) ?? fail std.Malformed {at:0}
+ require(whole<=864000 && fraction<1000000)?
+ whole*1000+(fraction+500)/1000
+}
+
+priv fn track_clock(ffmpeg:str,path:str,format:str,kind:u32) -> MediaClock needs {std.sys.Process} fails {std.Malformed,std.sys.IoError,Failure} {
+ let cmd=std.sys.command(join_path(folder_of(ffmpeg)?,"ffprobe"))
+ cmd.cwd="/"
+ cmd.env=.Some(["PATH=/nonexistent"])
+ for arg in ["-v","error","-max_alloc","67108864","-protocol_whitelist","file","-f",format.clone(),"-select_streams",if kind==2 {"a:0"} else {"v:0"},"-show_entries","stream=start_time,duration:format=start_time","-of","default=nw=1:nk=1",path.clone()] {std.sys.arg(mut cmd,arg)}
+ std.sys.timeout(mut cmd,8000000000)
+ let result=std.sys.run_bytes(cmd,256)?
+ if result.truncated || result.timed_out || result.status!=(std.sys.Exit.Code {code:0}) {fail invalid("Cannot read track timing")}
+ let fields=std.text.split(std.text.from_utf8_lossy(result.stdout).trim(),"\n")
+ require(fields.len()==3)?
+ let start=clock_ms(fields[0])?
+ let origin=clock_ms(fields[2])?
+ let duration=clock_ms(fields[1])?
+ MediaClock {offset:if start>origin {start-origin} else {0},duration:if duration==0 {864000000} else {duration}}
+}

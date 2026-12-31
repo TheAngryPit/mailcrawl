@@ -1,0 +1,159 @@
+namespace mailcrawl
+
+@derive(std.Json)
+struct StagedMail {mail:Mail,origin:Origin}
+
+struct Span {offset:u64,header:u64,raw:u64,payload:u64}
+
+fn stage_message(fd:std.os.Fd,offset:u64,native:bool,move row:Fetched) -> Span needs {std.sys.Fs} fails {std.sys.IoError} {
+    let record=native && row.origin.form=="record"
+    let raw=if record {row.origin.json.len()} else {row.bytes.len()}
+    let staged=StagedMail {mail:move row.mail,origin:move row.origin}
+    let metadata=std.json.encode(staged)
+    std.sys.Fs.write_all(fd,metadata)?
+    if record {std.sys.Fs.write_all(fd,staged.origin.json)?}
+    if row.bytes.len()>0 {std.sys.Fs.write_all(fd,row.bytes)?}
+    if row.payload.len()>0 {std.sys.Fs.write_all(fd,row.payload)?}
+    Span {offset,header:metadata.len(),raw:raw,payload:row.payload.len()}
+}
+
+fn store_message(mut db:Connection,mut store:Store,mut intake:Intake,fd:std.os.Fd,span:Span,source:str) needs {Unicode,Publish,SQLite,std.Unsafe,std.sys.Process,std.sys.Fs,std.os.Libc} fails {std.sys.IoError,SqlError,std.Malformed} {
+    let data=std.sys.Fs.read_exact_at(fd,span.offset,span.header)?
+    let item=try {std.json.decode<StagedMail>(std.bytes.to_str(data)?)?} catch {_=>fail std.Malformed {at:0}}
+    let start=span.offset+span.header
+    let embedded=source=="" && store.home.contains("/.mailcrawl-native/")
+    if source!="" {
+        let kind=if item.origin.form=="mime" {"eml"} else {"gmail-record"}
+        raw_save(mut db,mut store,fd,start,span.raw,item.mail.raw,kind)?
+        if item.origin.form=="mime" {
+            item.origin.path=append_suffix("mcr1:",item.mail.raw)
+        } else {
+            let v=json_value(item.origin.json)?
+            if !has_field(v,"attachmentIds") || std.json.encode(json_part(v,"attachmentIds"))=="[]" {
+                item.mail.envelope.message_id=json_text(v,"originalMessageId")
+            }
+        }
+    } else if embedded && item.origin.form=="mime" {
+        item.origin.path=append_suffix("mcr2:",item.mail.raw)
+    } else if item.origin.form=="mime" {
+        let bytes=std.sys.Fs.read_exact_at(fd,start,span.raw)?
+        item.origin.path=save_raw(mut store,db.account,item.mail.raw,bytes)?
+    }
+    let payload=if span.payload==0 {Vec.new<u8>()} else {std.sys.Fs.read_exact_at(fd,start+span.raw,span.payload)?}
+    write_mail(mut db,mut store,mut intake,item.mail,item.origin,payload)?
+    if embedded {
+        if item.origin.form=="mime" {
+            let bytes=std.sys.Fs.read_exact_at(fd,start,span.raw)?
+            profile_store(mut db,item.mail.mid,item.mail.raw,"mime",bytes)?
+        } else {
+            profile_store(mut db,item.mail.mid,item.mail.raw,"gmail",item.origin.json)?
+        }
+    }
+    if source!="" {mcr_link(mut db,item.mail.mid,item.mail.raw,source)?}
+}
+
+fn pull_set(mut db:Connection,a:Args,source:str,window:Window,selected:Selected,wanted:[str],labels:[Label],home:str,taxonomy:Taxonomy,now:u64) -> Counts needs {GmailInbox,Unicode,Publish,SQLite,std.Unsafe,std.sys.Process,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    let intake=empty_intake()?
+    intake.labels.catalogue=taxonomy.catalogue.clone()
+    intake.aliases=owner_aliases(a)?
+    intake.counts.source="agent-fetch"
+    intake.now=now
+    let store=Store {home:home.clone()}
+    let temp=staging_name(join_path(home,".fetch"))
+    let writer=create_private(temp)?
+    defer std.sys.Fs.close_quiet(move writer)
+    let reader=try {std.sys.Fs.open(temp,.ReadNonBlockNoFollow)?} catch {e=>{unlink_owned(temp);fail e}}
+    defer std.sys.Fs.close_quiet(move reader)
+    std.sys.Fs.remove(temp)?
+    let spans=Vec.new<Span>()
+    let hashes=Vec.new<str>()
+    let offset:u64=0
+    for mid in wanted {
+        let row=match get_reply(mid)? {
+            .Raw {data}=>raw_message(data,mid,now)?,
+            .FullContent {data}=>mcp_record(data,mid,now)?
+        }
+        verify_selection(row,selected,window)?
+        try {prepare_files(mut store,mut row.mail,row.payload)?} catch {
+            Refusal {..}=>fail unsupported(),_=>?
+        }
+        hashes.push(row.mail.raw.clone())
+        let span=stage_message(writer,offset,source!="",move row)?
+        offset=offset+span.header+span.raw+span.payload
+        spans.push(move span)
+    }
+    let digest=std.enc.hex_32(std.crypto.sha256(std.text.join(hashes,"\n")))
+    let guard=import_guard(home)?
+    defer std.sys.Fs.close_quiet(move guard)
+    exec(mut db,"BEGIN IMMEDIATE",[])?
+    errdefer rollback(mut db)
+    errdefer cleanup(store)
+    verify_account(mut db)?
+    if window.start>0 && sync_cursor(mut db)?!=window.previous {fail unsupported()}
+    let started=sql(mut db,"SELECT unixepoch()",[])?
+    watch_changes(mut db)?
+    read_labels(mut db,mut intake.labels)?
+    for label in labels {
+        if !label.id.starts_with("pseudo:") {upsert_label(mut db,mut intake.labels,label)?}
+    }
+    if source!="" {mcr_prepare(mut db,source)?}
+    for span in spans {
+        store_message(mut db,mut store,mut intake,reader,span,source)?
+    }
+    if window.start>0 && (intake.counts.n_error!=0 || intake.counts.n_refused!=0 || intake.counts.n_seen!=wanted.len()) {fail unsupported()}
+    let _=finish_intake(mut db,intake.counts,started,digest,"")?
+    exec(mut db,"COMMIT",[])?
+    retire_raw(mut db,home,intake.stale)
+    move intake.counts
+}
+fn read_labels_remote() -> Vec<Label> needs {GmailInbox} fails {Failure,std.Malformed} {
+    let rest=GmailInbox.rest()
+    let page=if rest {GmailInbox.read(.RestLabels,"{\"path\":{\"userId\":\"me\"}}")?} else {GmailInbox.read(.Labels,"{}")?}
+    fetch_labels(page,rest)?
+}
+
+fn agent_intake(mut db:Connection,a:Args,path:str,home:str) -> str needs {Unicode,Publish,SQLite,std.Unsafe,std.sys.Process,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    let current=clock_seconds(mut db)?
+    require(current>20)?
+    let binding=read_binding(a,current.to_u64())?
+    provide {GmailInbox.Executor(a,binding)} {
+        read_inbox(mut db,a,path,home,binding,current)?
+    }
+}
+
+fn read_inbox(mut db:Connection,a:Args,path:str,home:str,b:Binding,current:i64) -> str needs {GmailInbox,Unicode,Publish,SQLite,std.Unsafe,std.sys.Process,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    let now=current.to_u64()
+    let taxonomy=read_taxonomy(a)?
+    let native=!home.contains("/.mailcrawl-native/") && mcr_enabled(mut db)?
+    if native {
+        if a.cmd=="fetch" {fail invalid("use incremental sync for an MCR1 archive")}
+        mcr_bind(mut db,b.source)?
+    }
+    if a.cmd=="fetch" {
+        let limit=std.num.parse_u64(flag(a,"max","50")) ?? 0
+        if limit==0 || limit>500 {fail invalid("max must be 1 to 500")}
+        let labels=read_labels_remote()?
+        let selected=discover(Window {},limit)?
+        let c=pull_set(mut db,a,"",Window {},selected,selected.mids,labels,home,taxonomy,now)?
+        let missing=missing_labels(mut db,taxonomy)?
+        return sql(mut db,"SELECT json_object('account',?1,'database',?2,'door','agent-fetch','missing_labels',json(?3),'n_completed',?4+0,'n_dup',?5+0,'n_error',?6+0,'n_new',?7+0,'n_reconciled',?8+0,'n_refused',?9+0,'n_seen',?10+0,'ok',json('true'),'taxonomy_warnings',json_array_length(?3))",[a.account.clone(),path.clone(),std.json.encode(missing),dec(c.n_completed),dec(c.n_dup),dec(c.n_error),dec(c.n_new),dec(c.n_reconciled),dec(c.n_refused),dec(c.n_seen)])?
+    }
+    if a.email=="" {fail invalid("sync requires the matching initialized archive")}
+    let saved=if a.cmd=="crawlbar" {confirmed_refresh(mut db,current,b.source)?} else {sync_cursor(mut db)?}
+    let window=sync_window(saved,a.since,a.until,b,now)?
+    let found=discover(window,500)?
+    let missing=missing_messages(mut db,found.mids)?
+    if missing.len()>500 {fail invalid("too many new messages for one sync, shorten the interval with --until")}
+    let added:u64=0
+    if !missing.is_empty() {
+        let labels=read_labels_remote()?
+        let counts=pull_set(mut db,a,if native {b.source.clone()} else {""},window,found,missing,labels,home,taxonomy,now)?
+        added=counts.n_new
+    }
+    if native {mcr_verify_window(mut db,home,found.mids,b.source)?}
+    advance_sync(mut db,b,window,found.mids)?
+    std.json.encode(SyncReceipt {
+        account:a.account.clone(),start:window.start,through:window.until,threads:found.threads,
+        n_seen:found.mids.len(),n_new:added,n_existing:found.mids.len()-added
+    })
+}

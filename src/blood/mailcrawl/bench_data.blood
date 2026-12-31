@@ -1,0 +1,47 @@
+namespace mailcrawl
+struct BenchInput {row:BenchRow,images:Vec<SemanticImage>}
+@derive(std.Json)
+struct BenchMessage {subject:str,body:str}
+fn bench_rows(mut db:Connection) -> Vec<BenchRow> needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+ let count=std.num.parse_u64(sql(mut db,"SELECT count(DISTINCT thread_pk) FROM messages",[])?) ?? 0
+ if count>100000 {fail invalid("benchmark exceeds thread selection budget")}
+ let raw=query(mut db,"SELECT json_object('pk',t.thread_pk,'image_only',json(iif(t.image_only=1,'true','false')),'has_images',json(iif(EXISTS(SELECT 1 FROM attachments a JOIN messages m USING(msg_pk) WHERE m.thread_pk=t.thread_pk AND a.stored_path IS NOT NULL AND lower(trim(CASE WHEN instr(a.mime_type,';')>0 THEN substr(a.mime_type,1,instr(a.mime_type,';')-1) ELSE a.mime_type END)) IN ('image/png','image/jpeg','image/jpg','image/gif','image/webp','image/tiff') AND NOT(coalesce(a.is_inline,0)=1 AND coalesce(a.size_bytes,0)<20480)),'true','false')),'human',coalesce((SELECT next_state FROM decisions d WHERE d.thread_pk=t.thread_pk AND d.origin='human' AND d.superseded_by IS NULL),''),'body','','title','') FROM threads t WHERE EXISTS(SELECT 1 FROM messages m WHERE m.thread_pk=t.thread_pk) ORDER BY t.thread_pk",[])?
+ let rows=Vec<BenchRow>.new()
+ for item in raw {rows.push(try {std.json.decode<BenchRow>(item)?} catch {_=>fail std.Malformed {at:0}})}
+ move rows
+}
+fn bench_character_count(text:str,maximum:u64) -> u64 {
+ let at=0u64;let n=0u64
+ while at<text.len() && n<=maximum {let c=std.text.decode_char(text,at);at=at+c.len;n=n+1}
+ n
+}
+fn bench_inputs(mut db:Connection,rows:Vec<BenchRow>,home:str) -> Vec<BenchInput> needs {SQLite,std.Unsafe,std.sys.Fs,std.os.Libc,std.sys.Process} fails {SqlError,std.Malformed,std.sys.IoError,Failure} {
+ if rows.len()>1000 {fail invalid("image selection exceeds thread budget")}
+ let budget=ImageBudget {}
+ let out=Vec<BenchInput>.new()
+ for row in rows {
+  let raw=query(mut db,"SELECT json_object('subject',coalesce(substr(subject,1,1048577),''),'body',coalesce(substr(body_text,1,1048577),'')) FROM messages WHERE thread_pk=cast(? AS integer) ORDER BY internal_date,msg_pk",[dec(row.pk)])?
+  let parts=Vec<str>.new()
+  let size=0u64
+  let title=""
+  for item in raw {
+   let message=try {std.json.decode<BenchMessage>(item)?} catch {_=>fail std.Malformed {at:0}}
+   if title=="" {
+    title=trim_spaces(message.subject)
+    if title.len()>1048576 {fail invalid("thread subject exceeds byte budget")}
+   }
+   if bench_character_count(message.body,1048576)>1048576 {fail invalid("thread text exceeds byte budget")}
+   let body=trim_spaces(message.body)
+   if body!="" {
+    size=size+body.len()+if parts.is_empty() {0u64} else {1u64}
+    if size>1048576 {fail invalid("thread text exceeds byte budget")}
+    parts.push(body.clone())
+   }
+  }
+  let actual=BenchRow {pk:row.pk,image_only:row.image_only,has_images:row.has_images,human:row.human.clone(),body:std.text.join(parts,"\n"),title}
+  let item=SemanticThread {pk:row.pk,seq:0,image_only:row.image_only,title:"",body:"",signature:""}
+  let images=semantic_images(mut db,item,home,mut budget)?
+  out.push(BenchInput {row:move actual,images:move images})
+ }
+ move out
+}

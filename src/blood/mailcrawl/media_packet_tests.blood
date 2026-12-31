@@ -1,0 +1,28 @@
+namespace mailcrawl
+test "joint attachment framing rejects short audio and partial frames atomically" {
+ verify.property(seed:6701,trials:128) {mut t=>
+  let data=t.bytes(321)
+  let buf=std.bytes.Bytes.new()
+  let bad=try {media_field(mut buf,2,data)?;false} catch {std.Malformed {..}=>true}
+  let short=try {media_field(mut buf,3,data)?;false} catch {std.Malformed {..}=>true}
+  bad && short && buf.len()==0
+ }
+ assert try {let _=media_format("text/uri-list")?;false} catch {std.Malformed {..}=>true}
+}
+
+test "only canonical 16 kHz mono PCM WAV bypasses the decoder" {
+ let wav=std.bytes.Bytes.new()
+ wav.push_str("RIFF")
+ wav.push_u32_le(358)
+ wav.push_str("WAVEfmt ")
+ for value in [16u32,65537,16000,32000,1048578] {wav.push_u32_le(value)}
+ wav.push_str("data")
+ wav.push_u32_le(322)
+ wav.push_bytes(Vec.filled(322,0u8))
+ assert direct_pcm(wav)
+ for at in 0..41 {
+  let copy=wav.clone()
+  copy.put_u32_le(at,0xffffffff)
+  assert !direct_pcm(copy)
+ }
+}

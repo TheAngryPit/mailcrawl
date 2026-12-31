@@ -1,0 +1,380 @@
+namespace mailcrawl
+
+fn first_results(text:str) -> str {
+    let parts=Vec.new<str>()
+    for line in std.text.split(port(text),"\n") {
+        if line!="" && line.byte(0)!=32 && line.byte(0)!=9 && !parts.is_empty() {
+            if std.text.join(parts,"").trim()!="" {break}
+            parts.clear()
+        }
+        parts.push(line.clone())
+    }
+    std.text.join(parts,"\n")
+}
+
+fn auth_tokens(block:str) -> Vec<Vec<str>> fails {std.Malformed} {
+    let result=Vec.new<Vec<str>>()
+    let words=Vec.new<str>()
+    let token=std.bytes.Bytes.new()
+    let depth:u64=0
+    let quoted=false
+    let escape=false
+    for i in 0..block.len() {
+        let c=block.byte(i)
+        require(c<128)?
+        if escape {
+            escape=false
+            if depth==0 {token.push_byte(c)}
+        } else if c==92 {escape=true}
+        else if quoted {
+            if c==34 {quoted=false}
+            else if depth==0 {token.push_byte(c)}
+        } else if c==34 {quoted=true}
+        else if c==40 {depth=depth+1}
+        else if c==41 {require(depth>0)?;depth=depth-1}
+        else if depth==0 {
+            if c==59 || pyspace(c.to_u32()) {
+                if !token.is_empty() {words.push(lower(token.to_str()?));token.clear()}
+                if c==59 && !words.is_empty() {result.push(words.clone());words.clear()}
+            } else {token.push_byte(c)}
+        }
+    }
+    require(!quoted && !escape && depth==0)?
+    if !token.is_empty() {words.push(lower(token.to_str()?))}
+    if !words.is_empty() {result.push(move words)}
+    move result
+}
+
+fn bare_domain(s:str) -> str {
+    let token=s.trim()
+    let start:u64=0
+    let end=token.len()
+    if end>0 && token.byte(end-1)==46 {end=end-1}
+    while start<end && token.byte(start)==64 {start=start+1}
+    let at=start
+    for i in start..end {if token.byte(i)==64 {at=i+1}}
+    if at!=start && end>at && token.byte(end-1)==46 {end=end-1}
+    token[at..end].clone()
+}
+
+fn aligned(text:str,domain:str) -> bool {
+    let block=first_results(text)
+    if domain=="" || block=="" || block.contains("=?") {return false}
+    let clauses=auth_tokens(block) ?? return false
+    if clauses.is_empty() || clauses[0].len()!=1 || clauses[0][0]!="mx.google.com" {return false}
+    let dmarc:u64=0
+    let trusted=false
+    for i in 1..clauses.len() {
+        let clause=clauses[i]
+        if clause.is_empty() {continue}
+        if !clause[0].contains("=") && clause.len()!=1 {return false}
+        let signing=clause[0]=="dkim=pass"
+        let inspected=false
+        for item in clause {
+            if item.starts_with("dmarc=") {
+                if item=="dmarc=fail" {return false}
+                dmarc=dmarc+1
+            }
+            if signing && !inspected && (item.starts_with("header.i=") || item.starts_with("header.d=")) {
+                if bare_domain(item[9..])==bare_domain(domain) {trusted=true}
+                inspected=true
+            }
+        }
+    }
+    dmarc==1 && trusted
+}
+
+struct OwnerAliases {names:Vec<str>=[], matcher:Option<regex.Matcher>=.None}
+struct OwnerFlag {origin:str="",untrusted:bool=false}
+
+fn owner_aliases(a:Args) -> OwnerAliases needs {Unicode} fails {Failure,std.Malformed} {
+    let names=setting_strings(account_table(a.settings,a.account)?,"owner_addresses")?
+    if names.is_empty() {return OwnerAliases {}}
+    let re=read_patterns()?.address.clone()
+    let values=Vec.new<str>()
+    for name in names {
+        let parsed=owner_sender(re,name)
+        if parsed.email=="" {fail invalid("owner address is not an email")}
+        values.push(folded(parsed.email,false)?)
+    }
+    OwnerAliases {names:move values,matcher:.Some(move re)}
+}
+
+@budget(max_heap_allocs:0,max_buffer_copies:0)
+priv fn after_comments(text:str,offset:u64) -> Option<u64> {
+    let depth=0u64
+    let escape=false
+    let i=offset
+    while i<text.len() {
+        let c=std.text.scalar_at(text,i)
+        if escape {escape=false}
+        else if depth>0 && c==92 {escape=true}
+        else if c==40 {depth=depth+1}
+        else if c==41 {
+            if depth==0 {return .None}
+            depth=depth-1
+        } else if depth==0 && !pyspace(c) {return .Some(i)}
+        i=i+std.text.scalar_len(text.byte(i))
+    }
+    if depth==0 {.Some(i)} else {.None}
+}
+
+@derive(Copy)
+priv enum SenderStart {
+    Invalid,
+    Plain {start:u64},
+    Angle {start:u64,group:bool}
+}
+
+@budget(max_heap_allocs:0,max_buffer_copies:0)
+priv fn sender_start(text:str) -> SenderStart {
+    let depth=0u64
+    let quoted=false
+    let escape=false
+    let group=0u64
+    for i in 0..text.len() {
+        let c=text.byte(i)
+        if escape {escape=false;continue}
+        if (quoted || depth>0) && c==92 {escape=true;continue}
+        if quoted {
+            if c==34 {quoted=false}
+            continue
+        }
+        if depth>0 {
+            if c==40 {depth=depth+1}
+            if c==41 {depth=depth-1}
+            continue
+        }
+        match c {
+            34=>quoted=true,
+            40=>depth=1,
+            60=>return .Angle {start:i+1,group:group!=0},
+            58=>{if group!=0 {return .Invalid};group=i+1},
+            64=>return .Plain {start:group},
+            59=>return if group!=0 {.Plain {start:group}} else {.Invalid},
+            41|44|62|92=>return .Invalid,
+            _=>()
+        }
+    }
+    if depth>0 || quoted || escape {.Invalid} else {.Plain {start:group}}
+}
+
+priv struct MailboxRange {start:u64,end:u64}
+
+@budget(max_heap_allocs:0,max_buffer_copies:0)
+priv fn mailbox_range(text:str) -> Option<MailboxRange> {
+    let angle=false
+    let grouped=false
+    let offset=match sender_start(text) {
+        .Invalid=>return .None,
+        .Plain {start}=>{grouped=start!=0;start},
+        .Angle {start,group}=>{angle=true;grouped=group;start}
+    }
+    let start=after_comments(text,offset) ?? return .None
+    let quoted=!angle && start<text.len() && text.byte(start)==34
+    if quoted {start=start+1}
+    let end=start
+    while end<text.len() {
+        let c=std.text.scalar_at(text,end)
+        if c==34 || c==40 || c==62 || c==59 || pyspace(c) {break}
+        if c==60 || c==41 || c==44 || c==92 {return .None}
+        end=end+std.text.scalar_len(text.byte(end))
+    }
+    if start==end {return .None}
+    let next=end
+    if quoted {
+        if next==text.len() || text.byte(next)!=34 {return .None}
+        next=next+1
+    }
+    next=after_comments(text,next) ?? return .None
+    if angle && next<text.len() {
+        if text.byte(next)!=62 {return .None}
+        next=after_comments(text,next+1) ?? return .None
+    }
+    if grouped && next<text.len() && text.byte(next)==59 {
+        next=after_comments(text,next+1) ?? return .None
+    }
+    if next!=text.len() {return .None}
+    .Some(MailboxRange {start,end})
+}
+
+fn owner_sender(re:regex.Matcher,sender:str) -> Address {
+    let .Some(span)=mailbox_range(sender) else {return Address {}}
+    let candidate=sender[span.start..span.end]
+    let found=addresses(re,candidate)
+    if found.len()!=1 || lower(candidate)!=found[0].email {return Address {}}
+    found[0].clone()
+}
+
+fn owner_flag(aliases:OwnerAliases,sent:bool,sender:str,auth:str) -> OwnerFlag needs {Unicode} fails {std.Malformed} {
+    if sent {return OwnerFlag {origin:"sent"}}
+    let .Some(re)=aliases.matcher else {return OwnerFlag {}}
+    let found=owner_sender(re,sender)
+    if found.email=="" {return OwnerFlag {}}
+    let email=folded(found.email,false)?
+    if !included(aliases.names,email) {return OwnerFlag {}}
+    let d=email.find("@") ?? return OwnerFlag {}
+    if aligned(auth,email[d+1..]) {return OwnerFlag {origin:"alias"}}
+    OwnerFlag {untrusted:true}
+}
+
+@derive(std.Json)
+struct OwnerReport {
+    account:str,ok:bool=true,alias:u64=0,sent:u64=0,untrusted:u64=0,changed:u64=0,unchanged:u64=0,applied:bool
+}
+
+fn owner_report(mut db:Connection,aliases:OwnerAliases,apply:bool) -> str needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed} {
+    let report=OwnerReport {account:db.account.clone(),applied:apply}
+    let rows=mailcrawl.rows.open(db,"SELECT msg_pk,coalesce(from_hdr,''),coalesce(auth_results,''),coalesce(is_from_me,0),coalesce(from_me_origin,''),EXISTS(SELECT 1 FROM message_labels ml WHERE ml.msg_pk=m.msg_pk AND ml.gmail_label_id='SENT') FROM messages m ORDER BY msg_pk")?
+    defer mailcrawl.rows.Cursor.close(move rows)
+    while rows.next()? {
+        let sender=if aliases.names.is_empty() {""} else {rows.text(1)?}
+        let auth=if aliases.names.is_empty() {""} else {rows.text(2)?}
+        let verdict=owner_flag(aliases,rows.text(5)?=="1",sender,auth)?
+        if verdict.origin=="sent" {report.sent=report.sent+1}
+        if verdict.origin=="alias" {report.alias=report.alias+1}
+        if verdict.untrusted {report.untrusted=report.untrusted+1}
+        let mine=if verdict.origin=="" {"0"} else {"1"}
+        if rows.text(3)?==mine && rows.text(4)?==verdict.origin {report.unchanged=report.unchanged+1;continue}
+        report.changed=report.changed+1
+        if apply {
+            exec(mut db,"UPDATE messages SET is_from_me=?,from_me_origin=nullif(?,'') WHERE msg_pk=?",[mine,verdict.origin.clone(),rows.text(0)?])?
+        }
+    }
+    std.json.encode(report)
+}
+
+fn apply_owner(mut db:Connection,aliases:OwnerAliases) -> str needs {SQLite,std.Unsafe,Unicode} fails {SqlError,std.Malformed} {
+    exec(mut db,"BEGIN IMMEDIATE",[])?
+    errdefer rollback(mut db)
+    let result=owner_report(mut db,aliases,true)?
+    exec(mut db,"COMMIT",[])?
+    result.clone()
+}
+fn immutable_archive(path:str) -> Connection needs {SQLite,std.Unsafe} fails {SqlError} {
+    let escaped=path.replace("%","%25").replace("?","%3F").replace("#","%23")
+    let uri=std.text.join(["file:",escaped,"?mode=ro&immutable=1"],"")
+    let db=open_database(uri,65,5000)?
+    errdefer close(move db)
+    options(mut db,false)?
+    move db
+}
+
+fn observe_owner(mut a:Args,path:str) -> str needs {SQLite,std.Unsafe,Unicode,std.sys.Fs} fails {SqlError,std.sys.IoError,Failure,std.Malformed} {
+    let db=immutable_archive(path)?
+    defer close(move db)
+    db.account=a.account.clone()
+    db.email=a.email.clone()
+    let version=std.num.parse_u64(sql(mut db,"PRAGMA user_version",[])?) ?? 0
+    let report=""
+    if version!=18 {
+        a.result_code=if version<18 {2} else {3}
+        report=sql(mut db,"SELECT json_object('ok',json('false'),'account',?,'error',?)",[a.account.clone(),if version<18 {"needs migration"} else {"unsupported_schema"}])?
+    } else {
+        verify_account(mut db)?
+        report=owner_report(mut db,owner_aliases(a)?,false)?
+    }
+    let wal=append_suffix(path,"-wal")
+    if std.sys.Fs.exists(wal)? && std.sys.Fs.lstat(wal)?.len>0 {
+        a.warning="wal may be stale"
+        return sql(mut db,"SELECT json_set(?,'$.warning',?)",[report.clone(),a.warning.clone()])?
+    }
+    report.clone()
+}
+
+test "only the first Authentication-Results block can establish the sender" {
+    assert aligned("mx.google.com;\n dkim=pass header.i=@example.com; dmarc=pass","example.com")
+    assert !aligned("bad;\nmx.google.com; dkim=pass header.i=@example.com; dmarc=pass","example.com")
+    assert !aligned("mx.google.com; dkim=pass header.i=@example.com; dmarc=pass; dmarc=fail","example.com")
+    assert !aligned("mx.google.com; dkim=pass header.i=@else.example.com header.d=example.com; dmarc=pass","example.com")
+    assert !aligned("mx.google.com; spf=pass (a ; dkim=pass header.d=example.com; dmarc=pass)","example.com")
+    assert aligned("mx.google.com; spf=pass (a \"x)\"; z); dkim=pass header.d=example.com.; dmarc=none","example.com")
+}
+
+test "owner attribution rejects malformed sender tails and prefixes" {
+    provide {Unicode} {
+        let re=read_patterns()?.address.clone()
+        let aliases=OwnerAliases {names:["owner@example.com"],matcher:.Some(re.clone())}
+        let auth="mx.google.com; dkim=pass header.d=example.com; dmarc=pass"
+        assert owner_flag(aliases,false,"Owner <owner@example.com>",auth)?.origin=="alias"
+        assert owner_flag(aliases,false,"Owner <owner@example.com>","")?.untrusted
+        assert owner_flag(aliases,true,"junk owner@example.com","")?.origin=="sent"
+        assert owner_sender(re,"junk owner@example.com").email==""
+        assert owner_flag(aliases,false,"owner@example.com (Owner)",auth)?.origin=="alias"
+        assert owner_flag(aliases,false,"Team: Owner <owner@example.com>;",auth)?.origin=="alias"
+        assert owner_flag(aliases,false,"Team: owner@example.com;",auth)?.origin=="alias"
+        assert owner_flag(aliases,false,"Team: owner@example.com",auth)?.origin=="alias"
+        assert owner_flag(aliases,false,"Team: \"owner@example.com\";",auth)?.origin=="alias"
+        assert owner_flag(aliases,false,"\"owner@example.com\"",auth)?.origin=="alias"
+        assert owner_flag(aliases,false,"Owner <owner@example.com",auth)?.origin=="alias"
+        assert owner_flag(aliases,false,"<owner@example.com",auth)?.origin=="alias"
+        assert owner_flag(aliases,false,"Owner <owner@example.com> (comment)",auth)?.origin=="alias"
+        assert owner_flag(aliases,false,"owner@example.com (",auth)?.origin==""
+        assert owner_flag(aliases,false,"junk owner@example.com",auth)?.origin==""
+        assert owner_flag(aliases,false,"<owner@example.com> trailing",auth)?.origin==""
+        assert owner_flag(aliases,false,"\"name <owner@example.com>\"",auth)?.origin==""
+        assert owner_flag(aliases,false,"Name (test <owner@example.com>)",auth)?.origin==""
+        assert owner_flag(aliases,false,"a,b <owner@example.com>",auth)?.origin==""
+        assert owner_flag(aliases,false,"\"not: group\" <owner@example.com>;",auth)?.origin==""
+        assert owner_flag(aliases,false,"owner@example.com>",auth)?.origin==""
+        assert owner_flag(aliases,false,"Team: owner@example.com; junk",auth)?.origin==""
+        assert owner_flag(aliases,false,"Team: owner@example.com, evil@example.com;",auth)?.origin==""
+        assert owner_flag(aliases,false,"Owner <owner@example.com>>",auth)?.origin==""
+    }
+}
+
+test "mailbox selection skips quoted brackets and nested comments" {
+    provide {Unicode} {
+        let aliases=OwnerAliases {names:["owner@example.com"],matcher:.Some(read_patterns()?.address.clone())}
+        let auth="mx.google.com; dkim=pass header.d=example.com; dmarc=pass"
+        for sender in [
+            "\"Owner <Operations>\" <owner@example.com>",
+            "Owner (ops <north>) <owner@example.com>",
+            "\"Owner <office@example.com>\" <owner@example.com>",
+            "\"Owner \\\"<Ops>\\\"\" <owner@example.com>",
+            "Owner (team (local <tag>)) <owner@example.com>",
+            "Group: \"Name <team>\" <owner@example.com>;",
+            "Name (ops <wrong@example.com>) <owner@example.com>",
+            "\"Paid 🐝 <X>\" <owner@example.com>",
+            "\"<OPS>\" <owner@example.com> (recorded mail)",
+            "name \"foo@bar\" <owner@example.com>",
+            "Owner <owner@example.com (work)>",
+            "Owner <(work) owner@example.com (work)>",
+            "Owner <owner@example.com (work <other@example.com>)>",
+            "Owner <owner@example.com (work)> (other@example.com)",
+            "(name) owner@example.com",
+            "owner@example.com (decoy@example.com)",
+            "Group: <(ops) owner@example.com (office)> (team); (end)",
+            "Owner <(first (name))\r\n owner@example.com (a) (b)>",
+            "Owner <owner@example.com(office)>",
+            "Owner <owner@example.com (work \\) still work)>"
+        ] {
+            assert owner_flag(aliases,false,sender,auth)?.origin=="alias"
+            assert owner_flag(aliases,false,sender,"")?.untrusted
+        }
+        for sender in [
+            "\"Owner <owner@example.com>\" <other@example.com>",
+            "\"Name <owner@example.com>\"",
+            "Name (company <owner@example.com>)",
+            "\"Owner <team> <owner@example.com>",
+            "Name (open <owner@example.com>",
+            "\"Name <owner@example.com>\" <other@example.com>, <owner@example.com>",
+            "\"Ops: team <t>\" <owner@example.com>;",
+            "Group: \"Name <ops>\" <other@example.com>;",
+            "\"Ops <Operations>\" <owner@example.com> trailing",
+            "other@example.com <owner@example.com>",
+            "Owner <owner@example.com (a) injected>",
+            "Owner <owner@example.com (leak>",
+            "Owner <other@example.com (owner@example.com)>",
+            "Owner <(owner@example.com)>",
+            "Owner <owner@example.com (ok) other@example.com>",
+            "Owner <owner@example.com (ok)>, other@example.com",
+            "Owner <owner@example.com (ok)> other@example.com",
+            "(owner@example.com) other@example.com",
+            "(owner@example.com) <other@example.com>",
+            "Owner <owner@example.com (ok) >>"
+        ] {
+            assert owner_flag(aliases,false,sender,auth)?.origin==""
+        }
+    }
+}

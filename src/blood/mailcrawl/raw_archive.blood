@@ -1,0 +1,137 @@
+namespace mailcrawl
+
+priv fn raw_save(mut db:Connection,mut store:Store,fd:std.os.Fd,start:u64,size:u64,digest:str,kind:str) needs {SQLite,std.Unsafe,std.sys.Fs,std.os.Libc,Publish} fails {std.Malformed,SqlError,std.sys.IoError} {
+    require(size>0 && size<=17179869184)?
+    batch(mut db,"CREATE TABLE IF NOT EXISTS mcr1(digest TEXT PRIMARY KEY,kind TEXT NOT NULL,bytes INTEGER NOT NULL,blocks TEXT NOT NULL,checksum TEXT NOT NULL) WITHOUT ROWID")?
+    let hashes=std.bytes.Bytes.new()
+    let sha=std.crypto.Sha256.new()
+    let pos=0u64
+    while pos<size {
+        let n=std.num.min(262144u64,size-pos)
+        let bytes=std.sys.Fs.read_exact_at(fd,start+pos,n)?
+        sha.update(bytes)
+        let frame=raw_pack(bytes)?
+        let hash=std.enc.hex_32(std.crypto.sha256(frame))
+        let _=save_content(mut store,"mcr1",hash,"",frame)?
+        hashes.push_str(hash)
+        pos+=n
+    }
+    require(std.enc.hex_32(sha.finish())==digest)?
+    let list=hashes.to_str()?
+    let check=std.enc.hex_32(std.crypto.sha256(list))
+    exec(mut db,"INSERT INTO mcr1 VALUES(?,?,?,?,?) ON CONFLICT(digest) DO NOTHING",[digest.clone(),kind.clone(),dec(size),list.clone(),check.clone()])?
+    require(sql(mut db,"SELECT count(*) FROM mcr1 WHERE digest=? AND kind=? AND bytes=? AND blocks=? AND checksum=?",[digest.clone(),kind.clone(),dec(size),list.clone(),check.clone()])?=="1")?
+}
+
+priv fn raw_map(mut db:Connection,dir:str,digest:str,size:u64) -> RawMap needs {SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {std.Malformed,SqlError,std.sys.IoError} {
+    require(size>0 && size<=17179869184)?
+    let folder=join_path(dir,"mcr1")
+    private_dir(folder)?
+    let list=sql(mut db,"SELECT blocks FROM mcr1 WHERE digest=? AND bytes=? AND length(CAST(blocks AS BLOB))=CAST(? AS INTEGER) AND blocks NOT GLOB '*[^0-9a-f]*'",[digest.clone(),dec(size),dec(((size+262143)/262144)*64)])?
+    require(list.len()==((size+262143)/262144)*64)?
+    require(std.enc.hex_32(std.crypto.sha256(list))==sql(mut db,"SELECT checksum FROM mcr1 WHERE digest=?",[digest.clone()])?)?
+    RawMap {folder:move folder,hashes:move list}
+}
+
+priv fn raw_restore(mut db:Connection,dir:str,digest:str,dest:str) -> str needs {SQLite,std.Unsafe,std.sys.Fs,std.os.Libc,Publish} fails {std.Malformed,SqlError,std.sys.IoError} {
+    let root=lab_root(dir)?
+    require(folder_of(dest)?==root && lab_prefix(dest)?==root)?
+    let size=std.num.parse_u64(sql(mut db,"SELECT bytes FROM mcr1 WHERE digest=?",[digest.clone()])?) ?? fail std.Malformed {at:0}
+    let map=raw_map(mut db,dir,digest,size)?
+    let tmp=staging_name(dest)
+    let writer=create_private(tmp)?
+    errdefer unlink_owned(tmp)
+    defer std.sys.Fs.close_quiet(move writer)
+    let sha=std.crypto.Sha256.new()
+    for i in 0..((size+262143)/262144) {
+        let bytes=raw_block(map,size,i)?
+        sha.update(bytes)
+        std.sys.Fs.write_all(writer,bytes)?
+    }
+    std.sys.Fs.sync(writer,.Ordered)?
+    let staged=std.sys.Fs.stat_fd(writer)?
+    require(staged.len==size && private_item(tmp,.File)?==staged && std.enc.hex_32(sha.finish())==digest)?
+    publish(tmp,dest)?
+    "{\"bytes\":$size}"
+}
+
+priv fn raw_add(dir:str,input:str,sync:bool) -> str needs {Unicode,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc,Publish} fails {std.Malformed,SqlError,std.sys.IoError} {
+    let root=lab_root(dir)?
+    require(root.starts_with("/private/tmp/mailcrawl-p10."))?
+    private_dir(dir)?
+    let path=account_path(dir,"pstlab")
+    let _=private_item(path,.File)?
+    guard_files(path,false,false)?
+    let db=connect(path,false,5000)?
+    defer close(move db)
+    options(mut db,true)?
+    db.account="pstlab"
+    db.email="pstlab@example.com"
+    verify_account(mut db)?
+    require(sql(mut db,"SELECT count(*) FROM mcr1 WHERE kind='pst'",[])?!="0")?
+    if !sync {return raw_ingest(mut db,dir,input,0)?}
+    let through=std.num.parse_u64(input) ?? fail std.Malformed {at:0}
+    let prior=raw_cursor(mut db)?
+    require(raw_forward(prior,through))?
+    let queue=join_path(dir,"incoming")
+    let next=prior
+    let added=0u64
+    while next<through {
+        private_dir(queue)?
+        next+=1
+        let path=join_path(queue,"$next.eml")
+        let report=raw_ingest(mut db,dir,path,next)?
+        added+=json_integer(json_value(report)?,"added",0).to_u64()
+    }
+    "{\"previous\":$prior,\"through\":$through,\"added\":$added}"
+}
+
+priv fn raw_forward(prior:u64,through:u64) -> bool {
+    through>=prior && through<=9223372036854775807 && through-prior<=500
+}
+
+priv fn raw_cursor(mut db:Connection) -> u64 needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let saved=sql(mut db,"SELECT coalesce((SELECT value FROM cursors WHERE account_id=1 AND stream='mcr1-eml'),'0')",[])?
+    std.num.parse_u64(saved) ?? fail std.Malformed {at:0}
+}
+
+priv fn raw_ingest(mut db:Connection,dir:str,source:str,sequence:u64) -> str needs {Unicode,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc,Publish} fails {std.Malformed,SqlError,std.sys.IoError} {
+    require(lab_root(source)?==lab_root(dir)?)?
+    let path=account_path(dir,"pstlab")
+    let before=private_item(source,.File)?
+    require(before.len>0 && before.len<=67108864 && path!=source)?
+    let fd=std.sys.Fs.open(source,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    require(before==std.sys.Fs.stat_fd(fd)?)?
+    let bytes=std.sys.Fs.read_exact_at(fd,0,before.len)?
+    let limits=Limits {payload:std.bytes.Bytes.new()}
+    let m=try {read_mime(bytes,"",false,mut limits)?} catch {_=>{fail std.Malformed {at:0}}}
+    require(m.envelope.message_id!="" && m.raw==std.enc.hex_32(std.crypto.sha256(bytes)))?
+    let digest=m.raw
+    m.mid="mcr1:$digest"
+    m.tid=thread_key(bare(m.envelope.message_id))
+    let store=Store {home:dir.clone()}
+    let added=0u64
+    transaction(mut db) {mut tx =>
+        if sequence>0 {require(raw_cursor(mut tx)?==sequence-1)?}
+        let existing=sql(mut tx,"SELECT raw_sha256 FROM messages WHERE gmail_message_id=?",[m.mid.clone()])?
+        raw_save(mut tx,mut store,fd,0,before.len,digest,"eml")?
+        require(before==std.sys.Fs.stat_fd(fd)? && before==private_item(source,.File)?)?
+        if existing=="" {
+            watch_changes(mut tx)?
+            let addr=first_address(read_patterns()?.address,m.envelope.sender)
+            let sid=ensure_sender(mut tx,addr)?
+            let tid=ensure_thread(mut tx,m.tid)?
+            let now=std.num.parse_u64(sql(mut tx,"SELECT unixepoch()",[])?) ?? fail std.Malformed {at:0}
+            let receipt=mbox_receipt(mut tx,"",m.envelope.date,now)?
+            let origin=Origin {path:m.mid.clone(),receipt:move receipt}
+            full_message(mut tx,mut store,m,origin,limits.payload.view_of(),tid,sid,"","")?
+            refresh_touched_threads_and_senders(mut tx)?
+            added=1
+        } else {require(existing==digest)?}
+        if sequence>0 {
+            exec(mut tx,"INSERT INTO cursors(account_id,stream,value,updated_at) VALUES(1,'mcr1-eml',?,unixepoch()) ON CONFLICT(account_id,stream) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[dec(sequence)])?
+        }
+    }?
+    "{\"sha256\":\"$digest\",\"added\":$added}"
+}

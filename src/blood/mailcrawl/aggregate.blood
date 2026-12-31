@@ -1,0 +1,85 @@
+namespace mailcrawl
+
+fn watch_changes(mut db:Connection) needs {SQLite} fails {SqlError} {
+    batch(mut db,std.text.join([
+        "CREATE TEMP TABLE IF NOT EXISTS mc_threads(id INTEGER PRIMARY KEY,norm TEXT);",
+        "CREATE TEMP TABLE IF NOT EXISTS mc_senders(id INTEGER PRIMARY KEY);",
+        "DELETE FROM mc_threads; DELETE FROM mc_senders;",
+        "CREATE TEMP TRIGGER IF NOT EXISTS mc_new AFTER INSERT ON main.messages BEGIN ",
+        "INSERT INTO mc_threads(id) VALUES(NEW.thread_pk) ON CONFLICT(id) DO NOTHING;",
+        "INSERT INTO mc_senders(id) SELECT NEW.sender_id WHERE NEW.sender_id IS NOT NULL ON CONFLICT(id) DO NOTHING; END;",
+        "CREATE TEMP TRIGGER IF NOT EXISTS mc_edit AFTER UPDATE ON main.messages ",
+        "WHEN NEW.sender_id IS NOT OLD.sender_id OR NEW.thread_pk IS NOT OLD.thread_pk OR NEW.internal_date IS NOT OLD.internal_date ",
+        "OR NEW.raw_path IS NOT OLD.raw_path OR NEW.imported_at IS NOT OLD.imported_at ",
+        "OR NEW.body_text IS NOT OLD.body_text OR NEW.door IS NOT OLD.door OR NEW.raw_sha256 IS NOT OLD.raw_sha256 OR NEW.subject IS NOT OLD.subject BEGIN ",
+        "INSERT INTO mc_threads(id) VALUES(NEW.thread_pk),(OLD.thread_pk) ON CONFLICT(id) DO NOTHING;",
+        "INSERT INTO mc_senders(id) SELECT OLD.sender_id WHERE OLD.sender_id IS NOT NULL ON CONFLICT(id) DO NOTHING;",
+        "INSERT INTO mc_senders(id) SELECT NEW.sender_id WHERE NEW.sender_id IS NOT NULL ON CONFLICT(id) DO NOTHING; END;",
+        "CREATE TEMP TRIGGER IF NOT EXISTS mc_removed AFTER DELETE ON main.messages BEGIN ",
+        "INSERT INTO mc_threads(id) VALUES(OLD.thread_pk) ON CONFLICT(id) DO NOTHING;",
+        "INSERT INTO mc_senders(id) SELECT OLD.sender_id WHERE OLD.sender_id IS NOT NULL ON CONFLICT(id) DO NOTHING; END;"
+    ],""))?
+}
+
+fn refresh_aggregates(mut db:Connection) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    batch(mut db,"DELETE FROM threads WHERE account_id=1 AND gmail_thread_id LIKE 'mbox:%' AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.thread_pk=threads.thread_pk);")?
+    refresh_touched_threads_and_senders(mut db)?
+    batch(mut db,std.text.join([
+        "WITH observations AS MATERIALIZED (SELECT gmail_label_id,max(observed_at) AS seen FROM message_labels WHERE account_id=1 GROUP BY gmail_label_id) ",
+        "UPDATE labels SET seen_at=o.seen FROM observations o WHERE labels.account_id=1 AND labels.gmail_label_id=o.gmail_label_id AND labels.seen_at IS NOT o.seen;"
+    ],""))?
+}
+
+fn refresh_touched_threads_and_senders(mut db:Connection) needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let cursor=mailcrawl.rows.open(db,"SELECT id,(SELECT subject FROM messages WHERE thread_pk=id ORDER BY internal_date DESC,msg_pk DESC LIMIT 1) AS title FROM mc_threads WHERE title IS NOT NULL")?
+    defer mailcrawl.rows.Cursor.close(move cursor)
+    let normalized=Vec.new<str>()
+    while cursor.next()? {
+        let id=cursor.text(0)?
+        let subject=cursor.text(1)?
+        require(subject.len()<=65536 || scalars(subject)<=65536)?
+        normalized.push(std.text.join(["[",id.clone(),",",std.json.encode(subject_clean(subject)),"]"],""))
+        if normalized.len()==512 {save_titles(mut db,normalized)?;normalized.clear()}
+    }
+    if !normalized.is_empty() {save_titles(mut db,normalized)?}
+    batch(mut db,std.text.join([
+        "WITH changes AS MATERIALIZED (",
+        "SELECT t.id,t.norm,count(m.msg_pk) AS n,min(m.internal_date) AS first,max(m.internal_date) AS last,",
+        "min(CASE WHEN m.door='agent-fetch' THEN m.imported_at*1000+2592000000 END) AS expiry,",
+        "sum(length(coalesce(m.body_text,'')))<200 AS short FROM mc_threads t LEFT JOIN messages m ON m.thread_pk=t.id GROUP BY t.id),",
+        "visual AS MATERIALIZED (SELECT DISTINCT m.thread_pk FROM attachments a JOIN messages m USING(msg_pk) JOIN mc_threads c ON m.thread_pk=c.id ",
+        "WHERE lower(a.mime_type) LIKE 'application/pdf%' OR (lower(a.mime_type) LIKE 'image/%' AND NOT (a.is_inline=1 AND coalesce(a.size_bytes,0)<20480))) ",
+        "UPDATE threads SET msg_count=c.n,first_msg_at=c.first,last_msg_at=c.last,subject_norm=c.norm,derived_expires_at_ms=c.expiry,",
+        "image_only=c.short AND c.id IN (SELECT thread_pk FROM visual) FROM changes c WHERE thread_pk=c.id;",
+"WITH changes AS MATERIALIZED (",
+        "SELECT s.id,count(m.msg_pk) AS n,min(m.internal_date) AS first,max(m.internal_date) AS last,max(h.name IS NOT NULL) AS unsub FROM mc_senders s ",
+        "LEFT JOIN messages m ON m.sender_id=s.id LEFT JOIN headers h ON h.msg_pk=m.msg_pk AND h.name='list-unsubscribe' GROUP BY s.id) ",
+        "UPDATE senders SET msg_count=c.n,first_seen_at=c.first,last_seen_at=c.last,has_list_unsubscribe=c.unsub FROM changes c WHERE sender_id=c.id;"
+    ],""))?
+}
+
+fn save_titles(mut db:Connection,rows:Vec<str>) needs {SQLite,std.Unsafe} fails {SqlError} {
+    let patch=std.text.join(["[",std.text.join(rows,","),"]"],"")
+    exec(mut db,"UPDATE mc_threads SET norm=json_extract(j.value,'$[1]') FROM json_each(?) AS j WHERE mc_threads.id=json_extract(j.value,'$[0]')",[patch.clone()])?
+}
+
+fn chain_hash(prev:str,action:str,reference:str,stamp:str,detail:str) -> str fails {std.Malformed} {
+    let canonical=std.text.join(["{\"account_id\":1,\"action\":",std.json.encode(action),",\"actor\":\"mailcrawl\",\"detail\":",detail.clone(),",\"prev_hash\":",std.json.encode(prev),",\"ref\":",if reference=="" {"null"} else {std.json.encode(reference)},",\"ts\":",stamp.clone(),"}"],"")
+    std.enc.hex_32(std.crypto.sha256(append_suffix(prev,canonical_json(canonical)?)))
+}
+
+fn add_ledger(mut db:Connection,action:str,reference:str,detail:str,stamp:str) -> str needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let prev=sql(mut db,"SELECT row_hash FROM ledger ORDER BY seq DESC LIMIT 1",[])?
+    let canonical=canonical_json(detail)?
+    let hash=chain_hash(prev,action,reference,stamp,canonical)?
+    exec(mut db,"INSERT INTO ledger(ts,actor,action,account_id,ref,detail_json,prev_hash,row_hash) VALUES(?,'mailcrawl',?,1,nullif(?,''),?,?,?)",[stamp.clone(),action.clone(),reference.clone(),canonical.clone(),prev.clone(),hash.clone()])?
+    hash.clone()
+}
+
+fn finish_intake(mut db:Connection,counts:Counts,started:str,digest:str,raw_json:str) -> str needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    require(counts.n_seen==counts.n_new+counts.n_dup+counts.n_completed+counts.n_reconciled+counts.n_error+counts.n_refused)?
+    if counts.source=="pst" {refresh_touched_threads_and_senders(mut db)?} else {refresh_aggregates(mut db)?}
+    exec(mut db,"INSERT INTO cursors VALUES(1,?,?,(SELECT coalesce(max(internal_date),0) FROM messages WHERE account_id=1)) ON CONFLICT(account_id,stream) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[counts.source.clone(),digest.clone()])?
+    let finished=sql(mut db,"INSERT INTO import_runs(account_id,source,source_manifest_sha256,started_at,finished_at,n_seen,n_new,n_dup,n_error,mailcrawl_version,raw_json) VALUES(1,?,?,?,unixepoch(),?,?,?,?,'0.2.3',nullif(?,'')) RETURNING finished_at",[counts.source.clone(),digest.clone(),started.clone(),dec(counts.n_seen),dec(counts.n_new),dec(counts.n_dup+counts.n_completed+counts.n_reconciled),dec(counts.n_error),raw_json.clone()])?
+    add_ledger(mut db,"import",digest,std.json.encode(counts),finished)?
+}

@@ -1,0 +1,69 @@
+namespace mailcrawl
+
+test "PST decoding refuses malformed unicode and heap references" {
+    assert pst_ndb_text16([65u8,0u8,0u8,0u8,66u8,0u8])?=="A\0B"
+    let odd:Option<str>=try pst_ndb_text16([65u8])
+    assert odd is .None
+    let surrogate:Option<str>=try pst_ndb_text16([0u8,216u8])
+    assert surrogate is .None
+    let short:Option<Vec<u8>>=try pst_ndb_heap([0u8,0u8],32)
+    assert short is .None
+    let bad_hid:Option<Vec<u8>>=try pst_ndb_heap([0u8,0u8],33)
+    assert bad_hid is .None
+}
+
+test "PST CRC uses the stored raw CRC convention" {
+    assert pst_ndb_raw_crc(b"123456789")==771566984
+}
+
+test "String8 decodes declared Windows-1252 without truncating embedded NULs" {
+    provide {Unicode} {
+        assert pst_string8([80u8,128u8,233u8,0u8],1252)?=="P€é"
+        assert pst_string8([147u8,65u8,148u8],1252)?=="“A”"
+        let nul:Option<str>=try pst_string8([65u8,0u8,66u8],1252)
+        let invalid:Option<str>=try pst_string8([129u8],1252)
+        let unknown:Option<str>=try pst_string8([128u8],0)
+        let other:Option<str>=try pst_string8([128u8],99999)
+        assert nul is .None
+        assert invalid is .None
+        assert unknown is .None
+        assert other is .None
+    }
+}
+
+test "String8 multibyte text refuses truncated characters and preserves Unicode" {
+    provide {Unicode} {
+        assert pst_string8([147u8,250u8,150u8,123u8,140u8,234u8,0u8],932)?=="日本語"
+        assert pst_string8("世界",65001)?=="世界"
+        let truncated:Option<str>=try pst_string8([130u8,0u8],932)
+        let invalid:Option<str>=try pst_string8([255u8],65001)
+        let nul:Option<str>=try pst_string8([65u8,0u8,66u8],1251)
+        assert truncated is .None
+        assert invalid is .None
+        assert nul is .None
+    }
+}
+
+test "Unicode properties strip one terminator without hiding embedded NULs" {
+    assert pst_unicode_property([65u8,0u8,0u8,0u8])?=="A"
+    assert pst_unicode_property([65u8,0u8])?=="A"
+    assert pst_unicode_property([0u8,0u8])?==""
+    let inside:Option<str>=try pst_unicode_property([65u8,0u8,0u8,0u8,66u8,0u8])
+    let two:Option<str>=try pst_unicode_property([65u8,0u8,0u8,0u8,0u8,0u8])
+    assert inside is .None && two is .None
+}
+
+test "Block references ignore the reserved bit and keep the internal bit" {
+    assert pst_block_id(5)==4 && pst_block_id(7)==6
+    assert pst_block_id(6)==6 && pst_block_id(1)==0
+}
+
+test "Archive and streaming payload budgets remain bounded above four GiB" {
+    assert !pst_archive_size(563) && pst_archive_size(564)
+    assert pst_archive_size(4294967297) && pst_archive_size(17179869184)
+    assert !pst_archive_size(17179869185)
+    assert pst_payload_limit(1073741824,true)==1073741824
+    assert pst_payload_limit(4294967296,true)==4294967296
+    assert pst_payload_limit(4294967297,true)==17179869184
+    assert pst_payload_limit(4294967297,false)==40000000
+}

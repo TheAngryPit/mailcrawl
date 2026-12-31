@@ -1,0 +1,57 @@
+namespace mailcrawl
+
+test "Jev ordering preserves permutations repeated hits and untouched tail" {
+ provide {SQLite,std.Unsafe} {
+  let db=connect(":memory:",true,0)?
+  defer close(move db)
+  for n in [0u64,1,19,20,21,83] {
+   let doc=if n==0 {"{\"query\":\"café 🐝\",\"hits\":[]}"} else {
+    sql(mut db,"WITH RECURSIVE item(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM item WHERE i+1<cast(? AS INTEGER)) SELECT json_object('query','café 🐝','hits',json_group_array(json_object('id',i,'thread',i/2,'source','original') ORDER BY i)) FROM item",[dec(n)])?
+   }
+   let order=Vec<u64>.new()
+   for i in 0..n {order.push(n-i-1)}
+   if n>0 {order.push(0)}
+   let ordered=jev_order(mut db,doc,order)?
+   assert sql(mut db,"SELECT json_extract(?,'$.query')",[ordered.clone()])?=="café 🐝"
+   let count=if n>0 {n+1} else {0u64}
+   assert sql(mut db,"SELECT count(*) FROM json_each(?,'$.hits')",[ordered.clone()])?==dec(count)
+   for pos in 0..count {
+    let expected=if pos<n {n-pos-1} else {0u64}
+    let row=sql(mut db,"SELECT json_object('id',cast(json_extract(value,'$.id') as text),'source',json_extract(value,'$.source')) FROM json_each(?,'$.hits') WHERE key=cast(? as integer)",[ordered.clone(),dec(pos)])?
+    let obj=json_value(row)?
+    assert json_text(obj,"id")==dec(expected)
+    assert json_text(obj,"source")==if expected<20 {"jev"} else {"original"}
+   }
+  }
+ }
+}
+
+test "Jev ordering refuses malformed selected data" {
+ provide {SQLite,std.Unsafe} {
+  let db=connect(":memory:",true,0)?
+  defer close(move db)
+  assert try {let _=jev_order(mut db,"{",[0])?;false} catch {SqlError {..}=>true}
+  assert try {let _=jev_order(mut db,"{\"hits\":[\"bad\"]}",[0])?;false} catch {SqlError {..}=>true}
+ }
+}
+
+test "Jev ordering uses an indexed lookup for the materialized order" {
+ provide {SQLite,std.Unsafe} {
+  let db=connect(":memory:",true,0)?
+  defer close(move db)
+  let stmt=mailcrawl.rows.open(db,std.text.join(["EXPLAIN QUERY PLAN ",jev_order_sql()],""))?
+  defer mailcrawl.rows.Cursor.close(move stmt)
+  stmt.bind(1,"{\"hits\":[]}")?
+  stmt.bind(2,"[]")?
+  let materialized=false
+  let indexed=false
+  let scans=0u64
+  while stmt.next()? {
+   let detail=stmt.text(3)?
+   if detail.contains("MATERIALIZE ordering") {materialized=true}
+   if detail.contains("SEARCH ordering USING") {indexed=true}
+   if detail.contains("SCAN json_each VIRTUAL TABLE") {scans=scans+1}
+  }
+  assert materialized && indexed && scans==2
+ }
+}

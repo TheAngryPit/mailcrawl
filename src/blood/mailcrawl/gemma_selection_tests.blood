@@ -1,0 +1,47 @@
+namespace mailcrawl
+
+test "Gemma is explicit in the text, image, benchmark and index identities" {
+ let base=Args {cmd:"embed",settings:config_document("[inference]\nembeddings=true\nmax_tokens=8")?}
+ let (enabled,_,name)=semantic_flags(base)?
+ assert enabled && name=="gemma" && semantic_mode(name)==.Gemma
+ assert embedding_tokens(base)?==8
+ assert embedding_id("gemma",2048)!=embedding_id("mlx",2048)
+ assert embedding_id("gemma",8)!=embedding_id("gemma",2048)
+ assert embedding_id("fake",8)!=embedding_id("fake",2048)
+ assert semantic_model_id("gemma")!=semantic_model_id("mlx")
+ assert bench_truncate("task: classification | query: synthetic urgent reply",2)=="task: cl"
+ assert inference.clip_limit("task: classification | query: synthetic urgent reply",2)=="task: cl"
+ for bad in ["max_tokens=8193","max_tokens=false","max_tokens=0","batch_size=-1","batch_size=true","embedder='unsupported'","device='cuda'","device=false"] {
+  let settings=config_document(append_suffix("[inference]\nembeddings=true\n",bad))?
+  let refused=try {let _=semantic_flags(Args {cmd:"embed",settings})?;false} catch {Failure {status,..}=>status==2}
+  assert refused
+ }
+ let explicit=arguments(["--home","/lab","embed","--account","personal","--embedder","mlx"])?
+ explicit.settings=config_document("[inference]\nembeddings=true\nembedder='gemma'")?
+ let (_,_,selected)=semantic_flags(explicit)?
+ assert selected=="mlx" && semantic_mode(selected)==.Mlx8
+ let paths=ModelPaths {gemma:"/bf16",mlx:"/8bit"}
+ assert model_location(paths,name)=="/bf16"
+ assert model_location(paths,selected)=="/8bit"
+ assert model_location(paths,"fake")==""
+ assert model_location(ModelPaths {gemma:"",mlx:"/8bit"},"gemma")==""
+}
+
+test "model and token changes require a rebuild even for identical dimensions" {
+ provide {SQLite,VecExtension,std.Unsafe} {
+  let db=semantic_fixture()?
+  defer close(move db)
+  let first=embedding_id("gemma",2048)
+  semantic_prepare_dim(mut db,first,false,768)?
+  for item in pending_fixture(mut db)? {
+   let v=fake_embedding("synthetic")
+   semantic_put(mut db,item,v,v,"text",0)?
+  }
+  for next in [embedding_id("gemma",16),embedding_id("mlx",2048),embedding_id("fake",2048)] {
+   let mismatch=try {semantic_check_identity(mut db,next,false)?;false} catch {Failure {status,..}=>status==2,_=>?}
+   assert mismatch && sql(mut db,"SELECT count(*) FROM vec_search",[])?=="2"
+  }
+  assert pending_fixture(mut db)?.is_empty()
+  assert sql(mut db,"SELECT fingerprint FROM blood_vector_identity",[])?==first
+ }
+}

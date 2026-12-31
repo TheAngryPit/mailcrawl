@@ -1,0 +1,119 @@
+namespace mailcrawl
+
+@derive(std.Json)
+priv struct EngineInput {model:str,input:std.json.Value}
+@derive(std.Json)
+priv struct EngineRow {index:u64,embedding:Vec<f64>}
+@derive(std.Json)
+priv struct EngineReply {model:str,data:Vec<EngineRow>}
+
+priv fn valid_text(text:str) -> bool {text.len()<=32768 && text.trim()!=""}
+
+priv fn engine_inputs(body:EngineInput) -> Vec<str> fails {std.Malformed} {
+ if body.model!=LOCAL_EG2 {fail std.Malformed {at:0}}
+ let texts=Vec<str>.new()
+ if body.input is .List {items} {
+  if items.len()==0 || items.len()>32 {fail std.Malformed {at:0}}
+  for i in 0..items.len() {texts.push(items.get(i).as_str() ?? "")}
+ } else {texts.push(body.input.as_str() ?? "")}
+ for text in texts {if !valid_text(text) {fail std.Malformed {at:0}}}
+ move texts
+}
+
+priv fn native_rows(path:str,texts:Vec<str>) -> Vec<EngineRow> needs {std.sys.Process} fails {std.sys.IoError,std.Malformed} {
+ let client=inference.Client.open_mode(path,2048,.Mlx8)?
+ let rows=Vec<EngineRow>.new()
+ for text in texts {
+  let i=rows.len()
+  let row=try {client.request(0,text)?} catch {
+   std.Malformed {at}=>{inference.Client.abort(move client);fail std.Malformed {at}},
+   std.sys.IoError {kind,path:where_}=>{inference.Client.abort(move client);fail std.sys.IoError {kind,path:where_}}
+  }
+  rows.push(EngineRow {index:i,embedding:move row})
+ }
+ inference.Client.finish(move client)?
+ move rows
+}
+
+priv fn close_worker(move slot:std.sync.Mutex<Option<inference.Client>>) needs {std.sys.Process} {
+ let worker=slot.into_inner()
+ match move worker {.Some(client)=>inference.Client.abort(move client),.None=>()}
+}
+
+priv fn pooled_rows(slot:std.sync.Mutex<Option<inference.Client>>,path:str,texts:Vec<str>,jit:bool) -> Vec<EngineRow> needs {std.sys.Process} fails {std.sys.IoError,std.Malformed} {
+ let worker=slot.with(|mut state:Option<inference.Client>| -> Option<inference.Client> {state.take()})
+ let client=match move worker {.Some(c)=>move c,.None=>inference.Client.optimized(path,jit)?}
+ let result=try {client.texts(texts.view_of())?} catch {
+  std.Malformed {at}=>{inference.Client.abort(move client);fail std.Malformed {at}},
+  std.sys.IoError {kind,path:where_}=>{inference.Client.abort(move client);fail std.sys.IoError {kind,path:where_}}
+ }
+ let next:Option<inference.Client> = .Some(move client)
+ slot.with(|mut state:Option<inference.Client>| -> () {std.mem.swap(mut state,mut next)})
+ match move next {.Some(old)=>inference.Client.abort(move old),.None=>()}
+ let rows=Vec<EngineRow>.new()
+ for v in result {let i=rows.len();rows.push(EngineRow {index:i,embedding:v.clone()})}
+ move rows
+}
+
+priv layer LocalEmbeddings(last:std.cell.Cell<u64>): http.App needs {std.sys.Env,std.sys.Process,std.sys.Clock} {
+ let slot:std.sync.Mutex<Option<inference.Client>> = std.sync.Mutex.new<Option<inference.Client>>(.None)
+ defer close_worker(move slot)
+ fn routes(mut b:http.RouterBuilder) fails {http.RouteConflict} {
+  b.add(http.Method.Post,"/v1/embeddings",0u32)?
+ }
+ fn handle(mut req:http.Request) -> http.Response {
+  if http.unmatched_response(req) is .Some(res) {return res}
+  let models=model_locations()
+  if req.header("Origin")!=.None || (req.header("Host") ?? "")!=std.text.join(["127.0.0.1:",dec(models.api_port)],"") {return http.Response.status_json(403)}
+  if !std.crypto.ct_eq(req.bearer() ?? "",models.api_token) {return http.Response.status_json(401)}
+  if (req.header("Content-Type") ?? "")!="application/json" {return http.Response.status_json(415)}
+  if (req.header("X-MailCrawl-Profile") ?? "original")!=models.profile {return http.Response.status_json(409)}
+  let body=try {req.json<EngineInput>()?} catch {http.Answered {..}=>return http.Response.status_json(400)}
+  let texts=try {engine_inputs(body)?} catch {std.Malformed {..}=>return http.Response.status_json(400)}
+  let data=try {
+   if models.profile!="original" {
+    let result=pooled_rows(slot,models.mlx,texts,models.profile=="gpu-jit-v1")?
+    last.set(std.sys.Clock.now()/1000000)
+    move result
+   } else {native_rows(models.mlx,texts)?}
+  } catch {
+   std.Malformed {at}=>return http.Response.status_json(if at==inference.BUSY {429} else {503}),
+   std.sys.IoError {..}=>return http.Response.status_json(503)
+  }
+  http.Response.json(200,EngineReply {model:models.api_model,data:move data})
+ }
+}
+
+fn serve_embeddings(models:ModelPaths) needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Process} fails {std.sys.IoError,std.Malformed} {
+ let _=try {engine_identity("api",models,2048,false)?} catch {_=>fail std.Malformed {at:0}}
+ if models.api_model!=LOCAL_EG2 || !models.mlx.starts_with("/") || models.mlx.len()<2 {fail std.Malformed {at:0}}
+ serve_loop(models,std.cell.Cell.new(0u64))?
+}
+
+priv fn serve_loop(models:ModelPaths,last:std.cell.Cell<u64>) needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Process} fails {std.sys.IoError,std.Malformed} {
+ let cfg=http.Config {max_body:1048576,idle_ms:5000,read_progress_ms:3000,write_ms:65000,max_requests:1}
+ let listener=http.listen_on(http.LOOPBACK,models.api_port.to_u16())?
+ defer std.sys.Net.close_quiet(move listener)
+ loop {
+  last.set(0)
+  provide {LocalEmbeddings(last)} {
+   let options=http.ServeOptions {max_conns:4,config:cfg,tick_ms:.Some(250),drain_ms:1000}
+   try {http.serve_on(listener,options,|ms:u64| -> http.TickAction {
+    let at=last.get()
+    if at!=0 && ms>=at+2250 {.Stop} else {.Continue}
+   })?} catch {
+    std.sys.IoError {kind,path}=>fail std.sys.IoError {kind,path},
+    _=>fail std.Malformed {at:0}
+   }
+  }
+ }
+
+}
+
+test "only matching bounded text is admitted to native inference" {
+ verify.property(seed:6001,trials:64) {mut t=>
+  let text=std.text.show(t.bytes(64).len())
+  let pair=EngineInput {model:LOCAL_EG2,input:std.json.Value.parse(std.text.join(["[",std.json.encode(text),",",std.json.encode(text),"]"],""))?}
+  engine_inputs(pair)?.len()==2 && !valid_text("  ") && valid_text(text)
+ }
+}

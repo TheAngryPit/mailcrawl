@@ -1,0 +1,83 @@
+namespace mailcrawl
+
+@derive(std.Json)
+struct KnowledgeItem {kind:str="item",id:str,sha256:str,occurred_at:str}
+
+@derive(std.Json)
+struct KnowledgeSource {provider:str="gmail",key:str}
+
+@derive(std.Json)
+struct KnowledgeCoverage {start:str,end:str,completeness:str="partial"}
+
+@derive(std.Json)
+struct KnowledgeHeader {
+    format:str="knowledge-source-manifest-v1",source:KnowledgeSource,coverage:KnowledgeCoverage,
+    observed_at:str,item_count:u64
+}
+
+fn knowledge_items(items:[ReadMail],address:str,selection:KnowledgeSelection,triage:str,messages:str)
+    -> Vec<KnowledgeItem> fails {Failure,std.Malformed} {
+    let summary=json_value(triage)?
+    if json_text(summary,"thread_id")!=selection.id || json_text(summary,"history_id")!=selection.historyId ||
+       json_text(summary,"messages_digest")=="" || !json_part(summary,"error").is_null() {
+        fail invalid("thread triage does not match the selected history")
+    }
+    let expected=Map.new<str,bool>()
+    for item in items {if !included(item.labels,"DRAFT") {expected.insert(item.mid.clone(),true)}}
+    let entries=Vec.new<KnowledgeItem>()
+    for line in messages.trim().split("\n") {
+        let row=try {std.json.decode<KnowledgeRow>(line)?} catch {_=>fail invalid("invalid normalized message")}
+        let payload=row.payload
+        let mid=payload.message_id
+        if payload.account!=address || payload.gmail_thread_id!=selection.id || row.id!=join_path(selection.id,mid) ||
+           !(expected.get_cloned_str(mid) ?? false) || row.occurred_at!=payload.created_at ||
+           row.occurred_at.len()!=24 || !row.occurred_at.ends_with(".000Z") ||
+           row.sha256!=std.enc.hex_32(std.crypto.sha256(canonical_message(payload))) {
+            fail invalid("normalized message does not match the source")
+        }
+        expected.insert(mid.clone(),false)
+        entries.push(KnowledgeItem {id:row.id.clone(),sha256:row.sha256.clone(),occurred_at:row.occurred_at.clone()})
+    }
+    if entries.is_empty() || entries.len()!=expected.len() || json_integer(summary,"message_count",-1)!=entries.len().to_i64() {
+        fail invalid("incomplete message set")
+    }
+    std.sort.sort_by_key(mut entries) {item=>item.id.clone()}
+    move entries
+}
+
+fn knowledge_header(mut db:Connection,address:str,tid:str,entries:[KnowledgeItem]) -> KnowledgeHeader
+    needs {SQLite,std.Unsafe} fails {SqlError,Failure} {
+    if entries.is_empty() {fail invalid("empty snapshot")}
+    let start=entries[0].occurred_at.clone()
+    let last=start.clone()
+    for entry in entries {
+        if entry.occurred_at<start {start=entry.occurred_at.clone()}
+        if entry.occurred_at>last {last=entry.occurred_at.clone()}
+    }
+    let end=sql(mut db,"SELECT strftime('%Y-%m-%dT%H:%M:%fZ',?,'+0.001 seconds')",[last.clone()])?
+    let now=sql(mut db,"SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",[])?
+    if end<=last || now=="" {fail invalid("invalid snapshot coverage")}
+    let source=KnowledgeSource {key:std.text.join(["gmail:",address.clone(),"/",tid.clone()],"")}
+    KnowledgeHeader {source:move source,coverage:KnowledgeCoverage {start:move start,end:move end},observed_at:move now,item_count:entries.len()}
+}
+
+fn knowledge_snapshot(mut db:Connection,items:[ReadMail],address:str,selection:KnowledgeSelection,
+                      directory:str,final_dir:str,triage:str,messages:str)
+    needs {SQLite,std.Unsafe,Publish,std.os.Libc,std.sys.Fs} fails {Failure,SqlError,std.Malformed,std.sys.IoError} {
+    let entries=knowledge_items(items,address,selection,triage,messages)?
+    let header=knowledge_header(mut db,address,selection.id,entries)?
+    let raw=std.json.encode(header)
+    let contents=std.bytes.Bytes.new()
+    contents.push_str(raw)
+    contents.push_byte(10)
+    for item in entries {contents.push_str(std.json.encode(item));contents.push_byte(10)}
+    let compressed=std.compress.gzip.compress(contents.view_of())
+    let digest=std.enc.hex_32(std.crypto.sha256(compressed))
+    let output=join_path(final_dir,"manifest.jsonl.gz")
+    let summary=std.text.join([raw[..raw.len()-1].clone(),",\"manifest_sha256\":",std.json.encode(digest),",\"output\":",std.json.encode(output),"}\n"],"")
+    std.sys.Fs.create_dir_mode(directory,448)?
+    write_private(join_path(directory,"triage.json"),triage,false)?
+    write_private(join_path(directory,"messages.jsonl"),messages,false)?
+    write_private(join_path(directory,"manifest.jsonl.gz"),compressed,false)?
+    write_private(join_path(directory,"snapshot.json"),summary,false)?
+}

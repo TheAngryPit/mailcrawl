@@ -1,0 +1,29 @@
+namespace mailcrawl
+
+struct RawMap {folder:str="",hashes:str=""}
+
+fn raw_block(map:RawMap,size:u64,index:u64) -> Vec<u8> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let start=index*64
+    pst_ndb_ck(start+64<=map.hashes.len() && index*262144<size)?
+    let hash=map.hashes[start..start+64]
+    let name=std.text.join([map.folder.clone(),hash.clone()],"/")
+    let frame=std.sys.Fs.read_regular_bounded_nofollow(name,262149)?
+    pst_ndb_ck(std.enc.hex_32(std.crypto.sha256(frame))==hash)?
+    let bytes=raw_unpack(frame)?
+    pst_ndb_ck(bytes.len()==std.num.min(262144u64,size-index*262144))?
+    move bytes
+}
+
+fn raw_range(map:RawMap,size:u64,off:u64,n:u64) -> Vec<u8> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    pst_ndb_ck(off<=size && n<=size-off && n<=262144)?
+    let buf=std.bytes.Bytes.new()
+    let pos=off
+    while pos<off+n {
+        let bytes=raw_block(map,size,pos/262144)?
+        let begin=pos%262144
+        let count=std.num.min(off+n-pos,bytes.len()-begin)
+        buf.push_bytes(bytes[begin..begin+count])
+        pos+=count
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}

@@ -1,0 +1,104 @@
+namespace mailcrawl
+
+priv fn kn_header(payload:std.json.Value,name:str) -> str {
+    let .List {items}=json_part(payload,"headers") else {return ""}
+    for i in 0..items.len() {
+        let h=items.get(i)
+        if std.text.lower(json_text(h,"name"))==name {return kn_trim(json_text(h,"value"))}
+    }
+    ""
+}
+
+priv fn kn_parts(part:std.json.Value,mut parts:Vec<std.json.Value>) {
+    if part is .Object {..} {
+        parts.push(part.clone())
+        if json_part(part,"parts") is .List {items} {
+            for i in 0..items.len() {kn_parts(items.get(i),mut parts)}
+        }
+    }
+}
+
+priv fn kn_plain(part:std.json.Value) -> str needs {Unicode} fails {Failure,std.Malformed} {
+    if json_text(part,"mimeType")=="text/plain" && json_text(part,"filename")=="" && json_part(json_part(part,"body"),"data") is .Str {..} {
+        let charset=std.text.lower(param(kn_header(part,"content-type"),"charset")?)
+        if charset!="" && charset!="utf-8" && charset!="utf8" {fail invalid("unsupported knowledge body charset")}
+        let data=json_text(json_part(part,"body"),"data")
+        let bytes:buf<u8>=std.buf.new<u8>()
+        if data.ends_with("=") {
+            let _=std.enc.base64_decode(data,.Url,mut bytes)?
+        } else {let _=std.enc.base64_decode(data,.UrlNoPad,mut bytes)?}
+        let decoded=std.text.from_utf8_slice(bytes.view_of())?
+        if decoded.starts_with("\u{feff}") {return decoded[3..].clone()}
+        return decoded.clone()
+    }
+    let texts=Vec.new<str>()
+    if json_part(part,"parts") is .List {items} {
+        for i in 0..items.len() {
+            let text=kn_plain(items.get(i))?
+            if text!="" {texts.push(move text)}
+        }
+    }
+    std.text.join(texts,"\n")
+}
+
+priv fn kn_stamp(message:std.json.Value) -> str fails {Failure} {
+    kn_stamp_values(json_text(message,"internalDate"),kn_header(json_part(message,"payload"),"date"))?
+}
+
+priv fn kn_message(v:std.json.Value,tid:str,owner_ids:[str],re:ReadPatterns,addr_re:regex.Matcher) -> KNMessage needs {Unicode} fails {Failure,std.Malformed} {
+    if has_field(v,"messageId") || has_field(v,"messageTimestamp") || has_field(v,"sender") || has_field(v,"from") || has_field(v,"to") || has_field(v,"subject") || has_field(v,"preview") {fail invalid("unsupported knowledge message shape")}
+    let id=json_text(v,"id")
+    if id=="" || json_text(v,"threadId")!=tid {fail invalid("invalid thread message")}
+    let at=kn_stamp(v)?
+    let payload=json_part(v,"payload")
+    let labels=Vec.new<str>()
+    if json_part(v,"labelIds") is .List {items} {for i in 0..items.len() {if items.get(i) is .Str {value} {labels.push(value.clone())}}}
+    let sender=kn_first(addr_re,kn_header(payload,"from"))?
+    let reply_to=kn_lower(reply_email(addr_re,kn_header(payload,"reply-to")))?
+    let subject=kn_trim(kn_header(payload,"subject"))
+    let parts=Vec.new<std.json.Value>()
+    kn_parts(payload,mut parts)
+    let files=Vec.new<str>()
+    let calendar=kn_calendar(subject)
+    let has_html=false
+    let calendar_method=pattern("\\bmethod=\\s*\"?(?:request|reply|cancel|publish|counter|declinecounter|refresh|add)\\b")?
+    for part in parts {
+        let filename=json_text(part,"filename")
+        if filename!="" {files.push(filename.clone())}
+        let ctype=std.text.lower(std.text.join([json_text(part,"mimeType")," ",kn_header(part,"content-type")],""))
+        if ctype.contains("text/calendar") && (regex.find(calendar_method,ctype) is .Some(_)) {calendar=true}
+        if json_text(part,"mimeType")=="text/html" && filename=="" && json_part(json_part(part,"body"),"data") is .Str {..} {has_html=true}
+    }
+    let body=kn_plain(payload)?
+    if kn_trim(body)=="" && json_text(v,"messageText")!="" {body=json_text(v,"messageText")}
+    if kn_trim(body)=="" && has_html {fail invalid("unsupported knowledge HTML body")}
+    if kn_trim(body)=="" && json_text(v,"snippet")!="" {body=json_text(v,"snippet")}
+    let (content,removed)=kn_quotes(body)
+    let precedence=std.text.lower(kn_header(payload,"precedence"))
+    let owner=included(owner_ids,id)
+    KNMessage {id,at,labels:labels.clone(),from:sender.clone(),to:kn_recipients(addr_re,kn_header(payload,"to"))?,cc:kn_recipients(addr_re,kn_header(payload,"cc"))?,subject,
+      owner,calendar,
+      list:kn_header(payload,"list-id")!="" || kn_header(payload,"list-unsubscribe")!="" || precedence=="bulk" || precedence=="list" || precedence=="junk",
+      automated:is_bot(re.bot,sender.email) || is_bot(re.bot,reply_to),content,removed,
+      rfc:kn_header(payload,"message-id"),reply:kn_header(payload,"in-reply-to"),attachments:move files}
+}
+
+priv fn knowledge_normalize(thread:std.json.Value,address:str,owner_ids:[str]) -> KnowledgeNormalized needs {Unicode} fails {Failure,std.Malformed} {
+    let tid=json_text(thread,"id")
+    if tid.len()<6 || tid.len()>32 {fail invalid("invalid thread id")}
+    for i in 0..tid.len() {if !hex_digit(tid.byte(i)) {fail invalid("invalid thread id")}}
+    let account=kn_lower(kn_trim(address))?
+    if !account.contains("@") {fail invalid("invalid account address")}
+    let .List {items}=json_part(thread,"messages") else {fail invalid("thread has no messages")}
+    let re=read_patterns()?
+    let addr_re=kn_address_pattern()?
+    let parsed=Vec.new<KNMessage>()
+    let seen=Vec.new<str>()
+    for i in 0..items.len() {
+        let msg=kn_message(items.get(i),tid,owner_ids,re,addr_re)?
+        if included(seen,msg.id) {fail invalid("duplicate thread message")}
+        seen.push(msg.id.clone())
+        if !included(msg.labels,"DRAFT") {parsed.push(move msg)}
+    }
+    knowledge_normalized(tid,json_text(thread,"historyId"),account,parsed)?
+}

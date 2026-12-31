@@ -1,0 +1,86 @@
+namespace mailcrawl
+
+struct ReviewScope {
+    all:bool=false,origins:str="[]",rule:str="",state:str="",label:str="",since:str="",limit:u64=0,closures:bool=false
+}
+
+fn review_scope(a:Args) -> ReviewScope fails {Failure} {
+    let scope=ReviewScope {all:has(a,"all"),closures:boolean_setting(section(a.settings,"review")?,"llm_review",false)?}
+    if has(a,"origin") {
+        let origins=Vec.new<str>()
+        for key in get(a,"origin").split(",") {
+            let item=trim_spaces(key)
+            if item!="" {origins.push(review_choice("origin",item,REVIEW_SOURCES)?)}
+        }
+        if origins.is_empty() {fail invalid("origin is not in the fixed list")}
+        scope.origins=std.json.encode(origins)
+    }
+    if has(a,"rule") {
+        scope.rule=trim_spaces(get(a,"rule"))
+        if scope.rule=="" {fail invalid("rule is required")}
+    }
+    if has(a,"label") {
+        scope.label=trim_spaces(get(a,"label"))
+        if scope.label=="" {fail invalid("label is required")}
+    }
+    if has(a,"state") {scope.state=review_choice("state",get(a,"state"),REVIEW_STATES)?}
+    if has(a,"since") {
+        let stamp=std.num.parse_i64(get(a,"since")) ?? -1
+        if stamp<0 {fail invalid("since needs a time")}
+        scope.since=std.text.show(stamp)
+    }
+    if has(a,"limit") {
+        scope.limit=std.num.parse_u64(get(a,"limit")) ?? 0
+        if scope.limit==0 {fail invalid("limit needs a positive count")}
+    }
+    move scope
+}
+
+struct ReviewEntry {
+    pk:str,tid:str,current:Decision,
+    state:std.json.Value,rule:std.json.Value,lane:std.json.Value,
+    previous_rule:std.json.Value,previous_state:str,
+    images:std.json.Value,answers:std.json.Value,marked:bool
+}
+
+fn queue_page(mut db:Connection,scope:ReviewScope,after:str,limit:u64) -> Vec<ReviewEntry> needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed} {
+    let statement=std.text.join([
+        "WITH selected AS MATERIALIZED (SELECT t.thread_pk,t.derived_expires_at_ms,",decision_columns()," AS doc,",
+        " d.decision_id,coalesce(instr(d.evidence,'\"time_closure\":')>0,0) AS marked",
+        " FROM threads t LEFT JOIN decisions d ON d.thread_pk=t.thread_pk AND d.superseded_by IS NULL",
+        " WHERE t.thread_pk>cast(?1 AS INTEGER) AND ((",
+        " (?2='1' OR d.next_state='needs_review' OR (d.decision_id IS NULL AND t.image_only=0))",
+        " AND (?3='[]' OR d.origin IN (SELECT value FROM json_each(?3)))",
+        " AND (?4='' OR d.rule_id=?4) AND (?5='' OR d.next_state=?5)",
+        " AND (?6='' OR EXISTS(SELECT 1 FROM messages m WHERE m.thread_pk=t.thread_pk AND m.internal_date>=cast(?6 AS INTEGER)))",
+        " AND (?7='' OR EXISTS(SELECT 1 FROM messages m JOIN message_labels ml USING(msg_pk) JOIN labels l ON l.account_id=ml.account_id AND l.gmail_label_id=ml.gmail_label_id",
+        " WHERE m.thread_pk=t.thread_pk AND l.gmail_label_id NOT LIKE 'pseudo:%' AND (l.name=?7 OR l.name LIKE ?8 ESCAPE '\\'))))",
+        " OR (",review_closure_filter(),")) ORDER BY t.thread_pk LIMIT cast(?9 AS INTEGER))",
+        " SELECT json_object('current',json(s.doc),'marked',s.marked,",
+        " 'previous',json((SELECT json_object('state',p.next_state,'rule',p.rule_id) FROM decisions p WHERE p.superseded_by=s.decision_id AND p.thread_pk=s.thread_pk LIMIT 1)),",
+        " 'images',json((SELECT json_group_array(coalesce(nullif(a.stored_path,''),'att:'||a.att_pk) ORDER BY a.att_pk)",
+        " FROM messages m JOIN attachments a USING(msg_pk) WHERE m.thread_pk=s.thread_pk",
+        " AND lower(trim(CASE WHEN instr(a.mime_type,';')>0 THEN substr(a.mime_type,1,instr(a.mime_type,';')-1) ELSE a.mime_type END))",
+        " IN ('image/png','image/jpeg','image/jpg','image/gif','image/webp','image/tiff') AND NOT (coalesce(a.is_inline,0)=1 AND coalesce(a.size_bytes,0)<20480))),",
+        " 'answers',json((SELECT json_group_array(json_object('question_id',j.question_id,'kind',j.kind,'answer',json(j.answer_json)) ORDER BY j.question_id)",
+        " FROM jev_answers j WHERE j.thread_pk=s.thread_pk AND (s.derived_expires_at_ms IS NULL OR s.derived_expires_at_ms>cast(unixepoch('subsec')*1000 AS INTEGER)))))",
+        " FROM selected s ORDER BY s.thread_pk"
+    ],"")
+    let rows=query(mut db,statement,[after.clone(),if scope.all {"1"} else {"0"},scope.origins.clone(),scope.rule.clone(),scope.state.clone(),scope.since.clone(),scope.label.clone(),append_suffix(like_escape(scope.label),"/%"),dec(limit)])?
+    let items=Vec.new<ReviewEntry>()
+    for raw in rows {
+        let v=json_value(raw)?
+        let d=json_part(v,"current")
+        let p=json_part(v,"previous")
+        let current=read_decision(d)
+        let marked=json_integer(v,"marked",0)!=0
+        let state=if !scope.closures && marked && current.lane=="paper_trail" && contains_word("reference resolved",current.next_state) && !handled_review(current) {jtext("needs_review")} else {json_part(d,"next_state")}
+        let previous=if p.is_object() {json_text(p,"state")} else {current.next_state.clone()}
+        let old=if p.is_object() {json_part(p,"rule")} else {json_part(d,"rule_id")}
+        items.push(ReviewEntry {pk:json_text(d,"pk"),tid:json_text(d,"tid"),current:move current,state:move state,rule:json_part(d,"rule_id"),lane:json_part(d,"lane"),previous_rule:move old,previous_state:previous,images:json_part(v,"images"),answers:json_part(v,"answers"),marked})
+    }
+    move items
+}
+fn review_closure_filter() -> str {
+    "instr(d.evidence, '\"time_closure\":') > 0 AND NOT ( d.origin = 'model' AND coalesce(d.rule_id, '') = 'harness' AND ( EXISTS ( SELECT 1 FROM json_each(CASE WHEN json_valid(d.evidence) THEN d.evidence ELSE '[]' END) WHERE json_valid(d.evidence) AND type = 'object' AND json_extract(CASE WHEN type='object' THEN value ELSE '{}' END, '$$.type') = 'revive' AND json_extract(CASE WHEN type='object' THEN value ELSE '{}' END, '$$.kind') IN ('forgotten', 'opportunity') ) OR ( json_valid(d.evidence) AND json_type(CASE WHEN json_valid(d.evidence) THEN d.evidence ELSE 'null' END) = 'array' AND json_array_length(CASE WHEN json_valid(d.evidence) THEN d.evidence ELSE '[]' END) > 0 AND NOT EXISTS ( SELECT 1 FROM json_each(CASE WHEN json_valid(d.evidence) THEN d.evidence ELSE '[]' END) WHERE json_valid(d.evidence) AND (type != 'object' OR json_type(CASE WHEN type='object' THEN value ELSE '{}' END, '$$.time_closure') IS NOT 'object' OR json_type(CASE WHEN type='object' THEN value ELSE '{}' END, '$$.time_reason') IS NOT NULL OR json_extract(CASE WHEN type='object' THEN value ELSE '{}' END, '$$.type') = 'revive') )))) AND ((d.next_state IN ('reference', 'resolved') AND d.lane = 'paper_trail') OR d.next_state = 'needs_review')"
+}

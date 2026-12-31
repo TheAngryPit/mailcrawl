@@ -1,0 +1,49 @@
+namespace mailcrawl
+
+fn inference_settings(a:Args) -> toml.Value fails {Failure} {
+    let v=section(a.settings,"inference")?
+    let _=positive_setting(v,"batch_size",1)?
+    let _=positive_setting(v,"max_tokens",1)?
+    if v.get("device") is .Some(_) && !contains_word("auto cpu cuda mps",v.get_str("device") ?? "") {
+        fail invalid("device is auto, mps, cuda, or cpu")
+    }
+    let _=boolean_setting(section(v,"jev")?,"allow_remote",false)?
+    let .Table {entries}=v else {fail invalid("inference config is not a table")}
+    for entry in entries {
+        let key=entry.key
+        if key=="embedder" {
+            let name=v.get_str(key) ?? ""
+            if name.trim()=="" {fail invalid("embedder is not a name")}
+            if name.contains("\"") || name.contains("\n") {fail invalid("embedder contains a character the config file cannot store")}
+        } else if !contains_word("batch_size max_tokens llm device jev",key) {
+            if v.get_bool(key) is .None {fail invalid("inference flags are booleans")}
+            if !contains_word("embeddings search-embedding jev-battery decision-comparison ocr-pilot search-reranker low-confidence-llm",key) {
+                fail invalid(key)
+            }
+        }
+    }
+    move v
+}
+
+fn jev_lab() -> Option<JevHttp> needs {std.sys.Env} {
+    let port=std.num.parse_u64(std.sys.Env.var_non_empty("MAILCRAWL_SYNTHETIC_JEV_PORT") ?? "") ?? 0
+    if port<1025 || port>65535 {return .None}
+    .Some(JevHttp {port:port,token:"synthetic-test-token"})
+}
+
+fn search_command(mut db:Connection,a:Args,models:ModelPaths) -> str
+    needs {std.sys.Fs,std.os.Libc,SQLite,VecExtension,std.Unsafe,http.Client,std.sys.Clock,std.sys.Env,std.sys.Process}
+    fails {SqlError,std.sys.IoError,std.Malformed,Failure} {
+    let cfg=inference_settings(a)?
+    let rerank=cfg.get_bool("search-reranker") ?? false
+    let client=flag(a,"jev-client","fake")
+    if rerank && client!="http" && client!="fake" {fail invalid(append_suffix("unknown jev client ",client))}
+    if rerank && client=="http" {
+        if !(section(cfg,"jev")?.get_bool("allow_remote") ?? false) {fail invalid("Jev HTTP requires explicit allow_remote")}
+        if jev_lab() is .None {fail invalid("Jev HTTP needs a synthetic loopback fixture")}
+    }
+    let result=semantic_search(mut db,a,models)?
+    if !rerank {return move result}
+    if client=="fake" {return jev_rerank_fake(mut db,result)?}
+    jev_rerank_http(mut db,result,jev_lab() ?? fail invalid("Jev HTTP needs a synthetic loopback fixture"))?
+}

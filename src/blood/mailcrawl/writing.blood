@@ -1,0 +1,206 @@
+namespace mailcrawl
+
+@derive(std.Json)
+struct Origin {
+    source:str="mbox",path:str="",form:str="mime",history:str="",snippet:str="",json:str="",size_known:bool=true,
+    receipt:Receipt,ids:Vec<str>=[]
+}
+
+@derive(std.Json)
+struct Rejection {offset:u64,reason:str}
+@derive(std.Json)
+struct Correction {gmail_message_id:str,kept_raw_sha256:str,seen_raw_sha256:str}
+@derive(std.Json)
+struct Counts {
+    conflicts:Vec<str>=[],n_completed:u64=0,n_dup:u64=0,n_error:u64=0,n_new:u64=0,n_reconciled:u64=0,n_refused:u64=0,n_seen:u64=0,
+    reconciled:Vec<Correction>=[],refused:Vec<Rejection>=[],source:str="mbox"
+}
+
+struct Intake {
+    counts:Counts=Counts {},aliases:OwnerAliases=OwnerAliases {},address:regex.Matcher,
+    labels:LabelSet,seed:Vec<Label>=[],now:u64=0,stale:Vec<str>=[],max_images:u64=268435456,images:u64=0,
+}
+
+fn empty_intake() -> Intake fails {std.Malformed} {
+    Intake {address:read_patterns()?.address.clone(),labels:label_set()}
+}
+
+fn refuse(mut counts:Counts,offset:u64,reason:str) {
+    counts.n_seen=counts.n_seen+1
+    counts.n_refused=counts.n_refused+1
+    counts.refused.push(Rejection {offset,reason:reason.clone()})
+}
+
+fn bool_param(value:bool) -> str {if value {"1"} else {"0"}}
+
+fn ensure_sender(mut db:Connection,addr:Address) -> str needs {SQLite,std.Unsafe} fails {SqlError} {
+    if addr.email=="" {return ""}
+    sql(mut db,"INSERT INTO senders(account_id,address_norm,domain,display_name) VALUES(1,?1,substr(?1,instr(?1,'@')+1),NULLIF(?2,'')) ON CONFLICT(account_id,address_norm) DO UPDATE SET display_name=coalesce(nullif(display_name,''),excluded.display_name) RETURNING sender_id",[addr.email.clone(),addr.name.clone()])?
+}
+
+fn ensure_thread(mut db:Connection,id:str) -> str needs {SQLite,std.Unsafe} fails {SqlError} {
+    let tid=sql(mut db,"INSERT INTO threads(account_id,gmail_thread_id) VALUES(1,?) ON CONFLICT(account_id,gmail_thread_id) DO NOTHING RETURNING thread_pk",[id.clone()])?
+    if tid!="" {return tid.clone()}
+    sql(mut db,"SELECT thread_pk FROM threads WHERE account_id=1 AND gmail_thread_id=?",[id.clone()])?
+}
+
+fn replace_labels(mut db:Connection,pk:str,origin:Origin,fresh:bool) needs {SQLite,std.Unsafe} fails {SqlError} {
+    let mbox=origin.source=="mbox"
+    if !fresh {exec(mut db,"DELETE FROM message_labels WHERE msg_pk=? AND (?='1' OR gmail_label_id NOT LIKE 'pseudo:%')",[pk.clone(),bool_param(mbox)])?}
+    for id in origin.ids {
+        if mbox || !id.starts_with("pseudo:") {
+            exec(mut db,"INSERT INTO message_labels(msg_pk,account_id,gmail_label_id,observed_at) VALUES(?,1,?,?)",[pk.clone(),id.clone(),origin.receipt.stamp.clone()])?
+        }
+    }
+}
+
+fn remove_search(mut db:Connection,predicate:str,values:[str]) needs {SQLite,std.Unsafe} fails {SqlError} {
+    for name in ["msg_fts","msg_trigram"] {
+        let q=std.text.join(["INSERT INTO ",name.clone(),"(",name.clone(),",rowid,subject,body_text,from_hdr,attachment_text) SELECT 'delete',msg_pk,coalesce(subject,''),coalesce(body_text,''),coalesce(from_hdr,''),coalesce((SELECT group_concat(extracted_text,char(10) ORDER BY att_pk) FROM attachments WHERE msg_pk=m.msg_pk AND extracted_text!=''),'') FROM messages m WHERE ",predicate.clone()],"")
+        exec(mut db,q,values)?
+    }
+}
+
+fn drop_search(mut db:Connection,pk:str) needs {SQLite,std.Unsafe} fails {SqlError} {
+    remove_search(mut db,"msg_pk=?",[pk.clone()])?
+}
+
+fn write_search(mut db:Connection,pk:str,subject:str,body:str,sender:str,extracted:str) needs {SQLite,std.Unsafe} fails {SqlError} {
+    for name in ["msg_fts","msg_trigram"] {
+        exec(mut db,std.text.join(["INSERT INTO ",name.clone(),"(rowid,subject,body_text,from_hdr,attachment_text) VALUES(?,?,?,?,?)"],""),[pk.clone(),subject.clone(),body.clone(),sender.clone(),extracted.clone()])?
+    }
+}
+fn full_message(mut db:Connection,mut store:Store,m:Mail,where:Origin,payload:[u8],tid:str,sid:str,origin:str,previous:str) needs {SQLite,std.Unsafe,Publish,std.sys.Fs,std.os.Libc} fails {SqlError,std.sys.IoError,std.Malformed} {
+    let e=m.envelope
+    let clean=body_clean(m.body)
+    let fresh=previous==""
+    if !fresh {
+        drop_search(mut db,previous)?
+        exec(mut db,"DELETE FROM attachments WHERE msg_pk=?",[previous.clone()])?
+        exec(mut db,"DELETE FROM headers WHERE msg_pk=?",[previous.clone()])?
+    }
+    let prov=provenance(db.account,m.mid,m.raw,"0.2.3")
+    let door=if where.source=="agent-fetch" {"agent-fetch"} else {"owner-export"}
+    let values=[
+        m.mid.clone(),tid.clone(),where.history.clone(),where.receipt.stamp.clone(),e.message_id.clone(),e.parent.clone(),e.refs.clone(),
+        sid.clone(),e.sender.clone(),e.recipient.clone(),e.cc.clone(),e.bcc.clone(),e.reply.clone(),m.subject.clone(),where.snippet.clone(),
+        bool_param(m.has_body),m.body.clone(),clean.clone(),if where.size_known {dec(m.size)} else {""},origin.clone(),bool_param(where.receipt.trusted),
+        where.path.clone(),m.raw.clone(),where.json.clone(),e.auth.clone(),prov.clone(),door.clone(),where.form.clone()
+    ]
+    let pk=sql(mut db,full_insert_sql(),values)?
+    require(pk!="" && (fresh || previous==pk))?
+    for h in e.headers {exec(mut db,"INSERT INTO headers(msg_pk,name,value) VALUES(?,?,?)",[pk.clone(),h.name.clone(),h.value.clone()])?}
+    replace_labels(mut db,pk,where,fresh)?
+    let export=store.export
+    let extracted=files(mut db,mut store,m,pk,payload,export)?
+    write_search(mut db,pk,m.subject,clean,e.sender,extracted)?
+}
+
+fn full_insert_sql() -> str {
+    std.text.join([
+        "INSERT INTO messages(account_id,gmail_message_id,thread_pk,gmail_history_id,internal_date,rfc822_message_id,in_reply_to,references_hdr,sender_id,",
+        "from_hdr,to_hdr,cc_hdr,bcc_hdr,reply_to_hdr,subject,snippet,body_text_raw,body_text,text_rule,size_bytes,is_from_me,from_me_origin,date_trusted,",
+        "raw_path,raw_sha256,raw_json,auth_results,provenance_hash,imported_at,door,raw_form) VALUES(1,?1,?2,nullif(?3,''),?4,nullif(?5,''),nullif(?6,''),nullif(?7,''),nullif(?8,''),",
+        "nullif(?9,''),nullif(?10,''),nullif(?11,''),nullif(?12,''),nullif(?13,''),nullif(?14,''),nullif(?15,''),iif(?16='1',?17,NULL),iif(?16='1',?18,NULL),1,nullif(?19,''),",
+        "?20!='',nullif(?20,''),?21,nullif(?22,''),?23,nullif(?24,''),nullif(?25,''),?26,unixepoch(),?27,?28) ON CONFLICT(account_id,gmail_message_id) DO UPDATE SET ",
+        "thread_pk=excluded.thread_pk,gmail_history_id=coalesce(excluded.gmail_history_id,gmail_history_id),internal_date=excluded.internal_date,rfc822_message_id=excluded.rfc822_message_id,",
+        "in_reply_to=excluded.in_reply_to,references_hdr=excluded.references_hdr,sender_id=excluded.sender_id,from_hdr=excluded.from_hdr,to_hdr=excluded.to_hdr,cc_hdr=excluded.cc_hdr,",
+        "bcc_hdr=excluded.bcc_hdr,reply_to_hdr=excluded.reply_to_hdr,subject=excluded.subject,snippet=coalesce(excluded.snippet,snippet),body_text_raw=excluded.body_text_raw,",
+        "body_text=excluded.body_text,text_rule=excluded.text_rule,size_bytes=coalesce(excluded.size_bytes,size_bytes),is_from_me=excluded.is_from_me,from_me_origin=excluded.from_me_origin,",
+        "date_trusted=excluded.date_trusted,raw_path=excluded.raw_path,raw_sha256=excluded.raw_sha256,raw_json=excluded.raw_json,auth_results=excluded.auth_results,",
+        "provenance_hash=excluded.provenance_hash,door=excluded.door,raw_form=excluded.raw_form RETURNING msg_pk"
+    ],"")
+}
+fn admit_images(mut intake:Intake,m:Mail) -> bool {
+    let n:u64=0
+    for f in m.files {
+        if f.no_bytes {continue}
+        if (slot(f.mime)=="ocr" || f.mime=="image/jpg") && (!f.inline || f.size>=20480) {
+            if f.size>8388608 {return false}
+            n=n+f.size
+        }
+    }
+    if intake.images+n>intake.max_images {return false}
+    intake.images=intake.images+n
+    true
+}
+
+fn existing_message(mut db:Connection,id:str) -> str needs {SQLite,std.Unsafe} fails {SqlError} {
+    sql(mut db,"SELECT json_object('pk',cast(m.msg_pk as text),'hash',m.raw_sha256,'path',m.raw_path,'form',m.raw_form,'door',m.door,'thread',t.gmail_thread_id,'rule',m.text_rule) FROM messages m JOIN threads t USING(thread_pk) WHERE m.account_id=1 AND m.gmail_message_id=?",[id.clone()])?
+}
+
+fn write_mail(mut db:Connection,mut store:Store,mut intake:Intake,m:Mail,record:Origin,payload:[u8]) needs {std.sys.Process,SQLite,std.Unsafe,Publish,std.sys.Fs,std.os.Libc,Unicode} fails {SqlError,std.sys.IoError,std.Malformed} {
+    require(m.mid!="" && m.tid!="" && m.raw.len()==64 && record.source==intake.counts.source)?
+    for id in record.ids {
+        if !intake.labels.known.contains_str(id) && !id.starts_with("pseudo:") {
+            upsert_label(mut db,mut intake.labels,Label {id:id.clone(),name:id.clone(),kind:infer_kind(id)})?
+        }
+    }
+    if !admit_images(mut intake,m) {refuse(mut intake.counts,0,"image_limit");return}
+    let e=m.envelope
+    let addr=if simple_address(e.sender) {Address {email:lower(e.sender)}} else {first_address(intake.address,e.sender)}
+    let tid=ensure_thread(mut db,m.tid)?
+    let sid=ensure_sender(mut db,addr)?
+    let flag=owner_flag(intake.aliases,included(record.ids,"SENT"),e.sender,e.auth)?
+    let row=existing_message(mut db,m.mid)?
+    intake.counts.n_seen=intake.counts.n_seen+1
+    if row=="" {
+        full_message(mut db,mut store,m,record,payload,tid,sid,flag.origin,"")?
+        intake.counts.n_new=intake.counts.n_new+1
+        return
+    }
+    let item=json_value(row)?
+    let pk=json_text(item,"pk")
+    let kept=json_text(item,"hash")
+    let oldpath=json_text(item,"path")
+    let fetched=json_text(item,"door")=="agent-fetch"
+    let partial=json_text(item,"form")=="record"
+    let owner=record.source!="agent-fetch"
+    let held=oldpath.starts_with(join_path(store.home,append_suffix(db.account,".raw/")))
+    let changed=kept!=m.raw
+    if owner && record.form=="mime" && (partial || (fetched || held) && changed) {
+        full_message(mut db,mut store,m,record,payload,tid,sid,flag.origin,pk)?
+        if held && oldpath!=record.path {intake.stale.push(oldpath.clone())}
+        intake.counts.n_completed=intake.counts.n_completed+1
+        return
+    }
+    if !owner && record.path!="" && record.path!=oldpath {intake.stale.push(record.path.clone())}
+    if owner && held && record.form=="mime" && record.path!="" && oldpath!=record.path {
+        exec(mut db,"UPDATE messages SET raw_path=? WHERE msg_pk=?",[record.path.clone(),pk.clone()])?
+        intake.stale.push(oldpath.clone())
+    }
+    if record.form=="record" {
+        if partial {exec(mut db,"UPDATE messages SET raw_json=nullif(?,''),raw_sha256=?,gmail_history_id=coalesce(nullif(?,''),gmail_history_id) WHERE msg_pk=?",[record.json.clone(),m.raw.clone(),record.history.clone(),pk.clone()])?}
+        replace_labels(mut db,pk,record,false)?
+        intake.counts.n_dup=intake.counts.n_dup+1
+        return
+    }
+let from_mbox=oldpath.starts_with("mbox:")
+    let is_mbox=record.source=="mbox"
+    if is_mbox && !from_mbox {
+        if fetched {exec(mut db,"UPDATE messages SET door='owner-export' WHERE msg_pk=?",[pk.clone()])?}
+        intake.counts.n_dup=intake.counts.n_dup+1
+        return
+    }
+    if !changed {
+        intake.counts.n_dup=intake.counts.n_dup+1
+        if json_integer(item,"rule",0)!=1 {
+            drop_search(mut db,pk)?
+            let clean=body_clean(m.body)
+            exec(mut db,"UPDATE messages SET body_text_raw=iif(?1='1',?2,NULL),body_text=iif(?1='1',?3,NULL),text_rule=1 WHERE msg_pk=?4",[bool_param(m.has_body),m.body.clone(),clean.clone(),pk.clone()])?
+            let extracted=sql(mut db,"SELECT coalesce(group_concat(extracted_text,char(10) ORDER BY att_pk),'') FROM attachments WHERE msg_pk=? AND extracted_text!=''",[pk.clone()])?
+            write_search(mut db,pk,m.subject,clean,e.sender,extracted)?
+        }
+    } else if from_mbox && !is_mbox || !owner && !fetched {
+        intake.counts.n_reconciled=intake.counts.n_reconciled+1
+        intake.counts.reconciled.push(Correction {gmail_message_id:m.mid.clone(),kept_raw_sha256:kept.clone(),seen_raw_sha256:m.raw.clone()})
+    } else {
+        intake.counts.n_error=intake.counts.n_error+1
+        intake.counts.conflicts.push(m.mid.clone())
+        return
+    }
+    let oldthread=json_text(item,"thread")
+    let change=oldthread!=m.tid && oldthread.starts_with("mbox:") && !m.tid.starts_with("mbox:")
+    exec(mut db,"UPDATE messages SET is_from_me=?1!='',from_me_origin=nullif(?1,''),internal_date=?2,date_trusted=?3,raw_path=iif(?4='1',?5,raw_path),door=iif(?6='1','owner-export',door),thread_pk=iif(?7='1',?8,thread_pk) WHERE msg_pk=?9",[flag.origin.clone(),record.receipt.stamp.clone(),bool_param(record.receipt.trusted),bool_param(is_mbox),record.path.clone(),bool_param(owner && fetched),bool_param(change),tid.clone(),pk.clone()])?
+    replace_labels(mut db,pk,record,false)?
+}

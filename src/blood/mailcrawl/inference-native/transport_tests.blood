@@ -1,0 +1,72 @@
+namespace inference
+fn dead_client() -> Client needs {std.sys.Process} fails {std.sys.IoError} {
+ let cmd=std.sys.command("/usr/bin/false")
+ std.sys.timeout(mut cmd,1000000000)
+ let opt=std.sys.SpawnOptions.piped()
+ opt.stderr=.Null
+ Client {child:std.sys.spawn_io(cmd,opt)?,failed:false}
+}
+fn crashed_child() -> u64 needs {std.sys.Process} fails {std.sys.IoError,std.Malformed} {
+ let c=dead_client()?
+ defer Client.abort(move c)
+ let pid=c.child.pid().to_u64()
+ let failed=try {let _=c.request(0,"hello")?;false} catch {std.sys.IoError {..} => true, std.Malformed {..} => true}
+ require(failed && c.failed)?
+ let refused=try {let _=c.request(0,"hello")?;false} catch {std.Malformed {..} => true, std.sys.IoError {..} => false}
+ require(refused)?
+ pid
+}
+test "crashed child is rejected and reaped" {
+ provide {std.sys.Host} {
+  let pid=crashed_child()?
+  let errno=try {std.sys.Process.kill(pid,0)?;0} catch {std.os.Errno {code} => code}
+  assert errno==std.os.ESRCH
+ }
+}
+test "parent rejects empty and oversized requests without starting inference" {
+ provide {std.sys.Host} {
+  let c=dead_client()?
+  defer Client.abort(move c)
+  let empty=try {let _=c.request(0,[])?;false} catch {std.Malformed {..} => true, std.sys.IoError {..} => false}
+  assert empty && !c.failed
+  let huge=Vec.zeroed_u8(MAX_IMAGE+1)
+  let refused=try {let _=c.request(1,huge.view_of())?;false} catch {std.Malformed {..} => true, std.sys.IoError {..} => false}
+  assert refused && !c.failed
+ }
+}
+fn stalled_child() -> u64 needs {std.sys.Process} fails {std.sys.IoError,std.Malformed} {
+ let cmd=std.sys.command("/bin/sleep")
+ std.sys.arg(mut cmd,"5")
+ std.sys.timeout(mut cmd,200000000)
+ let opt=std.sys.SpawnOptions.piped()
+ opt.stderr=.Null
+ let c=Client {child:std.sys.spawn_io(cmd,opt)?,failed:false}
+ defer Client.abort(move c)
+ let pid=c.child.pid().to_u64()
+ let timeout=try {let _=c.request(0,"hello")?;false} catch {std.sys.IoError {kind,..} => kind==.TimedOut, std.Malformed {..} => false}
+ require(timeout && c.failed)?
+ pid
+}
+test "stalled child times out and is reaped" {
+ provide {std.sys.Host} {
+  let pid=stalled_child()?
+  let errno=try {std.sys.Process.kill(pid,0)?;0} catch {std.os.Errno {code} => code}
+  assert errno==std.os.ESRCH
+ }
+}
+
+test "an undecodable frame can be skipped only for an image with an exact response" {
+ provide {Image,std.Unsafe} {
+  let bytes=std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAgElEQVQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJU0qa0AAAAASUVORK5CYII=",.Standard)?
+  let info=inspect_image(bytes)?
+  assert info.width==64 && info.height==64
+  let invalid=try {let _=decode_image(bytes)?;false} catch {std.Malformed {..}=>true}
+  assert invalid
+  assert skipped_image(1,[2u8,0,0,0,0])
+  assert !skipped_image(0,[2u8,0,0,0,0])
+  assert !skipped_image(1,[1u8,0,0,0,0])
+  assert !skipped_image(1,[2u8,0,0,0,1])
+  assert !skipped_image(1,[2u8,0,0,0,0,0])
+  assert !skipped_image(1,[2u8,0])
+ }
+}

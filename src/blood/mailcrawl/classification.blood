@@ -1,0 +1,168 @@
+namespace mailcrawl
+
+fn named_note(kind:str,name:str) -> std.json.Value {
+    let v=std.json.object()
+    v.push("type",jtext(kind))
+    v.push("name",jtext(name))
+    v.finish()
+}
+
+priv fn outcome(state:str,id:str,lane:str) -> Decision {
+    Decision {next_state:state.clone(),rule_id:id.clone(),source_detail:id.clone(),lane:lane.clone(),
+        evidence:[named_note("rule",id)]}
+}
+
+priv fn labelled(f:RuleFacts,cfg:RuleConfig,role:str,state:str,id:str,lane:str) -> Decision {
+    let d=outcome(state,id,lane)
+    let key=cfg.keys.get_str(role) ?? ""
+    let evidence=Vec.new<std.json.Value>()
+    for label in f.labels {
+        let keep=if role=="star" {label.id=="STARRED"}
+            else if role=="bin" {label.id=="SPAM" || label.id=="TRASH"}
+            else {key!="" && label.key==key}
+        if keep {
+            let item=std.json.object()
+            item.push("type",jtext("label"))
+            item.push("id",jtext(label.id))
+            item.push("name",jtext(label.name))
+            evidence.push(item.finish())
+        }
+    }
+    evidence.push(named_note("rule",id))
+    d.evidence=move evidence
+    move d
+}
+
+fn next_rule(current:Decision,f:RuleFacts,now:i64,cfg:RuleConfig) -> Option<Decision> {
+    if current.next_state=="waiting" {
+        if !f.mine && (f.last_at ?? current.created_at)>current.created_at {
+            let d=outcome("reply","t-reply","imbox")
+            d.priority=f.priority
+            return .Some(move d)
+        }
+        if current.review_date is .Some(at) && now>=at {return .Some(outcome("needs_review","t-overdue","imbox"))}
+    }
+    if current.next_state=="read_later" && current.created_at<=now-cfg.expiry {
+        if f.protected {
+            let d=outcome("needs_review","t-expiry","imbox")
+            d.evidence.push(named_note("guard","protected"))
+            return .Some(move d)
+        }
+        return .Some(outcome("noise","t-expiry","feed"))
+    }
+    .None
+}
+
+priv fn waiting(cfg:RuleConfig,now:i64) -> Decision {
+    let d=outcome("waiting","6","imbox")
+    d.review_date=.Some(now+cfg.review)
+    move d
+}
+
+priv fn test_template(cfg:RuleConfig,f:RuleFacts) -> bool {
+    if !f.mine || f.body.len()<40 {return false}
+    let text=f.body.trim()
+    if scalars(text)<40 {return false}
+    let pos:u64=0
+    for i in 0..3 {
+        let cap=cfg.tags.captures_at(text,pos) ?? return false
+        let (start,end)=cap.group(0) ?? return false
+        if i==0 && start!=0 && !f.known_tester {return false}
+        pos=end
+    }
+    true
+}
+
+priv fn asks_question(cfg:RuleConfig,body:str) -> bool needs {Unicode} {
+    if body.contains("?") {
+        for line in std.text.split(body.replace("\r","\n"),"\n") {
+            if line.trim().ends_with("?") {return true}
+        }
+    }
+    matches_phrase(cfg,"question",body)
+}
+
+priv fn short_closing(body:str) -> bool {
+    let text=body.trim()
+    if text=="" || text.len()>320 || scalars(text)>80 {return false}
+    let n=0u64
+    for line in std.text.split(text.replace("\r","\n"),"\n") {
+        if line.trim()!="" {n=n+1}
+        if n>2 {return false}
+    }
+    true
+}
+
+priv fn security_decision(f:RuleFacts,cfg:RuleConfig,now:i64) -> Decision fails {std.Malformed} {
+    let fresh=(f.last_at ?? 0)>now-cfg.unrecognized && !(f.last_at is .None)
+    if !f.known && fresh {return labelled(f,cfg,"account_security","needs_review","4","imbox")}
+    let d=labelled(f,cfg,"account_security","reference","4","paper_trail")
+    if !f.known {d.evidence.push(json_value("{\"time_reason\":[\"unrecognized sender is not recent\"]}")?)}
+    move d
+}
+
+priv fn human_reply(f:RuleFacts) -> Decision {
+    let d=outcome("reply","5","imbox")
+    d.priority=f.priority
+    if f.sender_id is .Some(id) {
+        let who=std.json.object()
+        who.push("type",jtext("sender"))
+        who.push("id",std.json.Value.from_i64(id))
+        d.evidence=[who.finish(),named_note("rule","5")]
+    }
+    move d
+}
+fn classify(f:RuleFacts,cfg:RuleConfig,now:i64) -> Decision needs {Unicode} fails {std.Malformed} {
+    if f.starred {return labelled(f,cfg,"star","needs_review","0","imbox")}
+    if (f.muted || f.denied) && !f.protected {
+        let d=outcome("noise","1","screened_out")
+        if f.muted {d.muted=1}
+        return move d
+    }
+    if f.read_list && has_role(f,cfg,"newsletter") {
+        let d=labelled(f,cfg,"newsletter","read_later","2-read","feed")
+        d.review_date=.Some(now+cfg.expiry)
+        return move d
+    }
+    let structural=!f.human && f.listish && has_role(f,cfg,"automated") &&
+        (has_role(f,cfg,"newsletter") || has_role(f,cfg,"job_alert") || has_role(f,cfg,"notification"))
+    if !f.protected && (structural || f.newsletter || f.promotions && !f.specific) {return outcome("noise","2","feed")}
+    if matches_phrase(cfg,"billing_action",f.text) {return outcome("action","7","imbox")}
+    if !f.protected && test_template(cfg,f) {return outcome("resolved","test-send","screened_out")}
+    let question=f.mine && asks_question(cfg,f.body)
+    let housekeeping=f.to_self || matches_phrase(cfg,"calendar_response",f.body)
+    if !f.drafts && question && !housekeeping {return waiting(cfg,now)}
+    let invoice=has_role(f,cfg,"invoice_receipt")
+    if invoice || has_role(f,cfg,"purchase_delivery") ||
+       (!(f.human && f.count>1 && !f.automated) && matches_phrase(cfg,"receipt_words",f.body)) {
+        return labelled(f,cfg,if invoice {"invoice_receipt"} else {"purchase_delivery"},"reference","3","paper_trail")
+    }
+    let noise=f.listish || f.promotions
+    if f.real_security || included(cfg.security,f.address) ||
+        f.updates && !f.specific && matches_phrase(cfg,"security_wording",f.text) ||
+        !noise && matches_phrase(cfg,"security_notice",f.text) {return security_decision(f,cfg,now)?}
+    if f.bin {return labelled(f,cfg,"bin","resolved","spam-trash","screened_out")}
+    if f.drafts {return outcome("resolved","draft","screened_out")}
+    if housekeeping {return outcome("resolved","housekeeping","screened_out")}
+    if !f.protected && (f.auto_submitted || matches_phrase(cfg,"auto_reply_subject",f.subject)) {return outcome("noise","auto-reply","feed")}
+    if !f.human && !noise && (f.automated || f.machine) && matches_phrase(cfg,"access_request",f.text) {return outcome("action","7","imbox")}
+    if !f.human && (f.transfer || matches_phrase(cfg,"automated_reference",f.text)) || f.updates && !f.specific {
+        return outcome("reference","auto-ref","paper_trail")
+    }
+    let task=matches_phrase(cfg,"task",f.body)
+    let closing=f.mine && !f.protected && !question && !task && !noise && matches_phrase(cfg,"closing",f.body)
+    if f.mine && !f.protected && !question && !task && matches_phrase(cfg,"file_handoff",f.body) {
+        return outcome("resolved","handoff","screened_out")
+    }
+    if closing && short_closing(f.body) {return outcome("resolved","8","imbox")}
+    if f.human && !f.mine {
+        if !f.replied && matches_phrase(cfg,"sales",f.body) {return outcome("screener","screener","imbox")}
+        return human_reply(f)
+    }
+    if f.mine && (question || task) {return waiting(cfg,now)}
+    if !f.mine && !noise && task {return outcome("action","7","imbox")}
+    if closing {return outcome("resolved","8","imbox")}
+    if has_role(f,cfg,"account_security") {return labelled(f,cfg,"account_security","reference","4","paper_trail")}
+    if f.automated && f.updates {return outcome("reference","auto-ref","paper_trail")}
+    outcome("needs_review","else","imbox")
+}

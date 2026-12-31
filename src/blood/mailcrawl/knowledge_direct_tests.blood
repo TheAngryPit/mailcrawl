@@ -1,0 +1,48 @@
+namespace mailcrawl
+
+fn direct_example() -> ReadMail {
+    ReadMail {mid:"abc123",sent:"1767225600000",rfc_date:"Thu, 01 Jan 2026 00:00:00 +0000",iso:"2026-01-01T00:00:00.000Z",history:"7",body:"Hello\n> quoted",rfc:"<one@example.com>",reply:"",sender:"Ada <ada@example.com>",recipient:"other@example.com",cc:"",reply_to:"",subject:"Synthetic",mine:0,current:1,door:"owner-export",files:[],labels:["INBOX"],headers:[]}
+}
+
+fn compare_direct(msg:ReadMail) -> bool needs {Unicode} fails {Failure,std.Malformed} {
+    let re=read_patterns()?
+    let addr=kn_address_pattern()?
+    let input=std.text.join(["{\"id\":\"abcdef\",\"historyId\":\"9\",\"messages\":[",as_gmail("abcdef",msg),"]}"],"")
+    let owners=Vec.new<str>()
+    if msg.mine==1 {owners.push(msg.mid.clone())}
+    let old=knowledge_normalize(json_value(input)?,"ada@example.com",owners)?
+    let direct=kn_read(msg,re,addr)?
+    let new=knowledge_normalized("abcdef","9","ada@example.com",[direct])?
+    old.triage==new.triage && old.messages==new.messages
+}
+
+test "direct normalization matches the serialized reference for complex synthetic messages" {
+    provide {Unicode} {
+        let m=direct_example()
+        assert compare_direct(m)?
+        m.body="\u{feff}Olá\r\nOn Tue wrote:\n\n> ignored\nmessage 🐝"
+        m.sender="\u{a0}\"Owner, Name\" <ADA@example.com>\u{a0}"
+        m.recipient="one@example.com, 二 <two@example.com>"
+        m.cc="Copy <copy@example.com>"
+        m.subject=" Accepted (UTC): item "
+        m.reply_to="no-reply@example.com"
+        m.files=[NamedFile {name:"same.txt",mime:"text/plain"},NamedFile {name:"same.txt",mime:"text/calendar; method=REQUEST"}]
+        m.headers=[NamedHeader {name:"Precedence",value:" bulk "},NamedHeader {name:"List-Id",value:" <list.example.com> "}]
+        m.labels=["CATEGORY_PROMOTIONS","STARRED","INBOX"]
+        assert compare_direct(m)?
+        m.reply_to="Team: No Reply <no-reply@example.com>, support@example.com;"
+        m.sender="Ada (ops <no-reply@example.com>) <ada@example.com>"
+        m.recipient="Bob (observer <ada@example.com>) <bob@example.com>"
+        m.cc="Team: Bob (cc <ada@example.com>) <bob@example.com>;"
+        assert compare_direct(m)?
+        m.mine=1
+        assert compare_direct(m)?
+        m.body=""
+        m.sent="0"
+        m.rfc_date="Thu, 01 Jan 1970 00:00:00 +0000"
+        assert compare_direct(m)?
+        m.sent="-1000"
+        m.rfc_date="Wed, 31 Dec 1969 23:59:59 +0000"
+        assert compare_direct(m)?
+    }
+}

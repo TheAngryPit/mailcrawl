@@ -1,0 +1,112 @@
+namespace mailcrawl
+
+// Match random.Random(integer).shuffle so a saved sample can be reproduced after conversion.
+priv struct Sampler {words:Vec<u32>,index:u64=624}
+
+priv fn sample_rng(seed:i64) -> Sampler {
+    let n=seed.unsigned_abs()
+    let keys=[(n & 4294967295).to_u32(),(n >> 32).to_u32()]
+    let width=if keys[1]==0 {1u64} else {2u64}
+    let state=Vec.filled<u32>(624,0)
+    state[0]=19650218
+    for i in 1..624 {
+        let v=state[i-1]
+        state[i]=(v ^ (v >> 30)).wrapping_mul(1812433253).wrapping_add(i.to_u32())
+    }
+    let i:u64=1
+    for pass in 0..2 {
+        let factor=if pass==0 {1664525u32} else {1566083941u32}
+        for j in 0..(624-pass) {
+            let v=state[i-1]
+            let mix=state[i] ^ (v ^ (v >> 30)).wrapping_mul(factor)
+            let key=j%width
+            state[i]=if pass==0 {mix.wrapping_add(keys[key]).wrapping_add(key.to_u32())} else {mix.wrapping_sub(i.to_u32())}
+            i=i+1
+            if i==624 {state[0]=state[623];i=1}
+        }
+    }
+    state[0]=2147483648
+    Sampler {words:move state}
+}
+
+priv fn sample_word(mut rng:Sampler) -> u32 {
+    if rng.index==624 {
+        for i in 0..624 {
+            let next=(rng.words[i] & 2147483648) | (rng.words[(i+1)%624] & 2147483647)
+            let twist=if (next & 1)!=0 {2567483615u32} else {0u32}
+            rng.words[i]=rng.words[(i+397)%624] ^ (next >> 1) ^ twist
+        }
+        rng.index=0
+    }
+    let y=rng.words[rng.index]
+    rng.index=rng.index+1
+    y=y ^ (y >> 11)
+    y=y ^ ((y << 7) & 2636928640)
+    y=y ^ ((y << 15) & 4022730752)
+    y ^ (y >> 18)
+}
+
+priv fn choose_index(mut rng:Sampler,n:u64) -> u64 {
+    let bits:u64=0
+    let size=n
+    while size>0 {bits=bits+1;size=size >> 1}
+    while true {
+        let x=sample_word(mut rng).to_u64()
+        if bits>32 {x=x | ((sample_word(mut rng).to_u64() >> (64-bits)) << 32)}
+        else {x=x >> (32-bits)}
+        if x<n {return x}
+    }
+    0
+}
+
+priv fn shuffle(mut rng:Sampler,mut items:Vec<u64>) {
+    let n=items.len()
+    while n>1 {
+        let at=choose_index(mut rng,n)
+        let temp=items[n-1]
+        items[n-1]=items[at]
+        items[at]=temp
+        n=n-1
+    }
+}
+
+fn selected_rows(rows:[ExportDecision],sample:u64,seed:i64) -> Vec<u64> {
+    let chosen=Vec.new<u64>()
+    if sample==0 || sample>=rows.len() {
+        for n in 0..rows.len() {chosen.push(n)}
+    } else {
+        let names=Vec.new<str>()
+        for row in rows {add_distinct(mut names,row.rule)}
+        std.sort.sort_by_key(mut names) {key=>key.clone()}
+        let rng=sample_rng(seed)
+        let rest=Vec.new<u64>()
+        for rule in names {
+            let group=Vec.new<u64>()
+            for n in 0..rows.len() {if rows[n].rule==rule {group.push(n)}}
+            shuffle(mut rng,mut group)
+            chosen.push(group[0])
+            for i in 1..group.len() {rest.push(group[i])}
+        }
+        if chosen.len()<sample {
+            shuffle(mut rng,mut rest)
+            let extra=sample-chosen.len()
+            for n in 0..extra {chosen.push(rest[n])}
+        }
+    }
+    std.sort.sort_by_key(mut chosen) {n=>rows[n].tid.clone()}
+    move chosen
+}
+
+test "stratified exports use the reference integer-seeded shuffles" {
+    let a=sample_rng(0)
+    assert sample_word(mut a)==3626764237
+    assert sample_word(mut a)==1654615998
+    assert sample_word(mut a)==3255389356
+    let b=sample_rng(4294967307)
+    let indices=Vec.new<u64>()
+    for i in 0..15 {indices.push(i)}
+    shuffle(mut b,mut indices)
+    assert std.json.encode(indices)=="[0,14,11,7,13,5,6,8,2,3,4,10,12,9,1]"
+    let c=sample_rng(-13)
+    assert sample_word(mut c)==1112433019
+}

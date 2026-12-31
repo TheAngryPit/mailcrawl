@@ -1,0 +1,173 @@
+namespace mailcrawl
+
+const LOCAL_EG2:str="mailcrawl-eg2-mlx8-v1"
+
+fn engine_identity(name:str,models:ModelPaths,tokens:u64,paired:bool) -> str fails {Failure} {
+ if name!="api" {return index_identity(name,tokens,paired)}
+ if models.api_model==LOCAL_EG2 && !engine_token_valid(models.api_token) {fail invalid("MAILCRAWL_ENGINE_TOKEN requires 64 lowercase hex characters")}
+ if models.api_model==LOCAL_EG2 && tokens!=2048 {fail invalid("native API requires max_tokens=2048")}
+ if models.api_model.trim()=="" || models.api_model.len()>128 {fail invalid("set MAILCRAWL_ENGINE_MODEL to a versioned model name")}
+ if models.api_port<1025 || models.api_port>65535 {fail invalid("set MAILCRAWL_ENGINE_PORT to a local port above 1024")}
+ if !crawlkit.embedding.valid_dimension(models.api_dim) || (models.api_model==LOCAL_EG2 && models.api_dim!=768) {fail invalid("invalid engine dimensions")}
+ let space=crawlkit.embedding.LocalSpace {port:models.api_port,model:models.api_model.clone(),dimensions:models.api_dim,max_tokens:tokens,profile:if models.api_model==LOCAL_EG2 {models.profile.clone()} else {"original"}}
+ try {crawlkit.embedding.identity(space)?} catch {_=>fail invalid("invalid embedding space")}
+
+}
+
+fn engine_response(raw:str,model:str,dim:u64) -> Vec<f64> fails {Failure} {
+ engine_row(engine_data(raw,model,1)?,0,dim)?
+}
+
+priv fn engine_data(raw:str,model:str,count:u64) -> std.json.Value fails {Failure} {
+ let doc=try {std.json.Value.parse(raw)?} catch {_=>fail invalid("invalid embedding response")}
+ if json_text(doc,"model")!=model {fail invalid("embedding response model mismatch")}
+ let .List {items}=json_part(doc,"data") else {fail invalid("missing embedding data")}
+ if items.len()!=count {fail invalid("wrong embedding count")}
+ std.json.Value.List {items:move items}
+}
+
+priv fn engine_row(data:std.json.Value,index:u64,dim:u64) -> Vec<f64> fails {Failure} {
+ let .List {items}=data else {fail invalid("missing embedding data")}
+ if index>=items.len() || (json_part(items.get(index),"index").as_u64() ?? std.u64.MAX)!=index {fail invalid("wrong embedding index")}
+ let .List {items:values}=json_part(items.get(index),"embedding") else {fail invalid("missing embedding")}
+ if values.len()!=dim || !crawlkit.embedding.valid_dimension(dim) {fail invalid("engine dimension mismatch")}
+ let row=Vec<f64>.with_capacity(dim)
+ for i in 0..dim {row.push(values.get(i).as_f64() ?? fail invalid("invalid embedding value"))}
+ try {crawlkit.embedding.normalize(row,dim)?} catch {_=>fail invalid("invalid embedding norm")}
+}
+
+fn engine_vector(models:ModelPaths,text:str) -> Vec<f64> needs {http.Client} fails {Failure} {
+ engine_response(engine_post(models,std.json.encode(text),false)?,models.api_model,models.api_dim)?
+}
+
+
+priv fn engine_post(models:ModelPaths,input:str,native_batch:bool) -> str needs {http.Client} fails {Failure} {
+ let url=std.text.join(["http://127.0.0.1:",dec(models.api_port),"/v1/embeddings"],"")
+ let payload=std.text.join(["{\"model\":",std.json.encode(models.api_model),",\"input\":",input.clone(),"}"],"")
+ if payload.len()>1048576 {fail invalid("embedding request too large")}
+ let base=http.ClientRequest.post(url).with_json_body(payload)
+ let req=if models.api_model==LOCAL_EG2 {
+  if !engine_token_valid(models.api_token) {fail invalid("invalid local engine token")}
+  try {base.with_bearer(models.api_token)?.with_header("X-MailCrawl-Profile",models.profile)?} catch {_=>fail invalid("invalid local engine authorization")}
+ } else {move base}
+ req.timeout=if native_batch {http.ClientTimeout {connect_ms:1500,headers_ms:60000,total_ms:65000,idle_ms:60000}} else {http.ClientTimeout {connect_ms:1500,headers_ms:10000,total_ms:15000,idle_ms:5000}}
+ let limit=if native_batch && models.api_model==LOCAL_EG2 {1048576u64} else {262144u64}
+ req.max_response_bytes=limit
+ let opened=try {http.Client.open(req)?} catch {_=>fail invalid("local embedding engine unavailable")}
+ let (status,_,body)=http.OpenedResponse.into_parts(move opened)
+ defer http.Client.close_body_quiet(move body)
+ if status==401 {fail Failure {status:1,name:"engine_unauthorized",detail:"Embedding API authorization required."}}
+ if models.api_model==LOCAL_EG2 && status==429 {fail Failure {status:1,name:"inference_busy",detail:"Local MLX is busy. Retry later."}}
+ if models.api_model==LOCAL_EG2 && status==503 {fail Failure {status:1,name:"inference_unavailable",detail:"Local MLX paused or unavailable. Retry later."}}
+ if status!=200 {fail invalid("local embedding engine rejected request")}
+ let out=std.bytes.Bytes.new()
+ loop {
+  let part=try {http.Client.read_body(mut body,limit+1-out.len())?} catch {_=>fail invalid("embedding response failed")}
+  if part.data.len()>limit-out.len() {fail invalid("embedding response too large")}
+  out.push_bytes(part.data)
+  if part.done {break}
+  if part.data.len()==0 {fail invalid("incomplete embedding response")}
+ }
+ let raw=try {out.to_str()?} catch {_=>fail invalid("invalid embedding response encoding")}
+ raw
+}
+
+priv fn engine_payload_size(models:ModelPaths,input:str) -> u64 {
+ std.text.join(["{\"model\":",std.json.encode(models.api_model),",\"input\":",input.clone(),"}"],"").len()
+}
+
+priv fn engine_batch_input(texts:Vec<str>) -> str {std.json.encode(texts)}
+
+fn engine_batch(mut db:Connection,pending:Vec<SemanticThread>,tokens:u64,models:ModelPaths) -> u64 needs {SQLite,std.Unsafe,http.Client} fails {SqlError,std.Malformed,Failure} {
+ let count=0u64
+ if models.api_model!=LOCAL_EG2 {
+  for item in pending {
+   if !derived_unexpired(mut db,dec(item.pk))? {continue}
+   let (one,two)=semantic_texts(item)
+   let classify=engine_vector(models,bench_truncate(one,tokens))?
+   let search=engine_vector(models,bench_truncate(two,tokens))?
+   remove_vector_slots(mut db,item)?
+   if !derived_unexpired(mut db,dec(item.pk))? {continue}
+   semantic_put(mut db,item,classify,search,"text",0)?
+   exec(mut db,"INSERT INTO mc_vector_written(pk) VALUES(cast(? as integer))",[dec(item.pk)])?
+   count=count+1
+  }
+  return count
+ }
+ let pos=0u64
+ while pos<pending.len() {
+  let items=Vec.new<SemanticThread>()
+  let texts=Vec.new<str>()
+  let size=engine_payload_size(models,"[]")
+  while pos<pending.len() && items.len()<16 {
+   let item=pending[pos]
+   if !derived_unexpired(mut db,dec(item.pk))? {pos=pos+1;continue}
+   let (one,two)=semantic_texts(item)
+   let first=bench_truncate(one,tokens)
+   let second=bench_truncate(two,tokens)
+   let added=std.json.encode(first).len()+std.json.encode(second).len()+if items.is_empty() {1u64} else {2u64}
+   if size+added>1048576 {
+    if items.is_empty() {fail invalid("embedding request too large")}
+    break
+   }
+   size=size+added
+   texts.push(move first)
+   texts.push(move second)
+   items.push(item.clone())
+   pos=pos+1
+  }
+  if items.is_empty() {continue}
+  let data=engine_data(engine_post(models,engine_batch_input(texts),true)?,models.api_model,items.len()*2)?
+  let rows=Vec.new<Vec<f64>>()
+  for i in 0..items.len()*2 {rows.push(engine_row(data,i,768)?)}
+  for i in 0..items.len() {
+   let item=items[i]
+   remove_vector_slots(mut db,item)?
+   if !derived_unexpired(mut db,dec(item.pk))? {continue}
+   semantic_put(mut db,item,rows[i*2],rows[i*2+1],"text",0)?
+   exec(mut db,"INSERT INTO mc_vector_written(pk) VALUES(cast(? as integer))",[dec(item.pk)])?
+   count=count+1
+  }
+ }
+ count
+}
+
+fn engine_token_valid(token:str) -> bool {
+ if token.len()!=64 {return false}
+ for i in 0..64 {let c=token.byte(i);if !(c>=48 && c<=57 || c>=97 && c<=102) {return false}}
+ true
+}
+
+test "native engine token format and identity isolation" {
+ let token="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+ assert engine_token_valid(token)
+ assert !engine_token_valid("")
+ assert !engine_token_valid(std.text.join([token.clone(),"0"],""))
+ let models=ModelPaths {mlx:"",gemma:"",api_model:LOCAL_EG2,api_port:11000,api_token:token.clone()}
+ let fingerprint=engine_identity("api",models,2048,false)?
+ assert !fingerprint.contains(token)
+ verify.property(seed:6101,trials:64) {mut t=>
+  let n=t.bytes(63).len()
+  !engine_token_valid(token[..n])
+ }
+}
+
+test "native batch input preserves ordered pairs" {
+ verify.property(seed:6102,trials:128) {mut t=>
+  let n=t.bytes(16).len()+1
+  let texts=Vec.new<str>()
+  for i in 0..n {
+   texts.push(std.text.join(["classify-",dec(i),"\"\\\n"],""))
+   texts.push(std.text.join(["search-",dec(i)],""))
+  }
+  let input=engine_batch_input(texts)
+  let parsed=std.json.Value.parse(input) ?? return false
+  let .List {items}=parsed else {return false}
+  if items.len()!=n*2 {return false}
+  for i in 0..n {
+   if (items.get(i*2).as_str() ?? "") != std.text.join(["classify-",dec(i),"\"\\\n"],"") {return false}
+   if (items.get(i*2+1).as_str() ?? "") != std.text.join(["search-",dec(i)],"") {return false}
+  }
+  true
+ }
+}

@@ -1,0 +1,27 @@
+namespace mailcrawl
+
+test "PST replay is stable and incomplete sources roll back with their index" {
+    provide {Unicode,SQLite,std.Unsafe} {
+        let db=connect(":memory:",true,0)?
+        defer close(move db)
+        options(mut db,true)?
+        let doc="{\"sha256\":\"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb\",\"folders\":[{\"id\":4,\"messages\":1}],\"messages\":[{\"folder\":4,\"id\":1,\"path\":\"4/0\",\"parent_attachment\":0,\"body\":\"cardboard\",\"attachments\":[]}]}"
+        let first=pst_store(mut db,doc,[97u8],true)?
+        assert pst_store(mut db,doc,[97u8],false)?==first
+        let broken=sql(mut db,"SELECT json_set(?,'$.sha256',?,'$.folders[0].messages',2)",[doc.clone(),std.enc.hex_32(std.crypto.sha256([98u8]))])?
+        let rejected:Option<str>=try pst_store(mut db,broken,[98u8],false)
+        assert rejected is .None
+        let orphan=sql(mut db,"SELECT json_set(?,'$.folders[0].messages',0,'$.messages[0].folder',5)",[broken.clone()])?
+        let missing_folder:Option<str>=try pst_store(mut db,orphan,[98u8],false)
+        assert missing_folder is .None
+        assert sql(mut db,"SELECT count(*) FROM sources",[])?=="1"
+        assert sql(mut db,"SELECT count(*) FROM records",[])?=="1"
+        assert sql(mut db,"SELECT count(*) FROM terms WHERE terms MATCH 'cardboard'",[])?=="1"
+    }
+}
+
+test "PST index view preserves escaped data and strips only encoded attachments" {
+    let subject=std.json.encode("quoted \"payload_base64\":\"still text\"")
+    let input="{\"subject\":$subject,\"parts\":[{\"payload_base64\":\"QQ==\"},{\"payload_base64\":null},{\"payload_base64\":\"AAAA\"}]}"
+    assert pst_index_input(input)?=="{\"subject\":$subject,\"parts\":[{\"payload_base64\":\"\"},{\"payload_base64\":null},{\"payload_base64\":\"\"}]}"
+}

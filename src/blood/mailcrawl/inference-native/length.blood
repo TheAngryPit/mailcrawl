@@ -1,0 +1,61 @@
+namespace inference
+
+fn Session.text_tokens(session:Session,text:str) -> Vec<i32> needs {MLX} fails {std.Malformed,std.NotFound} {
+ require(text.len()>0 && text.len()<=MAX_TEXT)?
+ let input=clip_limit(text,session.max_tokens)
+ require(input.len()>0)?
+ checkpoint()?
+ let ids=session.tokenizer.encode(input)?
+ truncate_tokens(ids,session.max_tokens)
+}
+
+pub fn length_order(lengths:[u64]) -> Vec<u64> {
+ let order=Vec<u64>.with_capacity(lengths.len())
+ for i in 0..lengths.len() {
+  order.push(i)
+  let j=i
+  while j>0 && lengths[order[j-1]]>lengths[i] {
+   order[j]=order[j-1]
+   j=j-1
+  }
+  order[j]=i
+ }
+ move order
+}
+
+fn length_split(layout:Layout,n:u64) -> bool {
+ layout.rows>0 && (layout.add(n) is .None || n!=layout.width || (layout.rows+1)*n>1024)
+}
+
+pub fn Session.encode_sorted(mut session:Session,texts:[str]) -> Vec<Vec<f64>> needs {MLX,std.Unsafe} fails {std.Malformed,std.NotFound} {
+ require(texts.len()>0 && texts.len()<=MAX_ROWS)?
+ let tokens=Vec<Vec<i32>>.with_capacity(texts.len())
+ let lengths=Vec<u64>.with_capacity(texts.len())
+ for text in texts {
+  let row=session.text_tokens(text)?
+  lengths.push(row.len())
+  tokens.push(move row)
+ }
+ let order=length_order(lengths.view_of())
+ let rows=Vec<Vec<i32>>.with_capacity(texts.len())
+ let outputs=Vec<Vec<f64>>.with_capacity(texts.len())
+ let layout=Layout {}
+ for index in order {
+  let row=tokens[index].clone()
+  if length_split(layout,row.len()) {
+   session.emit(rows,layout,mut outputs)?
+   rows.clear()
+   layout=Layout {}
+  }
+  layout=layout.add(row.len()) ?? fail std.Malformed {at:0}
+  rows.push(move row)
+ }
+ session.emit(rows,layout,mut outputs)?
+ require(outputs.len()==texts.len())?
+ let inverse=Vec.filled(texts.len(),0u64)
+ for i in 0..order.len() {inverse[order[i]]=i}
+ let restored=Vec<Vec<f64>>.with_capacity(texts.len())
+ for i in 0..texts.len() {restored.push(outputs[inverse[i]].clone())}
+ session.text_used=true
+ move restored
+}

@@ -1,0 +1,212 @@
+namespace mailcrawl
+
+fn answer_fixture(body:str) -> str {
+    std.text.join(["{\"execution\":{\"ok\":true,\"value\":{\"ok\":true,\"value\":",body.clone(),"}}}"],"")
+}
+
+test "only a RAW format denial permits one FULL_CONTENT retry" {
+    let bad=answer_fixture("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"PERMISSION_DENIED\"}],\"_meta\":{\"hint\":\"RAW format is not supported for messages with attachments or non-body parts.\"}}")
+    let fallback=answer_fixture("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"RAW format is not supported for messages with attachments or non-body parts. Use FULL_CONTENT instead.\"}]}")
+    let invalid=answer_fixture("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"INVALID_ARGUMENT: RAW is only supported for body-only messages.\"}]}")
+    assert executor_value(fallback,.Raw,true)? is .Null
+    assert executor_value(invalid,.Raw,true)? is .Null
+    for v in [bad.clone(),"{\"execution\":{\"ok\":false}}",answer_fixture("{}"),answer_fixture("{\"structuredContent\":{\"omittedContent\":true}}")] {
+        assert try {let _=executor_value(v,.Raw,true)?;false} catch {Failure {status:3,..}=>true,_=>?}
+    }
+    assert try {let _=executor_value(fallback,.Full,true)?;false} catch {Failure {status:3,..}=>true,_=>?}
+}
+
+test "executor tools and REST cutoff are independent from provider output" {
+    let fetch=Args {cmd:"fetch",flags:[Flag {key:"executor-account",value:"acc_synthetic"}]}
+    let rest=read_binding(fetch,1801439999)?
+    assert rest.space=="tools.google.api.gmail.users" && rest.source.is_empty()
+    assert try {let _=read_binding(fetch,1801440000)?;false} catch {
+        Failure {status:2,detail,..}=>detail.contains("ADR 0003"),
+        _=>?
+    }
+    fetch.flags.push(Flag {key:"executor-namespace",value:"tools.test_gmail_mcp"})
+    let mcp=read_binding(fetch,1801440000)?
+    assert mcp.space=="tools.test_gmail_mcp" && mcp.account=="acc_synthetic" && !mcp.source.is_empty()
+    assert executor_tool(.Metadata)=="get_thread"
+    assert executor_tool(.Raw)=="get_message" && executor_tool(.Full)=="get_message"
+    assert executor_tool(.Search)=="search_threads" && executor_tool(.Labels)=="list_labels"
+    assert !namespace_ok("tools.google.api.gmail.users") && !namespace_ok("tools.bad/path")
+    assert executor_value(answer_fixture("{\"structuredContent\":{}}"),.Search,true)?.is_object()
+}
+test "MCP discovery distinguishes an empty response, missing content, pagination cycles and repeated pages" {
+    let walk=new_walk()
+    let w=Window {start:100,until:200}
+    assert sorted_json(search_input(w,""))?=="{\"pageSize\": 50, \"query\": \"after:99 before:200 -in:drafts -in:chats -in:spam -in:trash\", \"view\": \"THREAD_VIEW_IDS_ONLY\"}"
+    assert !add_page(mut walk,json_value("{}")?,true)?
+    assert !add_page(mut walk,json_value("{\"threads\":[]}")?,true)?
+    for raw in ["null","{\"omittedContent\":true}","{\"threads\":null}","{\"unexpected\":1}","{\"threads\":[],\"resultCountEstimate\":1}","{\"threads\":[{\"id\":\"zz\"}]}","{\"threads\":[],\"nextPageToken\":\"\"}"] {
+        assert try {let _=add_page(mut walk,json_value(raw)?,true)?;false} catch {Failure {status:3,..}=>true,_=>?}
+    }
+    let first="{\"threads\":[{\"id\":\"aa\"}],\"nextPageToken\":\"A\"}"
+    assert add_page(mut walk,json_value(first)?,true)?
+    assert add_page(mut walk,json_value("{\"nextPageToken\":\"B\"}")?,true)?
+    assert add_page(mut walk,json_value("{\"threads\":[{\"id\":\"aa\"},{\"id\":\"cc\"}],\"nextPageToken\":\"C\"}")?,true)?
+    assert walk.threads.len()==2 && walk.threads[1]=="cc"
+    assert try {let _=add_page(mut walk,json_value(first.replace("A","X"))?,true)?;false} catch {Failure {status:3,..}=>true,_=>?}
+    assert try {let _=add_page(mut walk,json_value(first.replace("aa","bb"))?,true)?;false} catch {Failure {status:3,..}=>true,_=>?}
+}
+
+test "metadata selects a half-open interval and refuses an incomplete set" {
+    let w=Window {start:100,until:200}
+    let msg="{\"id\":\"b\",\"threadId\":\"a\",\"internalDate\":\"100000\",\"labelIds\":[\"INBOX\"]}"
+    let raw=std.text.join(["{\"id\":\"a\",\"messageCount\":1,\"messages\":[",msg,"]}"],"")
+    let ids=thread_selection(json_value(raw)?,"a",w)?
+    assert ids.len()==1 && ids[0]=="b"
+    for label in ["DRAFT","SPAM","CHAT","TRASH"] {
+        assert thread_selection(json_value(raw.replace("INBOX",label))?,"a",w)?.len()==0
+    }
+    assert thread_selection(json_value(raw.replace("100000","200000"))?,"a",w)?.len()==0
+    for bad in [raw.replace("100000","0"),raw.replace("100000","55555555555555555"),raw.replace("Count\":1","Count\":2"),raw.replace("labelIds","labels"),raw.replace("\"b\"","\"xyz\""),raw.replace("threadId","wrong")] {
+        assert try {let _=thread_selection(json_value(bad)?,"a",w)?;false} catch {Failure {status:3,..}=>true,_=>?}
+    }
+}
+test "structured MCP fetch keeps metadata separate from original bytes" {
+    let v=json_value("{\"id\":\"a1\",\"threadId\":\"c2\",\"labelIds\":[\"INBOX\"],\"sender\":\"ada@example.com\",\"internalDate\":\"1700000000000\",\"addressDisplayNames\":[{\"emailAddress\":\"ADA@example.com\",\"displayName\":\"Lopes, Ana\"}],\"plaintextBody\":\" \\t\",\"htmlBody\":\"<p>Fatura &amp; custo</p>\",\"attachments\":[{\"filename\":\"total.pdf\",\"id\":\"att\",\"mimeType\":\"application/pdf\"}]}")?
+    let r=mcp_record(v,"a1",1700000005)?
+    assert r.origin.form=="record" && r.bytes.len()==0 && r.origin.path==""
+    assert r.mail.envelope.sender=="\"Lopes, Ana\" <ada@example.com>"
+    assert r.mail.body=="Fatura & custo" && r.mail.files.len()==1 && r.mail.files[0].no_bytes
+    assert r.mail.raw==std.enc.hex_32(std.crypto.sha256(r.origin.json))
+    assert json_text(json_value(r.origin.json)?,"schema")=="mailcrawl.gmail-mcp.v0"
+    assert try {let _=mcp_record(v,"a2",1700000005)?;false} catch {Failure {status:3,..}=>true,_=>?}
+}
+
+test "cursor advancement rechecks the durable set and source before writing" {
+    provide {Unicode,Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc} {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let home=dir.join("archive")?
+        let path=dir.join("demo.mbox")?
+        std.sys.Fs.create_dir_mode(home,448)?
+        create_archive(home,"personal","owner@example.com")?
+        let db=connect(account_path(home,"personal"),false,0)?
+        defer close(move db)
+        options(mut db,true)?
+        write_sample(path,fixture("111","content"))?
+        let _=run(mut db,path,1,"",home,false)?
+        let b=binding("synthetic","tools.example")?
+        let w=sync_window("","100","900",b,1000)?
+        let all:Vec<str>=["6f","a2","a2"]
+        let gaps=missing_messages(mut db,all)?
+        assert gaps.len()==2 && gaps[0]=="a2" && gaps[1]=="a2"
+        assert try {advance_sync(mut db,b,w,all)?;false} catch {Failure {status:3,..}=>true,_=>?}
+        assert sync_cursor(mut db)?==""
+        advance_sync(mut db,b,w,["6f"])?
+        let before=sync_cursor(mut db)?
+        assert try {advance_sync(mut db,b,w,["6f"])?;false} catch {Failure {status:3,..}=>true,_=>?}
+        assert sync_cursor(mut db)?==before
+        let resume=sync_window(before,"","1000",b,1000)?
+        assert resume.start==300 && resume.floor==100 && resume.until==1000
+        assert try {let _=sync_window(before,"","899",b,1000)?;false} catch {Failure {status:2,..}=>true,_=>?}
+        assert try {let _=sync_window(before,"","",binding("other","tools.example")?,1000)?;false} catch {Failure {status:2,..}=>true,_=>?}
+    }
+}
+test "owner MIME replaces a structured fetch in the same thread, clearing expiry and replacing both indexes" {
+    provide {Unicode,Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc} {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let home=dir.join("archive")?
+        let path=dir.join("demo.mbox")?
+        std.sys.Fs.create_dir_mode(home,448)?
+        create_archive(home,"personal","owner@example.com")?
+        let db=connect(account_path(home,"personal"),false,0)?
+        defer close(move db)
+        options(mut db,true)?
+        let doc=json_value("{\"id\":\"6f\",\"threadId\":\"6f\",\"sender\":\"sender@example.com\",\"internalDate\":\"1640995200000\",\"subject\":\"Initial\",\"plaintextBody\":\"blue kettle\",\"attachments\":[{\"filename\":\"total.pdf\",\"id\":\"att\",\"mimeType\":\"application/pdf\"}]}")?
+        let first=mcp_record(doc,"6f",1700000000)?
+        let intake=empty_intake()?
+        intake.counts.source="agent-fetch"
+        let store=Store {home:home.clone()}
+        watch_changes(mut db)?
+        write_mail(mut db,mut store,mut intake,first.mail,first.origin,[])?
+        refresh_aggregates(mut db)?
+        assert sql(mut db,"SELECT count(*) FROM threads WHERE derived_expires_at_ms IS NOT NULL",[])?=="1"
+        write_sample(path,fixture("111","green teapot"))?
+        let r=run(mut db,path,1,"",home,false)?
+        assert r.counts.n_completed==1 && r.counts.n_error==0
+        assert sql(mut db,"SELECT count(*) FROM threads WHERE derived_expires_at_ms IS NULL AND msg_count=1",[])?=="1"
+        assert sql(mut db,"SELECT count(*) FROM messages WHERE door='owner-export' AND raw_form='mime' AND raw_json IS NULL",[])?=="1"
+        assert sql(mut db,"SELECT filename FROM attachments",[])?=="demo.txt"
+        for table in ["msg_fts","msg_trigram"] {
+            let query_text=std.text.join(["SELECT count(*) FROM ",table.clone()," WHERE ",table.clone()," MATCH ?"],"")
+            assert sql(mut db,query_text,["kettle"])?=="0"
+            assert sql(mut db,query_text,["teapot"])?=="1"
+        }
+    }
+}
+
+test "repointing identical owner bytes clears only obsolete fetch expiry" {
+    provide {Unicode,Publish,SQLite,std.Unsafe,std.sys.Host,std.os.Libc} {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let home=dir.join("archive")?
+        std.sys.Fs.create_dir_mode(home,448)?
+        create_archive(home,"personal","owner@example.com")?
+        let db=connect(account_path(home,"personal"),false,0)?
+        defer close(move db)
+        options(mut db,true)?
+        exec(mut db,"INSERT INTO threads(account_id,gmail_thread_id,derived_expires_at_ms) VALUES(1,'aa',9000),(1,'bb',8000)",[])?
+        exec(mut db,"INSERT INTO messages(account_id,gmail_message_id,thread_pk,raw_path,raw_sha256,provenance_hash,door,imported_at) VALUES(1,'a',1,'held','x','p','owner-export',1),(1,'b',2,'other','y','q','agent-fetch',2)",[])?
+        watch_changes(mut db)?
+        exec(mut db,"UPDATE messages SET raw_path='export' WHERE gmail_message_id='a'",[])?
+        refresh_aggregates(mut db)?
+        assert sql(mut db,"SELECT derived_expires_at_ms IS NULL FROM threads WHERE thread_pk=1",[])?=="1"
+        assert sql(mut db,"SELECT derived_expires_at_ms FROM threads WHERE thread_pk=2",[])?=="8000"
+        watch_changes(mut db)?
+        exec(mut db,"UPDATE messages SET imported_at=3 WHERE gmail_message_id='b'",[])?
+        refresh_aggregates(mut db)?
+        assert sql(mut db,"SELECT derived_expires_at_ms FROM threads WHERE thread_pk=2",[])?=="2592003000"
+        watch_changes(mut db)?
+        exec(mut db,"UPDATE messages SET raw_path=raw_path, imported_at=imported_at",[])?
+        assert sql(mut db,"SELECT count(*) FROM mc_threads",[])?=="0"
+    }
+}
+
+layer GmailInbox.Fixture(transcript:std.sync.Mutex<Vec<str>>,mode:str):GmailInbox {
+    fn rest() -> bool {mode=="legacy"}
+    fn read(op:GmailRead,input:str) -> std.json.Value fails {Failure,std.Malformed} {
+        let item=std.text.join([executor_tool(op),input.clone()]," ")
+        transcript.with {mut calls=>calls.push(move item)}
+        if op is .Raw {
+            if mode=="forbidden" {fail unsupported()}
+            if mode=="fallback" {return .Null}
+        }
+        .Str {value:"fixture"}
+    }
+}
+
+priv fn read_fixture(transcript:std.sync.Mutex<Vec<str>>,mode:str) -> str fails {Failure,std.Malformed} {
+    provide {GmailInbox.Fixture(transcript,mode)} {
+        try {
+            match get_reply("abcd")? {
+                .Raw {..}=>"raw",
+                .FullContent {..}=>"full"
+            }
+        } catch {
+            Failure {status:3,..}=>"denied",
+            _=>?
+        }
+    }
+}
+
+test "message fetch needs only a read capability and the typed reply preserves the selected format" {
+    for mode in ["raw","fallback","forbidden","legacy"] {
+        let transcript=std.sync.Mutex.new<Vec<str>>([])
+        let observed=read_fixture(transcript,mode) ?? "unexpected"
+        let calls=std.sync.Mutex.into_inner(move transcript)
+        let raw="get_message {\"messageId\":\"abcd\",\"messageFormat\":\"RAW\"}"
+        if mode=="legacy" {
+            assert observed=="raw" && calls==["gmailUsersMessagesGet {\"path\":{\"userId\":\"me\",\"id\":\"abcd\"},\"query\":{\"format\":\"raw\"}}"]
+        } else if mode=="fallback" {
+            assert observed=="full" && calls==[raw,"get_message {\"messageId\":\"abcd\",\"messageFormat\":\"FULL_CONTENT\"}"]
+        } else {
+            assert calls==[raw]
+            assert observed==if mode=="forbidden" {"denied"} else {"raw"}
+        }
+    }
+}

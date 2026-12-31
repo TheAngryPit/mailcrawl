@@ -1,0 +1,605 @@
+namespace mailcrawl
+@derive(std.Json)
+priv struct File { result:Extraction=Extraction {}, no_bytes:bool=false,attachment_id:str="",metadata_size:str="",catalog:bool=false, charset: str = "",  name: str = "", mime: str = "", inline: bool = false, cid: str = "", size: u64 = 0, sha256: str = "" }
+@derive(std.Json)
+struct Header {name:str,value:str}
+@derive(std.Json)
+priv struct Envelope {
+    headers:Vec<Header>=[],
+    cc:str="", bcc:str="", reply:str="", parent:str="", refs:str="", auth:str=""
+    sender:str="", recipient:str="", date:str="", message_id:str="", labels:str=""
+}
+@derive(std.Json)
+priv struct Mail { envelope:Envelope=Envelope {}, mid: str = "", tid: str = "", subject: str = "", body: str = "", has_body: bool = false, files: Vec<File> = [], raw: str = "", size: u64 = 0 }
+priv fn require(ok: bool) fails {std.Malformed} {
+    if !ok { fail std.Malformed { at: 0 } }
+}
+pub fn port(a0: str) -> str {
+    return a0.clone().replace("\r\n", "\n").replace("\r", "\n")
+}
+priv fn starts(d: [u8], p: [u8]) -> bool {
+    d.len() >= p.len() && std.bytes.common_prefix_len(d, p) == p.len()
+}
+priv fn decode(d: [u8], mut out: std.bytes.Bytes) fails { std.Malformed } {
+    let v: buf<u8> = std.buf.new<u8>()
+    let _ = std.enc.base64_decode(d, .Standard, mut v)?
+    out.push_bytes(v.view_of())
+}
+priv fn lower(s: str) -> str {
+    let v = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        v.push_byte(if c >= 65 && c <= 90 {c+32} else {c})
+        i = i+1
+    }
+    v.to_str() ?? ""
+}
+priv fn bare(a0: str) -> str {
+    let v=a0.trim()
+    let a:u64=0
+    let b=v.len()
+    while a<b && (v.byte(a)==60 || v.byte(a)==62) {a=a+1}
+    while b>a && (v.byte(b-1)==60 || v.byte(b-1)==62) {b=b-1}
+    v[a..b].trim()
+}
+
+priv fn root_id(s:str) -> str fails {std.Malformed} {
+    let v=s.trim()
+    let a=v.find("<") ?? v.len()
+    if a<v.len() {
+        let b=v.find_from(">",a+1) ?? v.len()
+        require(b<v.len() && b>a+1 && !v[a+1..b].contains("<"))?
+        return v[a+1..b].clone()
+    }
+    let i:u64=0
+    while i<v.len() && v.byte(i)>32 {i=i+1}
+    v[..i].clone()
+}
+priv fn hex_digit(c:u8) -> bool {
+    (c>=48 && c<=57) || (c>=65 && c<=70) || (c>=97 && c<=102)
+}
+priv fn id(s: str) -> str {
+    if s.len()>24 { return "" }
+    let i:u64=0
+    while i<s.len() {if s.byte(i)<48 || s.byte(i)>57 {return ""}; i=i+1}
+    let n = std.num.parse_u64(s) ?? 0
+    let out = ""
+    let digits = "0123456789abcdef"
+    while n > 0 {
+        let r = n % 16
+        out = std.text.join([digits[r..r+1].clone(),out.clone()],"")
+        n = n / 16
+    }
+    out
+}
+priv fn qp(d: [u8], mut out: std.bytes.Bytes) fails {std.Malformed} {
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == 61 {
+            if i+1<d.len() && d[i+1]==10 {i=i+2;continue}
+            if i+3>d.len() {if i+1<d.len() {out.push_bytes(d[i..])};break}
+            if d[i+1] == 13 && d[i+2] == 10 {i=i+3; continue}
+            if !hex_digit(d[i+1]) || !hex_digit(d[i+2]) {
+                if d[i+1]==61 {out.push_byte(61);i=i+2;continue}
+                out.push_byte(61)
+                i=i+1
+                continue
+            }
+            let x = std.bytes.to_str(d[i+1..i+3])?
+            let buf1: [u8; 1] = [0u8; 1]
+            let _ = std.enc.hex_decode(x, mut buf1)?
+            out.push_byte(buf1[0])
+            i=i+3
+        } else {out.push_byte(d[i]); i=i+1}
+    }
+}
+priv fn words(s: str) -> str needs {Unicode} fails {std.Malformed} {
+    let out = ""
+    let pos: u64 = 0
+    while pos < s.len() {
+        let a = s.find_from("=?", pos) ?? s.len()
+        let prefix = s[pos..a]
+        if pos==0 || !prefix.trim().is_empty() || a==s.len() {out.push(prefix)}
+        if a==s.len() {break}
+        let b = s.find_from("?",a+2) ?? s.len()
+        require(b+3<=s.len() && s.byte(b+2)==63)?
+        let cs = lower(s[a+2..b])
+        let end = s.find_from("?=",b+3) ?? s.len()
+        require(end<s.len())?
+        let enc = s.byte(b+1)
+        let bytes = std.bytes.Bytes.new()
+        if enc==66 || enc==98 {decode(s[b+3..end],mut bytes)?}
+        else {require(enc==81 || enc==113)?; qp(s[b+3..end].clone().replace("_"," "),mut bytes)?}
+        out.push(charset_text(bytes,cs)?)
+        pos=end+2
+    }
+    out
+}
+priv struct Headers {auth:Vec<str>=[], keys: Vec<str> = [], vals: Vec<str> = [], top: u64 = 0, start: u64 = 0 }
+priv fn field(h: Headers, k: str) -> str {
+    let n: u64 = 0
+    while n<h.keys.len() {
+        if h.keys[n]==k {return h.vals[n].clone()}
+        n=n+1
+    }
+    ""
+}
+priv struct Refusal {reason:str}
+priv fn head(d: [u8], mut raw: std.bytes.Bytes) -> Headers fails {std.Malformed,Refusal} {
+    let h = Headers {}
+    let i: u64 = 0
+    let block = true
+    let skip = false
+    while i<d.len() {
+        let start = i
+        let end = std.bytes.next_line(d,mut i)
+        if i>65536 { fail Refusal {reason:"input_limit"} }
+        if end==start {raw.push_bytes(d[start..i]); h.start=i; return h}
+        let s = std.text.from_utf8_lossy(d[start..end])
+        if s.starts_with(" ") || s.starts_with("\t") {
+            require(!h.vals.is_empty())?
+            let n = h.vals.len()-1
+            let v = std.text.join([h.vals[n].clone(),s.clone()],"")
+            h.vals[n] = v.trim()
+            if h.keys[n]=="authentication-results" {
+                let last=h.auth.len()-1
+                let full=std.text.join([h.auth[last].clone(),s.clone()],"\n")
+                h.auth[last]=full.clone()
+            }
+        } else {
+            let at = s.find(":") ?? s.len()
+            if at==s.len() {
+                h.start=start
+                return move h
+            }
+            if at==0 {raw.push_bytes(d[start..i]);continue}
+            let k = lower(s[..at].trim())
+            skip = k.starts_with("x-gm-") || k.starts_with("x-gmail-") || k.starts_with("x-google-")
+            if !skip {block=false}
+            if block {h.top=h.top+1}
+            if k=="authentication-results" {let value=raw_header(s[at+1..].clone());h.auth.push(move value)}
+            h.keys.push(k)
+            h.vals.push(s[at+1..].trim())
+        }
+        if !skip {raw.push_bytes(d[start..i])}
+    }
+    h.start=i
+    move h
+}
+priv fn principal(s: str) -> str {
+    let p = s.find(";") ?? s.len()
+    lower(s[..p].trim())
+}
+priv fn extended(s:str) -> str needs {Unicode} fails {std.Malformed} {
+    let a=s.find("'") ?? s.len()
+    require(a<s.len())?
+    let b=s.find_from("'",a+1) ?? s.len()
+    require(b<s.len())?
+    let v=std.bytes.Bytes.new()
+    let i=b+1
+    while i<s.len() {
+        if s.byte(i)==37 && i+3<=s.len() && hex_digit(s.byte(i+1)) && hex_digit(s.byte(i+2)) {
+            let one:[u8;1]=[0u8;1]
+            let _=std.enc.hex_decode(s[i+1..i+3],mut one)?
+            v.push_byte(one[0])
+            i=i+3
+        } else {v.push_byte(s.byte(i)); i=i+1}
+    }
+    charset_text(v,lower(s[..a]))?
+}
+priv fn param(s: str, k: str) -> str needs {Unicode} fails {std.Malformed} {
+    let joined=""
+    let section:u64=0
+    let prefix=std.text.join([k.clone(),"*"],"")
+    let i = s.find(";") ?? s.len()
+    while i<s.len() {
+        i=i+1
+        let eq = s.find_from("=",i) ?? s.len()
+        require(eq<s.len())?
+        let name = lower(s[i..eq].trim())
+        i=eq+1
+        while i<s.len() && (s.byte(i)==32 || s.byte(i)==9) {i=i+1}
+        let quote = i<s.len() && s.byte(i)==34
+        if quote {i=i+1}
+        let end=i
+        while end<s.len() {
+            if quote && s.byte(end)==92 {
+                require(end+1<s.len() && (s.byte(end+1)==34 || s.byte(end+1)==92))?
+                end=end+2
+                continue
+            }
+            if s.byte(end)==(if quote {34} else {59}) {break}
+            end=end+1
+        }
+        require(!quote || end<s.len())?
+        if name==k {
+            let item=s[i..end].trim()
+            if quote {item=item.replace("\\\"","\"").replace("\\\\","\\")}
+            return words(item)?
+        }
+        if name==std.text.join([k.clone(),"*"],"") {return extended(s[i..end].trim())?}
+        if name.starts_with(prefix) {
+            require(name==std.text.join([prefix.clone(),dec(section),"*"],""))?
+            joined.push(s[i..end].trim())
+            section=section+1
+        }
+        i=if quote {s.find_from(";",end+1) ?? s.len()} else {end}
+    }
+    if section>0 {return extended(joined)?}
+    ""
+}
+priv struct Limits {projection:bool=false, save:bool=false, parts:u64 = 0, decoded:u64 = 0, html:bool = false, markup:str="", payload:std.bytes.Bytes}
+priv fn child(d:[u8], depth:u64, mut m:Mail, mut limits:Limits) needs {Unicode} fails {std.Malformed,Refusal} {
+    let tmp = std.bytes.Bytes.new()
+    let h = try {head(d,mut tmp)?} catch {
+        Refusal {..}=>fail Refusal {reason:"unparseable"},_=>?
+    }
+    visit(h,d[h.start..],depth+1,mut m,mut limits)?
+}
+priv fn multipart(boundary:str, d:[u8], depth:u64, mut m:Mail, mut limits:Limits) needs {Unicode} fails {std.Malformed,Refusal} {
+    if boundary.is_empty() {return}
+    require(boundary.len()<=65536)?
+    let marker = std.text.join(["--",boundary.clone()],"")
+    let at:u64 = 0
+    let first:u64 = 0
+    while at<d.len() {
+        let start = at
+        let end = std.bytes.next_line(d,mut at)
+        if !starts(d[start..end],marker) {continue}
+        let suffix = std.bytes.to_str(d[start+marker.len()..end])?.trim()
+        if !suffix.is_empty() && suffix!="--" {continue}
+        if first!=0 {
+            let mut_end = start
+            if start>=first+2 && d[start-2]==13 && d[start-1]==10 {mut_end=start-2}
+            else if start>first && (d[start-1]==10 || d[start-1]==13) {mut_end=start-1}
+            child(d[first..mut_end],depth,mut m,mut limits)?
+        }
+        if suffix=="--" {require(first!=0)?; return}
+        first=at
+    }
+    if first!=0 {child(d[first..],depth,mut m,mut limits)?}
+}
+
+priv fn recover_mime_base64(d:[u8],mut out:std.bytes.Bytes) {
+    let count:u64=0
+    let padding:u64=0
+    let rest:u8=0
+    let v=std.bytes.Bytes.with_capacity((d.len()/4+1)*3)
+    for c in d {
+        if c==61 {
+            if count>=2 {
+                padding=padding+1
+                if count+padding>=4 {break}
+            }
+            continue
+        }
+        let bits=if c>=65 && c<=90 {c-65}
+            else if c>=97 && c<=122 {c-97+26}
+            else if c>=48 && c<=57 {c-48+52}
+            else if c==43 {62u8}
+            else if c==47 {63u8}
+            else {continue}
+        padding=0
+        if count==0 {rest=bits*4}
+        else if count==1 {v.push_byte(rest+bits/16);rest=(bits%16)*16}
+        else if count==2 {v.push_byte(rest+bits/4);rest=(bits%4)*64}
+        else {v.push_byte(rest+bits)}
+        count=(count+1)%4
+    }
+    if count==1 {out.push_bytes(d)} else {out.push_bytes(v)}
+}
+
+priv fn transfer(data:[u8], enc:str, mut buf:std.bytes.Bytes) fails {std.Malformed} {
+    if enc=="base64" {
+        let joined = std.bytes.Bytes.new()
+        let i:u64 = 0
+        while i<data.len() {
+            let start=i
+            let end=std.bytes.next_line(data,mut i)
+            joined.push_bytes(data[start..end])
+        }
+        try {decode(joined,mut buf)?} catch {
+            std.Malformed {..}=>recover_mime_base64(joined,mut buf)
+        }
+    } else if enc=="quoted-printable" {qp(data,mut buf)?}
+    else {
+        buf.push_bytes(data)
+    }
+}
+priv fn charset_text(bytes:[u8], charset:str) -> str needs {Unicode} fails {std.Malformed} {
+    if charset=="windows-1252" || charset=="cp1252" {
+        let v=""
+        let unicode=[8364u32,129u32,8218u32,402u32,8222u32,8230u32,8224u32,8225u32,710u32,8240u32,352u32,8249u32,338u32,141u32,381u32,143u32,144u32,8216u32,8217u32,8220u32,8221u32,8226u32,8211u32,8212u32,732u32,8482u32,353u32,8250u32,339u32,157u32,382u32,376u32]
+        for c in bytes {
+            if c==129 || c==141 || c==143 || c==144 || c==157 {v.push("�")}
+            else if c>=128 && c<=159 {v.push(std.text.from_scalar(unicode[(c-128).to_u64()]))}
+            else {v.push(std.text.from_scalar(c.to_u32()))}
+        }
+        return v
+    }
+    if charset=="iso-8859-1" || charset=="latin1" {
+        let v=std.bytes.Bytes.new()
+        for c in bytes {
+            if c<128 {v.push_byte(c)} else {
+                v.push_byte(192+c/64)
+                v.push_byte(128+c%64)
+            }
+        }
+        return v.to_str()?
+    }
+    if charset=="" || charset=="us-ascii" || charset=="ascii" {
+        let v=std.bytes.Bytes.with_capacity(bytes.len())
+        for c in bytes {if c<128 {v.push_byte(c)} else {v.push_str("�")}}
+        return v.to_str()?
+    }
+    if charset=="utf-8" || charset=="utf8" {return std.text.from_utf8_lossy(bytes)}
+    decode_legacy(bytes,charset)?
+}
+fn truncate_body(s:str) -> str {
+    if s.len()<=2097152 {return s.clone()}
+    let i:u64=0
+    let n:u64=0
+    while i<s.len() && n<2097152 {i=i+std.text.scalar_len(s.byte(i));n=n+1}
+    s[..i].clone()
+}
+
+priv fn visit(h:Headers, d:[u8], depth:u64, mut m:Mail, mut limits:Limits) needs {Unicode} fails {std.Malformed,Refusal} {
+    limits.parts = limits.parts+1
+    if depth>32 || limits.parts>256 {fail Refusal {reason:"unparseable"}}
+    let ct = field(h,"content-type")
+    let kind = if ct=="" {"text/plain"} else {lower(words(ct[..(ct.find(";") ?? ct.len())].trim())?)}
+    if !kind.contains("/") || (kind.find_from("/",(kind.find("/") ?? 0)+1) ?? kind.len())<kind.len() {kind="text/plain"}
+    if kind.starts_with("multipart/") {
+        multipart(param(ct,"boundary")?,d,depth,mut m,mut limits)?
+        return
+    }
+
+    let cd = field(h,"content-disposition")
+    let disp = principal(cd)
+    let filename = param(cd,"filename")?
+    if filename=="" {filename=param(ct,"name")?}
+    let bytes = std.bytes.Bytes.new()
+    let enc = lower(field(h,"content-transfer-encoding"))
+    if kind=="message/rfc822" {
+        require(enc=="" || enc=="7bit" || enc=="8bit")?
+        if disp=="attachment" || filename!="" {
+            m.files.push(File {name:filename,mime:kind,cid:bare(field(h,"content-id")),inline:disp=="inline"})
+        }
+        child(d,depth,mut m,mut limits)?
+        return
+    }
+    require(!kind.starts_with("message/"))?
+    if limits.projection && (disp=="attachment" || (filename!="" && (disp=="" || disp=="inline"))) {return}
+    let estimate = if enc=="base64" {(d.len()*3+3)/4} else {d.len()}
+    limits.decoded=limits.decoded+estimate
+    if limits.decoded>33554432 {fail Refusal {reason:"input_limit"}}
+    transfer(d,enc,mut bytes)?
+    if disp=="attachment" || (filename!="" && (disp=="" || disp=="inline")) {
+        let hash = std.enc.hex_32(std.crypto.sha256(bytes))
+        let catalog=kind=="application/octet-stream"
+        if !catalog || limits.save {limits.payload.push_bytes(bytes)}
+        let cs=if kind.starts_with("text/") {lower(param(ct,"charset")?)} else {""}
+        m.files.push(File {catalog:catalog,charset:cs,name:filename,mime:kind,inline:disp=="inline",cid:bare(field(h,"content-id")),size:bytes.len(),sha256:hash})
+    } else if kind=="text/plain" && !m.has_body {
+        let charset = lower(param(ct,"charset")?)
+        let decoded=charset_text(bytes,charset) ?? return
+        m.body=truncate_body(port(decoded))
+        m.has_body=true
+    } else if kind=="text/html" && !limits.html && !m.has_body {
+        limits.markup=charset_text(bytes,lower(param(ct,"charset")?)) ?? return
+        limits.html=true
+    }
+}
+priv fn has_labels(h:Headers) -> bool {
+    let i:u64=0
+    while i<h.top {
+        if h.keys[i]=="x-gmail-labels" {return true}
+        i=i+1
+    }
+    false
+}
+priv fn alternate_id(value:str) -> str {
+    let s=lower(value.trim())
+    if s.len()>24 {return ""}
+    let decimal=id(s)
+    if decimal!="" {return decimal}
+    let i:u64=if s.starts_with("0x") {2} else {0}
+    let first=s.len()
+    while i<s.len() {
+        let c=s.byte(i)
+        if !hex_digit(c) {return ""}
+        if first==s.len() && c!=48 {first=i}
+        i=i+1
+    }
+    if s.len()-first>16 {return ""}
+    s[first..].clone()
+}
+priv fn google(h:Headers,k:str) -> str {
+    let i:u64 = 0
+    while i<h.top {
+        if h.keys[i]==k {return h.vals[i].clone()}
+        i=i+1
+    }
+    ""
+}
+priv fn simple_address(s:str) -> bool {
+    let n:u64=0
+    let at:u64=0
+    while n<s.len() {
+        let c=s.byte(n)
+        if c==64 {at=at+1}
+        else if !(c>=48 && c<=57 || c>=65 && c<=90 || c>=97 && c<=122 || c==45 || c==46 || c==95 || c==43) {return false}
+        n=n+1
+    }
+    at==1 && !s.starts_with("@") && !s.ends_with("@") && !s.contains("..")
+}
+fn allowed_headers() -> [str;14] {
+    ["authentication-results","auto-submitted","feedback-id","in-reply-to","list-id","list-unsubscribe","list-unsubscribe-post","message-id","precedence","received-spf","references","reply-to","return-path","x-mailer"]
+}
+
+fn header_value(h:Headers,key:str) -> str needs {Unicode} {
+    let v=field(h,key)
+    if !v.contains("=?") {return v.clone()}
+    words(v) ?? v.clone()
+}
+
+fn envelope(h:Headers,takeout:bool) -> Envelope needs {Unicode} {
+    let labels=if takeout {google(h,"x-gmail-labels")} else {""}
+    let e=Envelope {
+        sender:header_value(h,"from"),recipient:header_value(h,"to"),date:field(h,"date"),message_id:header_value(h,"message-id"),
+        labels:if labels.contains("=?") {words(labels) ?? labels.clone()} else {labels.clone()},
+        cc:header_value(h,"cc"),bcc:header_value(h,"bcc"),reply:header_value(h,"reply-to"),
+        parent:header_value(h,"in-reply-to"),refs:header_value(h,"references"),auth:std.text.join(h.auth,"\n")
+    }
+    for key in allowed_headers() {
+        let v=header_value(h,key)
+        if v!="" {e.headers.push(Header {name:key.clone(),value:move v})}
+    }
+    move e
+}
+
+fn separator_id(sep:str) -> str {
+    if !sep.starts_with("From ") {return ""}
+    let at=sep.find("@xxx") ?? return ""
+    if at<=5 || at+4<sep.len() && !pyspace(sep.byte(at+4).to_u32()) {return ""}
+    for i in 5..at {if sep.byte(i)<48 || sep.byte(i)>57 {return ""}}
+    sep[5..at].clone()
+}
+
+fn validate_raw(d:[u8]) fails {Refusal} {
+    if d.len()>67108864 {fail Refusal {reason:"input_limit"}}
+    let start:u64=0
+    let headers=true
+    while start<d.len() {
+        let end=std.bytes.find_byte(d,start,d.len(),10)
+        if end-start>1048576 || headers && end+1>65536 {fail Refusal {reason:"input_limit"}}
+        if headers {
+            let at=start
+            while at<end && d[at]==13 {at=at+1}
+            headers=at!=end
+        }
+        start=end+1
+    }
+}
+
+fn read_mime(d:[u8],sep:str,mbox:bool,mut limits:Limits) -> Mail needs {Unicode} fails {std.Malformed,Refusal} {
+    if !mbox {validate_raw(d)?}
+    let raw=std.bytes.Bytes.new()
+    let h=head(d,mut raw)?
+    let digest=std.crypto.Sha256.new()
+    if mbox {digest.update(raw);digest.update(d[h.start..])}
+    else {digest.update(d)}
+    let size=if mbox {raw.len()+d.len()-h.start} else {d.len()}
+    let sender=if mbox {separator_id(sep)} else {""}
+    let takeout=sender!="" && has_labels(h)
+    let m=Mail {raw:std.enc.hex_32(digest.finish()),size,subject:header_value(h,"subject"),envelope:envelope(h,takeout)}
+    if mbox {
+        let own=bare(m.envelope.message_id)
+        if takeout {
+            m.mid=id(google(h,"x-gm-msgid"))
+            m.tid=id(google(h,"x-gm-thrid"))
+            if m.mid=="" {m.mid=alternate_id(google(h,"x-gmail-message-id"))}
+        }
+        if m.mid=="" {m.mid=id(sender)}
+        if m.mid=="" {
+            if own.is_empty() || sender!="" {fail Refusal {reason:"no_message_id"}}
+            m.mid=rfc_key(m.envelope.message_id)
+        }
+        if m.tid=="" {
+            let root=root_id(m.envelope.refs)?
+            if root=="" {root=root_id(m.envelope.parent)?}
+            if root=="" {root=own.clone()}
+            if root=="" {root=m.mid.clone()}
+            m.tid=thread_key(root)
+        }
+    }
+    visit(h,d[h.start..],1,mut m,mut limits)?
+    if !m.has_body && limits.html {
+        m.body=truncate_body(basic_html(limits.markup)?)
+        m.has_body=true
+    }
+    move m
+}
+
+fn parse(d:[u8],sep:str,mut limits:Limits) -> Mail needs {Unicode} fails {std.Malformed,Refusal} {
+    read_mime(d,sep,true,mut limits)?
+}
+
+test "normalized text" { assert port("a\r\nb\rc\n")=="a\nb\nc\n" }
+test "ids reject non digits and overflow" {
+    assert id("18446744073709551615")=="ffffffffffffffff"
+    assert id("18446744073709551616")==""
+    assert id("+5")==""
+    assert id("0")==""
+}
+test "encoded subject" { provide {Unicode} {assert words("=?utf-8?q?a=C3=A7=C3=A3o?=")?=="ação"} }
+test "mime parameter" { provide {Unicode} {assert param("attachment; filename=\"a;b.txt\"","filename")?=="a;b.txt"} }
+test "unicode filename" { provide {Unicode} {assert extended("UTF-8''a%C3%A7%C3%A3o")?=="ação"} }
+
+test "thread reference after prefix" {assert root_id("reply <id@example.com> more")?=="id@example.com"}
+test "simple HTML" {assert basic_html("<p>Boletim <b>HTML</b></p>")?=="Boletim HTML"}
+test "message ID" {assert bare(" <<a@example.com>> ")=="a@example.com"}
+
+test "empty label header remains present" {
+    let raw=std.bytes.Bytes.new()
+    let h=head("X-GM-THRID: 42\r\nX-Gmail-Labels:\r\nFrom: a@example.com\r\n\r\n",mut raw)?
+    assert has_labels(h)
+}
+test "alternate Google IDs" {
+    assert alternate_id("0x0000ABC")=="abc"
+    assert alternate_id("100")=="64"
+    assert alternate_id("nope")==""
+    assert alternate_id("18446744073709551616")==""
+}
+
+priv fn thread_key(a0:str) -> str {
+    std.text.join(["mbox:",std.enc.hex_32(std.crypto.sha256(a0))],"")
+}
+
+priv fn rfc_key(a0:str) -> str {
+    std.text.join(["rfc822:",std.enc.hex_32(std.crypto.sha256(bare(a0)))],"")
+}
+
+test "bounded scale budgets" {
+    assert limit_mib("512")?==512
+    assert limit_mib("65536")?==65536
+    assert (limit_mib("0") ?? 0)==0
+    assert (limit_mib("65537") ?? 0)==0
+}
+test "simple address excludes display names" {
+    assert simple_address("a+b@example.com")
+    assert !simple_address("One <one@example.com>")
+    assert !simple_address("bad@@example.com")
+}
+
+test "one pass HTML entities" {
+    assert basic_html("<p>A &amp; B &lt; C &amp;lt;</p>")?=="A & B < C &lt;"
+}
+test "one MiB lower limit" {assert limit_mib("1")?==1}
+test "native incremental digest" {
+    let h=std.crypto.Sha256.new()
+    h.update("hello ")
+    h.update("there")
+    assert std.enc.hex_32(h.finish())==std.enc.hex_32(std.crypto.sha256("hello there"))
+}
+priv fn pyspace(c:u32) -> bool {
+    (c>=9 && c<=13) || (c>=28 && c<=32) || c==133 || c==160 || c==5760 ||
+    (c>=8192 && c<=8202) || c==8232 || c==8233 || c==8239 || c==8287 || c==12288
+}
+priv fn raw_header(a0:str) -> str {
+    let v=a0.clone().replace("\r\n","\n").replace("\r","\n")
+    let at:u64=0
+    let first=v.len()
+    let last:u64=0
+    while at<v.len() {
+        let c=std.text.scalar_at(v,at)
+        let next=at+std.text.scalar_len(v.byte(at))
+        if !pyspace(c) {
+            if first==v.len() {first=at}
+            last=next
+        }
+        at=next
+    }
+    if first==v.len() {""} else {v[first..last].clone()}
+}
