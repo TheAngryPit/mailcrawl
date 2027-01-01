@@ -116,7 +116,7 @@ fn agent_intake(mut db:Connection,a:Args,path:str,home:str) -> str needs {Unicod
     let current=clock_seconds(mut db)?
     require(current>20)?
     let binding=read_binding(a,current.to_u64())?
-    provide {GmailInbox.Executor(a,binding)} {
+    provide {GmailInbox.Provider(a,binding)} {
         read_inbox(mut db,a,path,home,binding,current)?
     }
 }

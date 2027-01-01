@@ -1,0 +1,38 @@
+namespace mailcrawl
+
+test "emlx consumes exactly its declared message and rejects truncated records" {
+    assert local_emlx(std.bytes.of_str("3\nabcmetadata"))?==std.bytes.of_str("abc")
+    assert (try local_emlx(std.bytes.of_str("4\nabc"))) is .Err(_)
+    assert (try local_emlx(std.bytes.of_str("x\nabc"))) is .Err(_)
+    verify.property(seed:8101,trials:128) {mut t=>
+        let payload=t.bytes(64)
+        let record=std.bytes.Bytes.new()
+        record.push_u64(payload.len())
+        record.push_str("\n")
+        record.push_bytes(payload)
+        record.push_str("metadata")
+        let actual=local_emlx(std.bytes.Bytes.into_vec(move record)) ?? return false
+        actual==payload
+    }
+}
+
+test "local discovery lists supported synthetic sources and maildir messages" {
+    provide {std.sys.Host,std.os.Libc} {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root=dir.join("mail")?
+        std.sys.Fs.make_dir_all(std.path.join(root,"box/cur"))?
+        std.sys.Fs.make_dir_all(std.path.join(root,"box/new"))?
+        std.sys.write_text(std.path.join(root,"box/cur/a:2,S"),"Subject: synthetic\n\nhello")?
+        std.sys.write_text(std.path.join(root,"Inbox"),"")?
+        std.sys.write_text(std.path.join(root,"Inbox.msf"),"")?
+        std.sys.write_text(std.path.join(root,"note.emlx"),"3\nabcmetadata")?
+        let found=discover_sources(root)?
+        assert found.contains("\"format\":\"maildir\"")
+        assert found.contains("\"format\":\"thunderbird\"")
+        assert found.contains("\"format\":\"emlx\"")
+        let files=local_files(std.path.join(root,"box"),"maildir")?
+        assert files.len()==1 && files[0].ends_with("/box/cur/a:2,S")
+        assert local_mime(std.path.join(root,"note.emlx"))?==std.bytes.of_str("abc")
+    }
+}

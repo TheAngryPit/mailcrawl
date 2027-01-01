@@ -113,7 +113,7 @@ fn read_option(mut a:Args,args:[str],mut pos:u64,mut extra:Vec<str>) fails {Argu
     }
     if has(a,key) && key!="account" {
         if get(a,key)==v {return}
-        if contains_word("home config executor executor-namespace executor-account",key) {fail argument_usage(append_suffix("conflicting values for --",key))}
+        if contains_word("home config provider client-file composio-account executor executor-namespace executor-account",key) {fail argument_usage(append_suffix("conflicting values for --",key))}
         for j in 0..a.flags.len() {
             if a.flags[j].key==key {a.flags[j].value=v.clone();return}
         }

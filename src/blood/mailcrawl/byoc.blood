@@ -1,0 +1,123 @@
+namespace mailcrawl
+
+fn microsoft_public_id() -> str {"ad9ada02-6168-4205-a446-5ec839b22bd9"}
+
+fn connection_client(a:Args,provider:str,id:str) -> str fails {Failure} {
+    if has(a,"client-file") {
+        let path=get(a,"client-file")
+        if !path.starts_with("/") {fail invalid("use an absolute --client-file path")}
+        return path.clone()
+    }
+    if provider!="microsoft" {fail invalid("this provider requires --client-file")}
+    if id=="" {fail invalid("this build has no registered Microsoft client. Supply --client-file for your own Entra application")}
+    append_suffix("public:",id)
+}
+
+fn setup_steps(provider:str) -> Vec<str> fails {Failure} {
+    let steps=Vec.new<str>()
+    match provider {
+        ""=>{
+            steps.push("Choose google for Gmail, microsoft for Outlook or imap for another IMAP server.")
+            steps.push("Already connected? Choose executor or composio to keep your existing connection.")
+            steps.push("Run mailcrawl setup --provider NAME. Use mailcrawl --json setup for agents.")
+            return move steps
+        },
+        "google"=>{
+            steps.push("Use your own Google Cloud project. Enable Gmail API and Gmail MCP. Open https://console.cloud.google.com/auth/clients")
+            steps.push("Choose Desktop app. Download the installed client JSON to a private file. Allow only https://www.googleapis.com/auth/gmail.readonly and add your test user if needed.")
+        },
+        "microsoft"=>{
+            if microsoft_public_id()!="" {
+                steps.push("Sign in with the MailCrawl desktop app. No client file is required. To use your own registration instead, pass --client-file with its absolute path.")
+            } else {
+                steps.push("This build has no registered Microsoft client. Use your own registration.")
+            }
+            steps.push("Optional BYOC instructions. Register a Microsoft Entra app at https://entra.microsoft.com/ . For Outlook.com choose an audience including personal Microsoft accounts.")
+            steps.push("The app owner needs an Entra directory that allows registration. This can be a different account from the mailbox. Sign in to MailCrawl with the exact mailbox address.")
+            steps.push("Under Mobile and desktop applications register http://localhost/oauth2callback . Use delegated Mail.Read and User.Read. A persistent connection also requests offline_access.")
+            steps.push("Save the Application (client) ID locally as {\"client_id\":\"YOUR-APPLICATION-GUID\"}. No client secret is needed.")
+        },
+        "imap"=>{
+            steps.push("Use your trusted TLS server on port 993. Save {\"host\":\"imap.example.com\",\"folder\":\"INBOX\"} with your own host. For Gmail use google instead.")
+            steps.push("In Keychain Access set a generic password for com.mailcrawl.imap-password under the lowercase email. Verify uses EXAMINE. This checks folder access, not email ownership.")
+        },
+        "executor"=>{
+            steps.push("Keep the existing read-only Executor binding and private bin/executor adapter. Confirm the account and namespace in Executor.")
+            steps.push("For an authorized sync use --provider executor --executor-account ID --executor-namespace tools.YOUR_NAMESPACE. Keep the existing cursor.")
+            return move steps
+        },
+        "composio"=>{
+            steps.push("Experimental. Confirm gmail.readonly in Composio first. Store the scoped API key in Keychain service com.mailcrawl.composio under the connection ID.")
+            steps.push("For an authorized sync use --provider composio --composio-account ca_ID. Keep the existing cursor.")
+            return move steps
+        },
+        _=>fail invalid("choose google, microsoft, imap, executor or composio")
+    }
+    steps.push("Choose a private .mailcrawl-native profile. Install the trusted mailcrawl-gmail helper in its bin directory with mode 700. Use its private home directory as HOME.")
+    let config=if provider=="microsoft" && microsoft_public_id()!="" {""} else {" --client-file /absolute/private/client.json"}
+    steps.push(std.text.join(["HOME=\"$$profile/home\" mailcrawl setup --provider ",provider.clone()," --email owner@example.com",config," --verify"],""))
+    steps.push("Replace the example address and any example path. Verification saves no local grant. Provider consent may be recorded. No messages are imported.")
+    steps.push("Only to retain access, initialize a separate alias in the profile and run connect with that alias, provider and the same client choice. Sync separately with an explicit initial --since.")
+    move steps
+}
+
+fn byoc(mut a:Args) -> str needs {std.sys.Process,std.sys.Fs,std.os.Libc} fails {Failure,std.sys.IoError,std.Malformed} {
+    if has(a,"account") {fail invalid("omit --account for setup. Use --email for verification")}
+    let provider=get(a,"provider")
+    if has(a,"provider") && provider=="" {fail invalid("provider cannot be empty")}
+    for key in ["verify","provider","email","client-file"] {
+        let seen=false
+        for f in a.flags {if f.key==key {if seen {fail invalid("specify each setup option only once")};seen=true}}
+    }
+    if !has(a,"verify") {
+        if has(a,"email") || has(a,"client-file") {fail invalid("omit email and client file for instructions or add --verify to test access")}
+        let steps=setup_steps(provider)?
+        if !a.json {return std.text.join(steps,"\n\n")}
+        return std.text.join(["{\"ok\":true,\"mode\":\"plan\",\"providers\":[\"google\",\"microsoft\",\"imap\",\"executor\",\"composio\"],\"bundled_client\":",std.json.encode(provider=="microsoft" && microsoft_public_id()!=""),",\"provider\":",std.json.encode(provider),",\"steps\":",std.json.encode(steps),"}"],"")
+    }
+    if !contains_word("google microsoft imap",provider) {fail invalid("verify requires --provider google, microsoft or imap")}
+    if !simple_address(a.email) {fail invalid("verify requires --email")}
+    let client=connection_client(a,provider,microsoft_public_id())?
+    if !lab_location(a.user_home) {fail invalid("set HOME to the private .mailcrawl-native/home directory")}
+    a.home=a.user_home.clone()
+    let root=lab_root(a.home)?
+    if a.home!=join_path(root,"home") {fail invalid("use the private profile home directory")}
+    private_dir(a.home)?
+    let directory=join_path(root,"bin")
+    private_dir(directory)?
+    let helper=join_path(directory,"mailcrawl-gmail")
+    if has(a,"client-file") {
+        let meta=private_item(client,.File) ?? fail invalid("use a private owner-only configuration file")
+        if meta.len==0 || meta.len>1048576 {fail invalid("configuration file must contain at most 1 MiB")}
+    }
+    let result=run_external(a,helper,["verify",provider.clone(),lower(a.email),client.clone()],300) ?? fail invalid("install mailcrawl-gmail in the private profile bin directory with mode 700")
+    if !successful(result) || result.stdout.trim()!="Verified. No local grant saved." {fail invalid("verification failed. Check the selected identity, client settings and permissions. No sync started.")}
+    let check=if provider=="imap" {"folder_access"} else {"mailbox_identity"}
+    if !a.json {return if provider=="imap" {"Folder access verified. No binding saved."} else {"Mailbox identity verified. No local grant saved."}}
+    std.text.join(["{\"ok\":true,\"mode\":\"verify\",\"provider\":",std.json.encode(provider),",\"check\":",std.json.encode(check),",\"saved\":false,\"sync_started\":false}"],"")
+}
+
+test "BYOC plans are offline and reject unknown providers" {
+    let plan=setup_steps("microsoft")?
+    assert std.text.join(plan," ").contains("http://localhost/oauth2callback")
+    assert std.text.join(setup_steps("google")?," ").contains("gmail.readonly")
+    assert (try setup_steps("other")) is .Err(_)
+    verify.property(seed:8104,trials:64) {mut t=>
+        let name=append_suffix("unknown-",std.enc.hex_32(std.crypto.sha256(t.bytes(16))))
+        (try setup_steps(name)) is .Err(_)
+    }
+}
+
+test "only Microsoft may use a bundled registration and an explicit file always wins" {
+    let id="39e1caa0-0324-47f0-b925-1c73c1bc261d"
+    assert connection_client(Args {},"microsoft",id)?==append_suffix("public:",id)
+    assert (try connection_client(Args {},"microsoft","")) is .Err(_)
+    for provider in ["google","imap"] {assert (try connection_client(Args {},provider,id)) is .Err(_)}
+    let own=Args {flags:[Flag {key:"client-file",value:"/private/client.json"}]}
+    assert connection_client(own,"microsoft",id)?=="/private/client.json"
+    verify.property(seed:5731,trials:48) {mut t=>
+        let value=std.enc.hex_32(std.crypto.sha256(t.bytes(12)))
+        let bad=Args {flags:[Flag {key:"client-file",value}]}
+        (try connection_client(bad,"microsoft",id)) is .Err(_)
+    }
+}

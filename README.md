@@ -17,6 +17,14 @@ Homebrew installs [Blood 0.11.0](https://github.com/TheAngryPit/mailcrawl/releas
 
 **Upgrading from Python?** Back up your archive and configuration. Check `type -a mailcrawl` for an older launcher. Installation does not migrate your archive or change scheduled jobs. Follow the [transfer rehearsal](src/blood/mailcrawl/PRIVATE-CANDIDATE.md#rehearse-a-transfer-from-python) on a copy before switching. Keep the previous installation if you need Linux or Intel Mac support.
 
+## Mail sources in the source build
+
+Run `mailcrawl setup` for offline instructions with your own credentials. Agents can use `mailcrawl --json setup --provider microsoft`. Only `--verify` starts a connection check during setup.
+
+[Connect Google, Microsoft or IMAP and import local exports](src/blood/mailcrawl/gmail-auth/README.md) with read-only mailbox operations. Outlook uses the MailCrawl Microsoft registration by default. Pass `--client-file` to use your own instead. Google is the default for Gmail. Executor remains optional. Composio support is experimental. The published 0.11.0 binary predates this change.
+
+Use `discover --root DIRECTORY` to list local sources and `search QUERY --all` for keyword search across configured accounts in one profile. Discovery never imports mail. Search reports the source account and archive key for each matching copy.
+
 ## Quick start
 
 Run from the repository root. This example imports only the synthetic fixture and removes the temporary directory on exit.

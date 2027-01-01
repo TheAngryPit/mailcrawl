@@ -24,6 +24,8 @@ fn rest_allowed(now:u64) -> bool fails {Failure} {
 
 fn read_binding(a:Args,now:u64) -> Binding fails {std.Malformed,Failure} {
     if a.cmd=="crawlbar" {return bar_binding(a)?}
+    let provider=gmail_provider(a)?
+    if provider!="executor" {return provider_binding(a,provider)?}
     let id=get(a,"executor-account")
     if a.cmd=="fetch" && !has(a,"executor-namespace") {
         let _=rest_allowed(now)?
@@ -100,9 +102,10 @@ service GmailInbox {
     fn read(op:GmailRead,input:str) -> std.json.Value fails {Failure,std.Malformed};
 }
 
-layer GmailInbox.Executor(a:Args,b:Binding):GmailInbox needs {std.sys.Process,std.sys.Fs,std.os.Libc} {
+layer GmailInbox.Provider(a:Args,b:Binding):GmailInbox needs {std.sys.Process,std.sys.Fs,std.os.Libc} {
     fn rest() -> bool { b.source=="" }
     fn read(op:GmailRead,input:str) -> std.json.Value fails {Failure,std.Malformed} {
+        if b.space=="google" || b.space=="composio" {return provider_read(a,b,op,input)?}
         let rest=is_rest(op)
         require(rest==(b.space=="tools.google.api.gmail.users") && (rest || namespace_ok(b.space)))?
         let path=std.text.join([b.space.clone(),executor_tool(op)],".")

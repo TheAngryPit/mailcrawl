@@ -33,6 +33,8 @@ fn cli_usage(a:Args) -> str {
     parts.push("[-h]")
     let required=required_options(a)
     for key in std.text.split_whitespace(cli_options(a)) {
+        if a.cmd=="search" && key=="account" {parts.push("(--account ACCOUNT | --all)");continue}
+        if a.cmd=="search" && key=="all" {continue}
         if key=="check" {continue}
         if key=="list-backups" {parts.push("[--list-backups | --check]");continue}
         let field=option_label(a,key,true)
@@ -64,7 +66,10 @@ fn command_description(a:Args,name:str) -> str {
         "metadata"=>"print CrawlBar control metadata without registering",
         "upgrade"=>"validate and migrate one existing archive",
         "recover"=>"verify a backup and restore it into a new directory",
-        "sync"=>"add new Gmail messages to an initialized archive via Executor MCP",
+        "setup"=>"guide local setup with your own credentials",
+        "discover"=>"list local mail sources under an explicit root",
+        "connect"=>"authorize a read-only mailbox connection",
+        "sync"=>"add new messages from a read-only connection",
         _=>"",
     }
 }
@@ -75,6 +80,12 @@ fn option_description(a:Args,key:str) -> str {
         "enable-sync"=>"enable resume of an existing Gmail MCP sync",
         "list-backups"=>"list snapshots even if the archive is unavailable",
         "check"=>"rehearse on a disposable copy",
+        "verify"=>"test identity or folder access without saving a grant",
+        "email"=>if a.cmd=="setup" {"expected mailbox for --verify"} else {""},
+        "provider"=>if a.cmd=="setup" {"google, microsoft, imap, executor or composio"} else if a.cmd=="connect" {"google (default), microsoft or imap"} else if a.cmd=="sync" {"google (default), microsoft, imap, executor or composio"} else {"google (default), executor, or composio"},
+        "all"=>if a.cmd=="search" {"search all accounts in this profile"} else {""},
+        "client-file"=>"absolute configuration JSON path (optional with a bundled Microsoft client)",
+        "composio-account"=>"explicit Composio connection ID",
         "backup"=>"backup filename listed by upgrade",
         "since"=>if a.cmd=="sync" {"first sync only, inclusive Unix seconds"} else {""},
         "until"=>if a.cmd=="sync" {"exclusive Unix seconds, defaults to 20 seconds ago"} else {""},
@@ -115,6 +126,9 @@ fn cli_help(a:Args) -> str {
     lines.push(help_line("  -h, --help","show this help message and exit",column))
     for key in opts {
         lines.push(help_line(append_suffix("  ",option_label(a,key,false)),option_description(a,key),column))
+    }
+    if a.cmd=="setup" {
+        lines.push("\nExamples:\n  mailcrawl setup\n  mailcrawl --json setup --provider microsoft\n  mailcrawl setup --provider microsoft --email owner@example.com --client-file /private/client.json --verify\n\nVerification requires a private profile HOME with bin/mailcrawl-gmail in its parent. See the provider plan.")
     }
     std.text.join(lines,"\n")
 }

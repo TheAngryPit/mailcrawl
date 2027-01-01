@@ -1,0 +1,125 @@
+namespace mailcrawl
+
+struct UnifiedAccount {alias:str, email:str, hits:Vec<str>=[]}
+
+fn unified_accounts(settings:toml.Value) -> Vec<UnifiedAccount> fails {Failure,std.Malformed} {
+    let .Table {entries}=section(settings,"accounts")? else {fail invalid("accounts config is not a table")}
+    let accounts=Vec.new<UnifiedAccount>()
+    let aliases=Vec.new<str>()
+    for entry in entries {
+        if accounts.len()>=64 {fail invalid("too many configured accounts")}
+        let alias=canonical(entry.key)?
+        if aliases.contains(alias) {fail invalid("duplicate canonical account alias")}
+        let email=config_email(settings,entry.key)?
+        if !simple_address(email) {fail invalid("configured account needs a valid email")}
+        aliases.push(alias.clone())
+        accounts.push(UnifiedAccount {alias:move alias,email:move email})
+    }
+    if accounts.is_empty() {fail invalid("no configured accounts")}
+    std.sort.sort_by_key(mut accounts) {account=>account.alias.clone()}
+    move accounts
+}
+
+fn unified_hits(mut db:Connection,a:Args,alias:str,k:u64,mut total:u64) -> Vec<str> needs {SQLite,std.Unsafe} fails {SqlError,std.Malformed,Failure} {
+    let statement=std.text.join(["SELECT CASE WHEN m.msg_pk IS NULL OR length(CAST(j.value AS BLOB))>65536 OR length(CAST(m.rfc822_message_id AS BLOB))>4096 OR length(m.raw_sha256)>256 THEN json_object('invalid',1,'rank',cast(j.key AS integer)) ELSE json_object('hit',json(j.value),'id',coalesce(m.rfc822_message_id,''),'hash',m.raw_sha256,'rank',cast(j.key AS integer)) END FROM json_each(json_extract((",search_sql(mut db)?,"),'$.hits')) j LEFT JOIN messages m ON m.archive_key=json_extract(j.value,'$.archive_key') ORDER BY cast(j.key AS integer)"],"")
+    let rows=query(mut db,statement,[a.value.clone(),quote_query(a.value),like_escape(a.sender),a.label.clone(),a.mime.clone(),a.since.clone(),a.until.clone(),a.image.clone(),dec(k)])?
+    if rows.len()>k {fail std.Malformed {at:0}}
+    let hits=Vec.new<str>()
+    for i in 0..rows.len() {
+        let pair=json_value(rows[i])?
+        if json_integer(pair,"rank",-1)!=i.to_i64() || json_integer(pair,"invalid",0)!=0 {fail std.Malformed {at:0}}
+        let item=json_part(pair,"hit")
+        if !(item is .Object {..}) || json_text(item,"archive_key")=="" {fail std.Malformed {at:0}}
+        let body=utf8_json(item,true)?
+        if !body.starts_with("{") {fail std.Malformed {at:0}}
+        let message_id=json_text(pair,"id")
+        let raw_hash=json_text(pair,"hash")
+        let duplicate=if message_id!="" && raw_hash!="" {std.enc.hex_32(std.crypto.sha256(std.text.join([std.json.encode(message_id),",",std.json.encode(raw_hash)],"")))} else {""}
+        let hit=std.text.join(["{\"account\":",std.json.encode(alias),",\"duplicate_key\":",if duplicate=="" {"null"} else {std.json.encode(duplicate)},",",body[1..].clone()],"")
+        if hit.len()>16777216-total {fail invalid("unified search result limit exceeded")}
+        total=total+hit.len()
+        hits.push(move hit)
+    }
+    move hits
+}
+
+struct HitGroup {body:str, copies:Vec<str>=[]}
+
+fn unified_merge(accounts:Vec<UnifiedAccount>,k:u64,query:str) -> str fails {std.Malformed} {
+    let groups=Vec.new<HitGroup>()
+    let indices=std.Map.new<str,u64>()
+    for rank in 0..k {
+        let found=false
+        for account in accounts {
+            if rank>=account.hits.len() {continue}
+            found=true
+            let raw=account.hits[rank]
+            let hit=json_value(raw)?
+            let key=json_text(hit,"duplicate_key")
+            let index=indices.get_cloned_str(key) ?? groups.len()
+            if index==groups.len() {
+                if groups.len()>=k {continue}
+                if key!="" {indices.insert(key.clone(),index)}
+                groups.push(HitGroup {body:raw.clone()})
+            }
+            groups[index].copies.push(std.text.join(["{\"account\":",std.json.encode(account.alias),",\"archive_key\":",std.json.encode(json_text(hit,"archive_key")),"}"],""))
+        }
+        if !found {break}
+    }
+    let hits=Vec.new<str>()
+    for group in groups {
+        hits.push(std.text.join(["{\"copies\":[",std.text.join(group.copies,","),"],",group.body[1..].clone()],""))
+    }
+    std.text.join(["{\"ok\":true,\"query\":",std.json.encode(query),",\"hits\":[",std.text.join(hits,","),"]}"],"")
+}
+
+fn unified(a:Args) -> str needs {Unicode,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    if a.cmd!="search" || !has(a,"all") || has(a,"account") {fail invalid("unified search requires --all without --account")}
+    for option in a.flags {
+        if !contains_word("all home config json sender label mime image-only since until k",option.key) {fail invalid("unsupported unified search option")}
+    }
+    if section(a.settings,"inference")?.get_bool("search-reranker") ?? false {fail invalid("unified search does not support reranking")}
+    if a.value.trim()=="" || quote_query(a.value)=="" {fail invalid("search needs a query")}
+    let k=std.num.parse_u64(flag(a,"k","10")) ?? 0
+    if k<1 || k>4096 {fail invalid("k must be from 1 to 4096")}
+    private_dir(a.home)?
+    let root=lab_root(a.home)?
+    let accounts=unified_accounts(a.settings)?
+    let total:u64=0
+    for account in mut accounts {
+        let name=account_path(a.home,account.alias)
+        if !std.sys.Fs.exists(name)? {fail invalid("configured account archive is missing")}
+        let path=std.sys.Fs.resolve(name)?
+        require(path==name && lab_root(path)?==root)?
+        guard_files(path,false,false)?
+        let db=open_database(path,1,5000)?
+        defer close(move db)
+        options(mut db,false)?
+        db.account=account.alias.clone()
+        db.email=account.email.clone()
+        exec(mut db,"BEGIN",[])?
+        if selected_version(mut db,account.alias)?!=18 {fail unsupported()}
+        verify_account(mut db)?
+        account.hits=unified_hits(mut db,a,account.alias,k,mut total)?
+    }
+    unified_merge(accounts,k,a.value)?
+}
+
+test "unified search interleaves ranked hits and applies the global limit" {
+    let accounts:Vec<UnifiedAccount>=[UnifiedAccount {alias:"a",email:"a@example.com",hits:["{\"account\":\"a\",\"n\":1}","{\"account\":\"a\",\"n\":2}"]},UnifiedAccount {alias:"b",email:"b@example.com",hits:["{\"account\":\"b\",\"n\":1}","{\"account\":\"b\",\"n\":2}"]}]
+    let result=json_value(unified_merge(accounts,3,"example")?)?
+    let .List {items}=json_part(result,"hits") else {assert false;return}
+    assert items.len()==3
+    assert json_text(items.get(0),"account")=="a"
+    assert json_text(items.get(1),"account")=="b"
+    assert json_text(items.get(2),"account")=="a"
+}
+
+test "unified search rejects duplicate canonical aliases and missing emails" {
+    let duplicate=config_document("[accounts.personal]\nemail='a@example.com'\n[accounts.pessoal]\nemail='a@example.com'\n")?
+    let result:Option<Vec<UnifiedAccount>>=try unified_accounts(duplicate)
+    assert result is .None
+    let missing=config_document("[accounts.one]\n")?
+    let absent:Option<Vec<UnifiedAccount>>=try unified_accounts(missing)
+    assert absent is .None
+}

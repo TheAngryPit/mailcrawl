@@ -1,0 +1,86 @@
+namespace mailcrawl
+
+fn gmail_provider(a:Args) -> str fails {std.Malformed} {
+    let legacy=has(a,"executor-account") || has(a,"executor") || has(a,"executor-namespace")
+    let name=flag(a,"provider",if legacy {"executor"} else {"google"})
+    let linked=has(a,"composio-account")
+    if a.cmd=="sync" && (name=="microsoft" || name=="imap") {require(!legacy && !linked)?;return name.clone()}
+    if name=="executor" {
+        require(!linked && get(a,"executor-account").trim()!="" && (a.cmd!="sync" || get(a,"executor-namespace")!=""))?
+    } else {
+        require(!legacy && (name=="google" && !linked || name=="composio" && linked))?
+        if linked {
+            let uid=get(a,"composio-account")
+            require(uid.starts_with("ca_") && uid.len()>3 && uid.len()<=128)?
+            for i in 3..uid.len() {
+                let c=uid.byte(i)
+                require(c>=65 && c<=90 || c>=97 && c<=122 || c>=48 && c<=57 || c==45 || c==95)?
+            }
+        }
+    }
+    name.clone()
+}
+
+fn provider_binding(a:Args,name:str) -> Binding fails {Failure} {
+    if !simple_address(a.email) {fail invalid("initialize the matching Gmail account first")}
+    let uid=get(a,"composio-account")
+    let fields:Vec<str>=["gmail-mcp",name.clone(),lower(a.email),uid.clone()]
+    let source=std.enc.hex_32(std.crypto.sha256(std.json.encode(fields)))
+    Binding {space:name.clone(),account:uid.clone(),source}
+}
+
+fn gmail_login(a:Args) -> str needs {std.sys.Process,std.sys.Fs,std.os.Libc} fails {std.Malformed,Failure} {
+    require(simple_address(a.email))?
+    let provider=flag(a,"provider","google")
+    let client=connection_client(a,provider,microsoft_public_id())?
+    if provider=="microsoft" || provider=="imap" {
+        let reply=run_external(a,"mailcrawl-gmail",["connect",provider.clone(),lower(a.email),client.clone()],300) ?? fail invalid("install the mail connection helper")
+        if !successful(reply) {fail invalid("mailbox verification failed")}
+        return std.text.join(["{\"ok\":true,\"provider\":",std.json.encode(provider),"}"],"")
+    }
+    require(provider=="google")?
+    let r=run_external(a,"mailcrawl-gmail",["login",lower(a.email),client.clone()],240) ?? fail invalid("install mailcrawl-gmail in the private profile bin directory")
+    if !successful(r) {fail invalid("Google sign-in failed. Check the desktop client, mailbox and gmail.readonly consent.")}
+    "{\"ok\":true,\"provider\":\"google\",\"scope\":\"gmail.readonly\"}"
+}
+
+fn provider_read(a:Args,b:Binding,op:GmailRead,input:str) -> std.json.Value needs {std.sys.Process,std.sys.Fs,std.os.Libc} fails {std.Malformed,Failure} {
+    require(!is_rest(op) && simple_address(a.email))?
+    let result=run_external(a,"mailcrawl-gmail",["read",b.space.clone(),lower(a.email),b.account.clone(),executor_tool(op),input.clone()],120) ?? fail invalid("install mailcrawl-gmail in the private profile bin directory")
+    if !successful(result) {fail invalid("Gmail read failed. Check the selected connection and read-only access.")}
+    if result.stdout.len()>201326592 {fail unsupported()}
+    let body=json_value(result.stdout) ?? fail unsupported()
+    if json_part(body,"isError") is .Bool {value:true} {
+        if op is .Raw && tool_fallback(body) {return .Null}
+        fail unsupported()
+    }
+    let data=json_part(body,"structuredContent")
+    if !data.is_object() || truth(json_part(data,"omittedContent")) {fail unsupported()}
+    move data
+}
+
+test "Google is the default and no mixed credentials are accepted" {
+    let a=Args {cmd:"sync",email:"owner@example.com"}
+    assert gmail_provider(a)?=="google"
+    let direct=provider_binding(a,"google")?
+    a.flags.push(Flag {key:"executor-account",value:"fixture"})
+    assert (try gmail_provider(a)) is .Err(_)
+    a.flags.push(Flag {key:"executor-namespace",value:"tools.fixture"})
+    assert gmail_provider(a)?=="executor"
+    assert read_binding(a,1)?.source==binding("fixture","tools.fixture")?.source
+    a.flags.push(Flag {key:"provider",value:"google"})
+    assert (try gmail_provider(a)) is .Err(_)
+    let b=Args {cmd:"sync",email:"owner@example.com",flags:[Flag {key:"provider",value:"composio"}]}
+    assert (try gmail_provider(b)) is .Err(_)
+    b.flags.push(Flag {key:"composio-account",value:"ca_example"})
+    assert gmail_provider(b)?=="composio"
+    assert provider_binding(b,"composio")?.source!=direct.source
+}
+
+test "unknown providers cannot select an implicit account" {
+    verify.property(seed:70102,trials:64) {mut t=>
+        let name=append_suffix("other",std.text.show(t.bytes(24).len()))
+        let a=Args {cmd:"fetch",flags:[Flag {key:"provider",value:move name}]}
+        (try gmail_provider(a)) is .Err(_)
+    }
+}

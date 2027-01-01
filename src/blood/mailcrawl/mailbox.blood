@@ -1,0 +1,88 @@
+namespace mailcrawl
+
+fn mailbox_item(mut db:Connection,mut store:Store,mut intake:Intake,bytes:[u8]) needs {std.sys.Process,Unicode,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    let limits=Limits {save:false,payload:std.bytes.Bytes.new()}
+    let m=try {read_mime(bytes,"",false,mut limits)?} catch {
+        Refusal {..}=>fail bad_record("invalid MIME input"),_=>?
+    }
+    let own=bare(m.envelope.message_id)
+    if own=="" && m.envelope.sender=="" && m.subject=="" {fail bad_record("missing message headers")}
+    m.mid=if own=="" {append_suffix("mime:",m.raw)} else {rfc_key(m.envelope.message_id)}
+    let root=root_id(m.envelope.refs)?
+    if root=="" {root=root_id(m.envelope.parent)?}
+    if root=="" {root=if own=="" {m.mid.clone()} else {own.clone()}}
+    m.tid=thread_key(root)
+    let existing=sql(mut db,"SELECT raw_sha256 FROM messages WHERE account_id=1 AND gmail_message_id=?",[m.mid.clone()])?
+    if existing!="" && existing!=m.raw {m.mid=append_suffix(append_suffix(m.mid,":"),m.raw)}
+    let receipt=mbox_receipt(mut db,"",m.envelope.date,intake.now)?
+    try {prepare_files(mut store,mut m,limits.payload)?} catch {
+        Refusal {..}=>fail bad_record("MIME extraction refused"),_=>?
+    }
+    let embedded=store.home.contains("/.mailcrawl-native/")
+    let location=if embedded {append_suffix("mcr2:",m.raw)} else {save_raw(mut store,db.account,m.raw,bytes)?}
+    let record=Origin {source:intake.counts.source.clone(),path:move location,receipt:move receipt}
+    write_mail(mut db,mut store,mut intake,m,record,limits.payload)?
+    if embedded {profile_store(mut db,m.mid,m.raw,"mime",bytes)?}
+}
+
+fn ingest_files(mut db:Connection,a:Args,home:str,paths:[str],kind:str,window:Window,source:str) -> Counts needs {std.sys.Process,Unicode,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    let remote=source!=""
+    let limit=if remote {128u64} else {limit_mib(a.budget)?}
+    let guard=import_guard(home)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let intake=empty_intake()?
+    intake.aliases=owner_aliases(a)?
+    intake.labels.catalogue=read_taxonomy(a)?.catalogue.clone()
+    intake.counts.source=if remote {"agent-fetch"} else {kind.clone()}
+    let store=Store {home:home.clone()}
+    exec(mut db,"BEGIN IMMEDIATE",[])?
+    errdefer rollback(mut db)
+    errdefer cleanup(store)
+    verify_account(mut db)?
+    if remote && sync_cursor(mut db)?!=window.previous {fail invalid("another sync advanced this account")}
+    let started=sql(mut db,"SELECT unixepoch()",[])?
+    intake.now=std.num.parse_u64(started) ?? fail unsupported()
+    if !paths.is_empty() {
+        watch_changes(mut db)?
+        read_labels(mut db,mut intake.labels)?
+        let used:u64=0
+        let sha=std.crypto.Sha256.new()
+        sha.update(kind)
+        for file in paths {
+            let data=local_mime(file)?
+            used=used+data.len()
+            if used>limit*1048576 {fail exhausted("mail batch exceeds byte budget")}
+            sha.update(std.enc.hex_32(std.crypto.sha256(data)))
+            mailbox_item(mut db,mut store,mut intake,data)?
+        }
+        require(intake.counts.n_refused==0 && intake.counts.n_error==0 && intake.counts.n_seen==paths.len())?
+        let _=finish_intake(mut db,intake.counts,started,std.enc.hex_32(sha.finish()),std.json.encode(kind))?
+    }
+    if remote {
+        let cursor=sorted_json(std.json.encode(SyncCursor {source:source.clone(),since:window.floor,through:window.until}))?
+        exec(mut db,"INSERT INTO cursors(account_id,stream,value,updated_at) VALUES(1,'gmail-mcp-sync',?,?) ON CONFLICT(account_id,stream) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[cursor.clone(),dec(window.until)])?
+    }
+    exec(mut db,"COMMIT",[])?
+    retire_raw(mut db,home,intake.stale)
+    move intake.counts
+}
+
+fn mailbox_sync(mut db:Connection,a:Args,home:str) -> str needs {Unicode,Publish,SQLite,std.Unsafe,std.sys.Process,std.sys.Fs,std.os.Libc} fails {Failure,SqlError,std.sys.IoError,std.Malformed} {
+    let provider=gmail_provider(a)?
+    require(provider=="microsoft" || provider=="imap")?
+    let b=provider_binding(a,provider)?
+    let now=clock_seconds(mut db)?
+    require(now>20)?
+    let window=sync_window(sync_cursor(mut db)?,a.since,a.until,b,now.to_u64())?
+    let dir=staging_name(join_path(home,".mail-sync"))
+    std.sys.Fs.create_dir_mode(dir,448)?
+    defer {let _=try std.sys.Fs.remove_tree(dir)}
+    let result=run_external(a,"mailcrawl-gmail",["sync",provider.clone(),lower(a.email),dec(window.start),dec(window.until),dir.clone()],540) ?? fail invalid("mail connection helper unavailable")
+    if !successful(result) {fail invalid("mail sync refused. Check the connection or shorten the interval.")}
+    let count=std.num.parse_u64(result.stdout.trim()) ?? fail unsupported()
+    require(count<=100)?
+    let paths=Vec.new<str>()
+    for i in 0..count {paths.push(join_path(dir,append_suffix(dec(i),".eml")))}
+    let c=ingest_files(mut db,a,home,paths,provider,window,b.source)?
+    std.text.join(["{\"ok\":true,\"account\":",std.json.encode(a.account),",\"provider\":",std.json.encode(provider),",\"through\":",dec(window.until),",\"n_seen\":",dec(c.n_seen),",\"n_new\":",dec(c.n_new),",\"n_dup\":",dec(c.n_dup),"}"],"")
+}

@@ -36,6 +36,12 @@ for helper in worker.py encoder.py requirements-macos-arm64.txt; do
     test -s "$project/../mlx-vlm/$helper" && test ! -L "$project/../mlx-vlm/$helper" || exit 1
     cp "$project/../mlx-vlm/$helper" "$lab/bin/mlx-vlm/"
 done
+auth="$project/gmail-auth"
+xcrun swiftc -O "$auth/GoogleAuth.swift" "$auth/GmailTransport.swift" "$auth/Microsoft.swift" "$auth/IMAP.swift" "$auth/main.swift" -o "$lab/bin/mailcrawl-gmail"
+for suite in AuthTests TransportTests MicrosoftTests IMAPTests; do
+    xcrun swiftc -O "$auth/GoogleAuth.swift" "$auth/GmailTransport.swift" "$auth/Microsoft.swift" "$auth/IMAP.swift" "$auth/$suite.swift" -o "$lab/$suite"
+    "$lab/$suite"
+done
 cd "$lab/project"
 export TMPDIR="$lab/tmp"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
@@ -59,7 +65,9 @@ extract() {
     local dir="$1" rev="$2" dest="$3"
     test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
     mkdir -p "$dest"
-    git -C "$dir" archive "$rev" | tar -xf - -C "$dest"
+    git -C "$dir" archive -o "$lab/component.tar" "$rev"
+    tar -xf "$lab/component.tar" -C "$dest"
+    rm "$lab/component.tar"
 }
 extract "$source" "$upstream" "$lab/source/mlx-swift"
 for component in mlx mlx-c; do
@@ -115,6 +123,9 @@ for kind in dev release asan ubsan tsan; do
         blood --db "$lab/db" --frozen test "--$kind" --timeout 120
     fi
 done
+python3 -B "$project/verify-gmail.py" "$lab/bin/mailcrawl"
+python3 -B "$project/verify-sources.py" "$lab/bin/mailcrawl"
+python3 -B "$project/verify-byoc.py" "$lab/bin/mailcrawl"
 "$project/ci/check-deployment.sh" "$lab/link/"*.a "$lab/bin/mailcrawl"
 otool -L "$lab/bin/mailcrawl" | tee "$lab/linked.txt"
 awk 'NR > 1 && $1 !~ "^/usr/lib/" && $1 !~ "^/System/Library/" { exit 1 }' "$lab/linked.txt"

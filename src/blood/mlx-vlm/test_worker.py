@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+from threading import Thread
 import unittest
 from unittest.mock import patch
 import worker as w
@@ -18,15 +19,19 @@ def request(data):
 
 
 def exchange(data,load):
-    fd,writer=os.pipe()
+    fd, writer = os.pipe()
+    def feed():
+        with os.fdopen(writer, "wb") as stream:
+            stream.write(data)
+    producer = Thread(target=feed)
+    producer.start()
     try:
-        os.write(writer,data)
-        os.close(writer)
-        out=io.BytesIO()
-        w.serve(fd,out,load,False)
+        out = io.BytesIO()
+        w.serve(fd, out, load, False)
         return out.getvalue()
     finally:
         os.close(fd)
+        producer.join()
 
 
 class Check(unittest.TestCase):

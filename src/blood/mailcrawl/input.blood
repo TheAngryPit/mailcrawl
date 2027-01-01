@@ -28,6 +28,10 @@ fn input_root(path:str,lab:str) -> std.os.DirFd needs {std.os.Libc} fails {Failu
 
 fn open_input(root:std.os.DirFd,rel:str) -> std.os.Fd needs {std.os.Libc,std.sys.Fs} fails {Failure} {
     if !safe_relative(rel) {fail unsafe_input("unsafe input path")}
+    open_regular(root,rel)?
+}
+
+fn open_regular(root:std.os.DirFd,rel:str) -> std.os.Fd needs {std.os.Libc,std.sys.Fs} fails {Failure} {
     let fd=try {root.open_at_bytes(rel,std.os.O_RDONLY|std.os.O_NONBLOCK|std.os.O_CLOEXEC|0x20000000,0)?} catch {
         std.os.Errno {code:2}=>fail absent("input file is missing"),
         std.os.Errno {..}=>fail unsafe_input("unsafe input path")

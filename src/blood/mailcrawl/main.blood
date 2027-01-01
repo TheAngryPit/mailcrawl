@@ -12,6 +12,8 @@ fn read_archive(mut db:Connection,a:Args) -> str needs {SQLite,std.Unsafe} fails
 }
 
 fn dispatch(mut a:Args) -> str needs {std.sys.Stdio,Unicode,VecExtension,http.Client,std.sys.Env,std.sys.Clock,std.sys.Process,Publish,SQLite,std.Unsafe,std.sys.Fs,std.os.Libc} fails {SqlError,std.Malformed,std.Overflow,std.sys.IoError,Failure} {
+    if a.cmd=="setup" {return byoc(mut a)?}
+    if a.cmd=="discover" {return discover_sources(get(a,"root"))?}
     let root=archive_root(mut a)?
     require(lab_root(a.config)?==root && a.config!=account_path(a.home,a.account))?
     if a.cmd=="init" {guard_storage(a.home,a.config,root)?}
@@ -22,11 +24,13 @@ fn dispatch(mut a:Args) -> str needs {std.sys.Stdio,Unicode,VecExtension,http.Cl
     if a.cmd=="init" {require(simple_address(a.email) && (root.ends_with("/.mailcrawl-native") || lower(a.email).ends_with("@example.com")))?}
     if a.cmd=="init" && !std.sys.Fs.exists(a.home)? {create_parents(a.home)?}
     private_dir(a.home)?
+    if a.cmd=="search" && has(a,"all") {return unified(a)?}
     let name=account_path(a.home,a.account)
     let path=std.sys.Fs.resolve(name)?
     require(lab_root(path)?==root)?
     let home=folder_of(path)?
     private_dir(home)?
+    if a.cmd=="connect" {return gmail_login(a)?}
     if a.cmd=="recover" {return restore_copy(a,home)?}
     if a.cmd=="upgrade" && has(a,"list-backups") {return upgrade_result(a,home,0)?}
     let fresh=!std.sys.Fs.exists(path)?
@@ -51,7 +55,13 @@ fn dispatch(mut a:Args) -> str needs {std.sys.Stdio,Unicode,VecExtension,http.Cl
     if a.cmd=="from-me" && !has(a,"apply") {return observe_owner(mut a,path)?}
     let db=open_current(a,path,home)?
     defer close(move db)
-    if a.cmd=="fetch" || a.cmd=="sync" || a.cmd=="crawlbar" && a.action=="refresh" {return agent_intake(mut db,a,path,home)?}
+    if a.cmd=="sync" || a.cmd=="crawlbar" && a.action=="refresh" {
+        let lock=archive_lock(append_suffix(path,".sync.lock"))?
+        defer std.sys.Fs.close_quiet(move lock)
+        if a.cmd=="sync" && contains_word("microsoft imap",get(a,"provider")) {return mailbox_sync(mut db,a,home)?}
+        return agent_intake(mut db,a,path,home)?
+    }
+    if a.cmd=="fetch" {return agent_intake(mut db,a,path,home)?}
     if a.cmd=="decide" {return decide(mut db,a)?}
     if a.cmd=="review" && a.action=="queue" {
         let now=decision_time(mut db,a)?
@@ -112,6 +122,13 @@ fn dispatch(mut a:Args) -> str needs {std.sys.Stdio,Unicode,VecExtension,http.Cl
         return read_archive(mut db,a)?
     }
     let taxonomy=read_taxonomy(a)?
+    if contains_word("eml emlx apple-mail maildir",a.action) {
+        let paths=local_files(a.value,a.action)?
+        if paths.is_empty() {fail invalid("no messages in the selected source")}
+        let c=ingest_files(mut db,a,home,paths,a.action,Window {},"")?
+        return import_result(mut db,a,path,c,[],taxonomy)?
+    }
+    if a.action=="thunderbird" {a.action="mbox"}
     let mib=import_budget(mut a,root)?
     let intake=empty_intake()?
     intake.labels.catalogue=taxonomy.catalogue.clone()
@@ -171,7 +188,8 @@ fn execute(mut a:Args) -> u8 needs {Unicode,VecExtension,http.Client,std.sys.Env
         if a.older>0 {std.sys.Stdio.eprintln(older_text(a.older,get(a,"id")));return 4}
         return 0
     }
-    if a.json || contains_word("metadata crawlbar upgrade recover",a.cmd) {output_line(sorted_json(result)?)?}
+    if a.cmd=="setup" && !a.json {output_line(result)?;return 0}
+    if a.json || has(a,"all") && a.cmd=="search" || contains_word("metadata crawlbar upgrade recover discover connect",a.cmd) {output_line(sorted_json(result)?)?}
     else {output_line(human_text(a,result)?)?}
     a.result_code
 }

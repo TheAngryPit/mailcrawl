@@ -26,6 +26,13 @@ fn binding(account:str,space:str) -> Binding fails {Failure,std.Malformed} {
 fn bar_binding(a:Args) -> Binding fails {Failure,std.Malformed} {
     let profiles=section(a.settings,"crawlbar")?
     let row=profiles.get_table(a.account) ?? fail invalid("configure the selected account's CrawlBar sync in MailCrawl first")
+    let selected=row.get_str("provider") ?? "executor"
+    if selected!="executor" {
+        require(row.get("executor_account") is .None && row.get("executor_namespace") is .None)?
+        let options=Args {cmd:"sync",email:a.email.clone(),flags:[Flag {key:"provider",value:selected.clone()}]}
+        if row.get_str("composio_account") is .Some(id) {options.flags.push(Flag {key:"composio-account",value:id.clone()})}
+        return provider_binding(options,gmail_provider(options)?)?
+    }
     let uid=row.get_str("executor_account") ?? fail invalid("CrawlBar sync needs executor_account and executor_namespace")
     let space=row.get_str("executor_namespace") ?? fail invalid("CrawlBar sync needs executor_account and executor_namespace")
     binding(uid,space)?

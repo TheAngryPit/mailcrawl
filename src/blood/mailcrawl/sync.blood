@@ -18,7 +18,7 @@ fn sync_window(saved:str,since:str,through:str,b:Binding,now:u64) -> Window fail
         if floor==0 || floor>=last {fail unsupported()}
         if since!="" && (std.num.parse_u64(since) ?? 0)!=floor {fail invalid("omit --since to resume the existing sync")}
         if end<last {fail invalid("sync cannot move backwards")}
-        start=if last-floor>600 {last-600} else {floor}
+        start=if b.space=="microsoft" || b.space=="imap" {last} else if last-floor>600 {last-600} else {floor}
     }
     if start==0 || start>=end {fail invalid("invalid interval")}
     if end>now {fail invalid("sync cannot advance into the future")}
