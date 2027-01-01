@@ -37,7 +37,7 @@ For example, “No match in the personal archive. Its last import was Friday, so
 
 ## Where it lives
 
-- Command: `mailcrawl`, from `brew install theangrypit/tap/mailcrawl` or the [source installation](https://github.com/TheAngryPit/mailcrawl#install). Check `mailcrawl --help` for available commands.
+- Use `mailcrawl`. On Apple silicon with macOS 15 or later, install only when requested with `brew install theangrypit/tap/mailcrawl`. Check `type -a mailcrawl` and `mailcrawl --help` before using an archive. If an older Python launcher shadows the native command, stop and confirm the intended executable.
 - Use the owner's existing native profile. For a root such as `$HOME/.mailcrawl-native`, pass `--home "$root/archive" --config "$root/settings.toml"` before each subcommand below. Verify both paths with the owner or the existing invocation. Never guess a Python archive location, create an empty replacement or migrate data to answer a query.
 - Accounts are short aliases the owner chose, such as `personal`. Use only the requested alias.
 
