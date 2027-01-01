@@ -194,12 +194,16 @@ func imapMetadata(_ lines: [String], uid: UInt32) throws -> (Date, Int) {
     guard UInt32(foundUID) == uid, let date = formatter.date(from: rawDate), let size = Int(rawSize), size >= 0, size <= imapBatchBytes else { throw IMAPFailure() }
     return (date, size)
 }
-func imapCollect(connection: IMAPConnection, since: Int, until: Int) throws -> [Data] {
-    guard since >= 0, until > since, until <= 253402214399 else { throw IMAPFailure() }
+func imapSearchDates(since: Int, until: Int) throws -> String {
+    guard since >= 0, until > since, until <= 253402127999 else { throw IMAPFailure() }
     let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.timeZone = TimeZone(secondsFromGMT: 0); formatter.dateFormat = "d-MMM-yyyy"
-    let start = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(max(0, since - 86400))))
-    let end = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(until) + 86400))
-    let uids = try imapSearchUIDs(connection.command("UID SEARCH SINCE \(start) BEFORE \(end)").lines)
+    let start = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(since - 86400)))
+    let end = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(until - 1) + 172800))
+    return "SINCE \(start) BEFORE \(end)"
+}
+func imapCollect(connection: IMAPConnection, since: Int, until: Int) throws -> [Data] {
+    let dates = try imapSearchDates(since: since, until: until)
+    let uids = try imapSearchUIDs(connection.command("UID SEARCH \(dates)").lines)
     var selected: [(UInt32, Int)] = []; var total = 0
     for offset in stride(from: 0, to: uids.count, by: 100) {
         let chunk = Array(uids[offset..<min(offset + 100, uids.count)])

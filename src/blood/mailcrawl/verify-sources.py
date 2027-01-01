@@ -36,6 +36,7 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
     for folder in ("cur","new","tmp"):
         (box/folder).mkdir(parents=True)
     (box/"cur/m:2,S").write_bytes(message("one","violet changed"))
+    (box/"dovecot-uidlist").write_text("metadata")
     (box/"tmp/incomplete").write_bytes(b"partial")
     inbox=src/"Inbox"
     inbox.write_bytes(b"From sender@example.com Sat Jan  1 00:00:00 2022\n"+message("three"))
@@ -72,7 +73,7 @@ else:
     assert os.environ['HOME']==str(Path.cwd())
 assert email==dict(microsoft='alice',imap='bob')[provider]+'@example.com'
 if action=='connect':
-    if args!=['/fixture.json']:
+    if args!=[{str(home/'fixture.json')!r}]:
         assert provider=='microsoft' and args[0].startswith('public:') and {bundled!r}
         Path(__file__).with_name('public-used').touch()
     sys.exit(0)
@@ -88,7 +89,12 @@ print(0 if end=='200' else 2 if end=='300' else 1)
         opts=["--account",alias,"--provider",provider]
         run("connect",*opts,fail=not (bundled and provider=="microsoft"))
         assert (root/"bin/public-used").exists()==bundled
-        assert run("connect",*opts,"--client-file","/fixture.json")["provider"]==provider
+        config=home/"fixture.json"
+        config.write_text("{}")
+        config.chmod(0o644)
+        run("connect",*opts,"--client-file",config,fail=True)
+        config.chmod(0o600)
+        assert run("connect",*opts,"--client-file",config)["provider"]==provider
         assert run("sync",*opts,"--since","100","--until","200")["through"]==200
         run("sync",*opts,"--until","300",fail=True)
         assert run("sync",*opts,"--until","250")["n_new"]==1

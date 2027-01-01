@@ -24,7 +24,7 @@ fn setup_steps(provider:str) -> Vec<str> fails {Failure} {
         },
         "google"=>{
             steps.push("Use your own Google Cloud project. Enable Gmail API and Gmail MCP. Open https://console.cloud.google.com/auth/clients")
-            steps.push("Choose Desktop app. Download the installed client JSON to a private file. Allow only https://www.googleapis.com/auth/gmail.readonly and add your test user if needed.")
+            steps.push("Choose Desktop app. Select Use this client for an AI-powered agent. Download the installed client JSON to a private file. Allow only https://www.googleapis.com/auth/gmail.readonly and add your test user if needed.")
         },
         "microsoft"=>{
             if microsoft_public_id()!="" {
@@ -86,10 +86,7 @@ fn byoc(mut a:Args) -> str needs {std.sys.Process,std.sys.Fs,std.os.Libc} fails 
     let directory=join_path(root,"bin")
     private_dir(directory)?
     let helper=join_path(directory,"mailcrawl-gmail")
-    if has(a,"client-file") {
-        let meta=private_item(client,.File) ?? fail invalid("use a private owner-only configuration file")
-        if meta.len==0 || meta.len>1048576 {fail invalid("configuration file must contain at most 1 MiB")}
-    }
+    validate_client_file(a,client)?
     let result=run_external(a,helper,["verify",provider.clone(),lower(a.email),client.clone()],300) ?? fail invalid("install mailcrawl-gmail in the private profile bin directory with mode 700")
     if !successful(result) || result.stdout.trim()!="Verified. No local grant saved." {fail invalid("verification failed. Check the selected identity, client settings and permissions. No sync started.")}
     let check=if provider=="imap" {"folder_access"} else {"mailbox_identity"}
@@ -101,6 +98,7 @@ test "BYOC plans are offline and reject unknown providers" {
     let plan=setup_steps("microsoft")?
     assert std.text.join(plan," ").contains("http://localhost/oauth2callback")
     assert std.text.join(setup_steps("google")?," ").contains("gmail.readonly")
+    assert std.text.join(setup_steps("google")?," ").contains("AI-powered agent")
     assert (try setup_steps("other")) is .Err(_)
     verify.property(seed:8104,trials:64) {mut t=>
         let name=append_suffix("unknown-",std.enc.hex_32(std.crypto.sha256(t.bytes(16))))
@@ -119,5 +117,12 @@ test "only Microsoft may use a bundled registration and an explicit file always 
         let value=std.enc.hex_32(std.crypto.sha256(t.bytes(12)))
         let bad=Args {flags:[Flag {key:"client-file",value}]}
         (try connection_client(bad,"microsoft",id)) is .Err(_)
+    }
+}
+
+fn validate_client_file(a:Args,client:str) -> () needs {std.os.Libc} fails {Failure} {
+    if has(a,"client-file") {
+        let meta=private_item(client,.File) ?? fail invalid("use a private owner-only configuration file")
+        if meta.len==0 || meta.len>1048576 {fail invalid("configuration file must contain at most 1 MiB")}
     }
 }

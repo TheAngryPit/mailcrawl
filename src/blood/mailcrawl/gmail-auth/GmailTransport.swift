@@ -70,7 +70,13 @@ struct GmailTransport {
                 req.setValue("application/json",forHTTPHeaderField:"Content-Type")
                 req.setValue(key,forHTTPHeaderField:"x-api-key")
                 var payload: JSONObject = ["connected_account_id":account,"endpoint":endpoint,"method":body == nil ? "GET":"POST"]
-                if let body { payload["body"] = body }
+                if let body {
+                    payload["body"] = body
+                    payload["parameters"] = [
+                        ["name":"Accept","type":"header","value":"application/json, text/event-stream"],
+                        ["name":"Content-Type","type":"header","value":"application/json"]
+                    ]
+                }
                 req.httpBody = try JSONSerialization.data(withJSONObject:payload)
                 let response = try send(req)
                 guard response["status"] as? Int == 200, let value = response["data"] as? JSONObject else { throw GmailFailure.invalid }

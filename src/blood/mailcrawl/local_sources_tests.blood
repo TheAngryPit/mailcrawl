@@ -27,6 +27,9 @@ test "local discovery lists supported synthetic sources and maildir messages" {
         std.sys.write_text(std.path.join(root,"Inbox"),"")?
         std.sys.write_text(std.path.join(root,"Inbox.msf"),"")?
         std.sys.write_text(std.path.join(root,"note.emlx"),"3\nabcmetadata")?
+        std.sys.write_text(std.path.join(root,"box/dovecot-uidlist"),"metadata")?
+        std.sys.Fs.make_dir_all(std.path.join(root,"box/new/nested"))?
+        std.sys.write_text(std.path.join(root,"box/new/nested/temp"),"partial")?
         let found=discover_sources(root)?
         assert found.contains("\"format\":\"maildir\"")
         assert found.contains("\"format\":\"thunderbird\"")

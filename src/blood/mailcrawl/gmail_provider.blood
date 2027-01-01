@@ -33,6 +33,7 @@ fn gmail_login(a:Args) -> str needs {std.sys.Process,std.sys.Fs,std.os.Libc} fai
     require(simple_address(a.email))?
     let provider=flag(a,"provider","google")
     let client=connection_client(a,provider,microsoft_public_id())?
+    validate_client_file(a,client)?
     if provider=="microsoft" || provider=="imap" {
         let reply=run_external(a,"mailcrawl-gmail",["connect",provider.clone(),lower(a.email),client.clone()],300) ?? fail invalid("install the mail connection helper")
         if !successful(reply) {fail invalid("mailbox verification failed")}

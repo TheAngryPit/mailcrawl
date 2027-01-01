@@ -20,6 +20,9 @@ import Foundation
                         return ["status":200,"data":["emailAddress":"owner@example.com"]]
                     }
                     precondition(payload["endpoint"] as? String == "https://gmailmcp.googleapis.com/mcp/v1")
+                    let headers = payload["parameters"] as! [[String:String]]
+                    precondition(headers.contains(["name":"Accept","type":"header","value":"application/json, text/event-stream"]))
+                    precondition(headers.contains(["name":"Content-Type","type":"header","value":"application/json"]))
                     rpc = payload["body"] as! JSONObject
                 }
                 precondition(rpc["method"] as? String == "tools/call")

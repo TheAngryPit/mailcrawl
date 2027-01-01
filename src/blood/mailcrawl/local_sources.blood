@@ -52,7 +52,7 @@ fn local_walk(dir:std.os.DirFd,path:str,depth:u64,mode:str,mut walk:LocalWalk) n
         if !local_leaf(entry.name) {fail unsafe_input("unsafe local entry")}
         let child=std.path.join(path,entry.name)
         if entry.kind==.Dir {
-            if mode=="maildir" && depth==0 && entry.name!="cur" && entry.name!="new" {continue}
+            if mode=="maildir" && (depth!=0 || entry.name!="cur" && entry.name!="new") {continue}
             if mode=="discover" && maildir && (entry.name=="cur" || entry.name=="new" || entry.name=="tmp") {continue}
             if mode=="discover" && entry.name.ends_with(".mbox") {local_source(mut walk,"apple-mail",child)}
             let sub=dir.open_dir_at_nofollow(entry.name) ?? fail unsafe_input("cannot open local directory")
@@ -64,7 +64,7 @@ fn local_walk(dir:std.os.DirFd,path:str,depth:u64,mode:str,mut walk:LocalWalk) n
                 else if entry.name.ends_with(".eml") {local_source(mut walk,"eml",child)}
                 else if entry.name.ends_with(".mbox") {local_source(mut walk,"mbox",child)}
                 else if names.contains_str(append_suffix(entry.name,".msf")) {local_source(mut walk,"thunderbird",child)}
-            } else if mode=="maildir" || mode=="eml" && entry.name.ends_with(".eml") || (mode=="emlx" || mode=="apple-mail") && entry.name.ends_with(".emlx") {
+            } else if mode=="maildir" && depth==1 || mode=="eml" && entry.name.ends_with(".eml") || (mode=="emlx" || mode=="apple-mail") && entry.name.ends_with(".emlx") {
                 walk.files.push(move child)
             }
         } else {fail unsafe_input("unsupported local entry")}

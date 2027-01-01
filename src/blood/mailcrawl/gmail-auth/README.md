@@ -4,9 +4,14 @@ This is a source build feature. The 0.11.0 binary still requires Executor.
 Use a private profile on macOS 15+ and run the following with the new build.
 Keep the same provider and account for an existing sync cursor.
 
+Use an owner-only file (mode 600) for any supplied client configuration.
+The helper uses the macOS login Keychain. Its availability depends on the
+login session and Keychain settings. This build makes no device-only guarantee.
+
 ## Google (default)
 
 Enable the Gmail API and Gmail MCP service in your own Google Cloud project.
+In Google Auth Platform > Clients select **Use this client for an AI-powered agent** for [Gmail MCP](https://developers.google.com/workspace/gmail/api/guides/configure-mcp-server).
 Configure consent for the single permission `https://www.googleapis.com/auth/gmail.readonly`.
 For a project in testing, add the mailbox as a test user. Download a Desktop
 application OAuth client JSON to a private location outside the repository.

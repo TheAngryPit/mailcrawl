@@ -23,6 +23,10 @@ import Foundation
         reject { _ = try imapSearchUIDs(["* SEARCH " + (1...10001).map(String.init).joined(separator: " ")]) }
         let (date, size) = try imapMetadata(["* 1 FETCH (UID 42 INTERNALDATE \"01-Jan-2027 00:00:00 +0000\" RFC822.SIZE 12)"], uid: 42)
         precondition(date.timeIntervalSince1970 == 1798761600 && size == 12)
+        let east = try imapMetadata(["* 1 FETCH (UID 42 INTERNALDATE \"02-Jan-2027 01:00:00 +0900\" RFC822.SIZE 12)"], uid: 42)
+        precondition(east.0.timeIntervalSince1970 == 1798761600 + 16 * 3600)
+        let dates = try imapSearchDates(since: 1798761600, until: 1798761600 + 18 * 3600)
+        precondition(dates == "SINCE 31-Dec-2026 BEFORE 3-Jan-2027")
         let reordered = try imapMetadata(["* 1 FETCH (RFC822.SIZE 12 UID 42 INTERNALDATE \"01-Jan-2027 00:00:00 +0000\")"], uid: 42)
         precondition(reordered.0 == date && reordered.1 == size)
         reject { _ = try imapMetadata(["* 1 FETCH (UID 42 INTERNALDATE \"01-Jan-2027 00:00:00 +0000\" RFC822.SIZE 12)"], uid: 43) }

@@ -18,11 +18,13 @@ for provider in ("google", "composio"):
         home.mkdir(parents=True)
         (root / "bin").mkdir()
         helper = root / "bin/mailcrawl-gmail"
+        config = home / "fixture.json"
+        config.write_text("{}")
         helper.write_text(f"""#!{sys.executable}
 import json,subprocess,sys
 assert sys.argv[2] == {provider!r} or sys.argv[1] == "login"
 if sys.argv[1] == "login":
-    assert sys.argv[2:] == ["owner@example.com","/fixture.json"]
+    assert sys.argv[2:] == ["owner@example.com",{str(config)!r}]
     sys.exit(0)
 _,_,email,account,method,raw=sys.argv[1:]
 assert email=="owner@example.com" and account==("ca_fixture" if sys.argv[2]=="composio" else "")
@@ -39,7 +41,7 @@ print(json.dumps(json.loads(result)["execution"]["value"]["value"]))
             return None if fail else json.loads(result.stdout)
         assert run("init","--email","owner@example.com")["ok"]
         if provider == "google":
-            assert run("connect","--client-file","/fixture.json")["scope"] == "gmail.readonly"
+            assert run("connect","--client-file",config)["scope"] == "gmail.readonly"
         extras = [] if provider=="google" else ["--provider","composio","--composio-account","ca_fixture"]
         (home/"phase").write_text("empty")
         assert run("sync",*extras,"--since","100","--until","200")["through"] == 200
