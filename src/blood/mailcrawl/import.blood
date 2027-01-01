@@ -213,7 +213,10 @@ fn ingest_mbox(mut db:Connection,move intake:Intake, path:str, max_mib:u64, prev
 }
 
 fn import_guard(home:str) -> std.os.Fd needs {std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed} {
-    let lock_path=std.text.join([home.clone(),".import.lock"],"/")
+    archive_lock(join_path(home,".import.lock"))?
+}
+
+fn archive_lock(lock_path:str) -> std.os.Fd needs {std.sys.Fs,std.os.Libc} fails {std.sys.IoError,std.Malformed} {
     let guard=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path),.ReadWriteCreateNoFollow,384)?
     errdefer std.sys.Fs.close_quiet(move guard)
     require(std.sys.Fs.stat_fd(guard)?==private_item(lock_path,.File)?)?

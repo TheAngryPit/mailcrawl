@@ -65,19 +65,20 @@ fn arguments(args:[str]) -> Args fails {std.Malformed,ArgumentError} {
     if missing.len()>0 {
         fail parser_error(a,append_suffix("the following arguments are required: ",std.text.join(missing,", ")))
     }
+    if a.cmd=="search" && !has(a,"account") && !has(a,"all") {fail parser_error(a,"one of the arguments --account --all is required")}
     if extra.len()>0 {fail parser_error(Args {},append_suffix("unrecognized arguments: ",std.text.join(extra," ")))}
     if a.cmd=="mcp" && has(a,"account") {fail parser_error(Args {},"unrecognized arguments: --account")}
-    if a.cmd!="mcp" {a.account=account_name(a)?}
+    if a.cmd=="search" && has(a,"all") {require(!has(a,"account"))?}
+    else if a.cmd!="mcp" && a.cmd!="discover" && a.cmd!="setup" {a.account=account_name(a)?}
     a.home=get(a,"home")
     a.config=get(a,"config")
     a.json=has(a,"json")
     a.email=get(a,"email").trim().clone()
-    require(a.home!="" && (a.cmd!="init" || a.email!=""))?
+    require((a.home!="" || a.cmd=="discover" || a.cmd=="setup") && (a.cmd!="init" || a.email!=""))?
     require(a.cmd!="thread" || get(a,"id")!="")?
     require(a.cmd!="recover" || get(a,"backup")!="" && get(a,"output-dir")!="")?
     require(a.cmd!="import" || a.action!="gog-export" || get(a,"dir")!="")?
-    require(a.cmd!="sync" || get(a,"executor-namespace")!="")?
-    require(!contains_word("sync fetch",a.cmd) || get(a,"executor-account")!="")?
+    if contains_word("sync fetch",a.cmd) {let _=gmail_provider(a)?}
     a.image=get(a,"image-only")
     a.export=has(a,"export-attachments")
     a.sender=get(a,"sender")

@@ -3,9 +3,9 @@ namespace mailcrawl
 fn commands(a:Args) -> str {
     if a.action!="" {return ""}
     match a.cmd {
-        ""=>"crawlbar metadata upgrade recover init import fetch sync forget takeout search rules threads mcp thread stats from-me dry-run backfill embed knn jev review decide bench",
+        ""=>"crawlbar metadata upgrade recover init setup discover import connect fetch sync forget takeout search rules threads mcp thread stats from-me dry-run backfill embed knn jev review decide bench",
         "crawlbar"=>"install search status doctor refresh",
-        "import"=>"gog-export mbox",
+        "import"=>"gog-export mbox eml emlx maildir apple-mail thunderbird",
         "takeout"=>"status",
         "review"=>"queue run undo",
         _=>"",
@@ -19,7 +19,7 @@ fn positional_name(a:Args) -> str {
         return append_suffix(a.cmd,"_command")
     }
     if a.cmd=="search" {return "query"}
-    if a.cmd=="import" && a.action=="mbox" {return "file"}
+    if a.cmd=="import" && a.action!="gog-export" {return "file"}
     if a.cmd=="crawlbar" && a.action=="search" {return "text"}
     ""
 }
@@ -33,11 +33,14 @@ fn cli_options(a:Args) -> str {
         "upgrade"=>"account list-backups check",
         "recover"=>"account backup output-dir",
         "init"=>"account accounts email",
-        "import"=>if a.action=="mbox" {"account labels taxonomy max-import-mib"} else {"dir taxonomy account max-import-mib"},
-        "fetch"=>"account executor-account max executor executor-namespace taxonomy",
-        "sync"=>"account executor-account executor-namespace executor since until taxonomy",
+        "import"=>if a.action=="gog-export" {"dir taxonomy account max-import-mib"} else if a.action=="mbox" {"account labels taxonomy max-import-mib"} else {"account taxonomy max-import-mib"},
+        "setup"=>"provider email client-file verify",
+        "discover"=>"root",
+        "connect"=>"account provider client-file",
+        "fetch"=>"account provider composio-account executor-account max executor executor-namespace taxonomy",
+        "sync"=>"account provider composio-account executor-account executor-namespace executor since until taxonomy",
         "forget"=>"account yes",
-        "search"=>"account sender label mime image-only since until semantic vec-weight keyword-weight k embedder jev-client",
+        "search"=>"account all sender label mime image-only since until semantic vec-weight keyword-weight k embedder jev-client",
         "rules"=>"account rules as-of reevaluate apply csv",
         "threads"=>"account changed-since limit",
         "mcp"=>"",
@@ -62,11 +65,12 @@ fn cli_options(a:Args) -> str {
 fn required_options(a:Args) -> str {
     if commands(a)!="" {return ""}
     match a.cmd {
-        "init"|"mcp"=>"",
+        "init"|"mcp"|"setup"=>"",
         "recover"=>"account backup output-dir",
-        "import"=>if a.action=="mbox" {"account"} else {"dir account"},
-        "fetch"=>"account executor-account",
-        "sync"=>"account executor-account executor-namespace",
+        "import"=>if a.action=="gog-export" {"dir account"} else {"account"},
+        "discover"=>"root",
+        "connect"=>"account",
+        "search"=>"",
         "threads"=>"account changed-since",
         "thread"=>"account id",
         "bench"=>"account embedders sample",
@@ -91,7 +95,7 @@ fn option_key(key:str) -> str {
 }
 
 fn cli_switch(key:str) -> bool {
-    contains_word("json image-only export-attachments enable-search enable-sync list-backups check yes semantic rebuild-vectors reevaluate apply advise all override",key)
+    contains_word("verify json image-only export-attachments enable-search enable-sync list-backups check yes semantic rebuild-vectors reevaluate apply advise all override",key)
 }
 
 fn cli_choices(key:str) -> str {

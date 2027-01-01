@@ -14,7 +14,7 @@ input="$1"
 output="$2"
 identity="${3:--}"
 [[ -n "$identity" && "$output" == *.tar.gz ]] || usage
-[[ -x "$input/mailcrawl" && -f "$input/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib" ]] || {
+[[ -x "$input/mailcrawl-gmail" && -f "$input/mailcrawl-gmail" && ! -L "$input/mailcrawl-gmail" && -x "$input/mailcrawl" && -f "$input/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib" ]] || {
     echo 'Input must contain mailcrawl and mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib' >&2; exit 1;
 }
 [[ ! -L "$input/mailcrawl" && ! -L "$input/mlx-swift_Cmlx.bundle" && ! -L "$input/mlx-vlm" ]] || { echo 'Input must not be symlinks' >&2; exit 1; }
@@ -32,7 +32,7 @@ output="$output_dir/$(basename "$output")"
 work="$(mktemp -d "$output_dir/.mailcrawl-package.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/stage/bin" "$work/home"
-cp "$input/mailcrawl" "$work/stage/bin/mailcrawl"
+cp "$input/mailcrawl" "$input/mailcrawl-gmail" "$work/stage/bin/"
 bundle=mlx-swift_Cmlx.bundle/Contents
 mkdir -p "$work/stage/bin/$bundle/Resources"
 for resource in Info.plist Resources/default.metallib; do
@@ -41,9 +41,12 @@ for resource in Info.plist Resources/default.metallib; do
 done
 mkdir "$work/stage/bin/mlx-vlm"
 cp "$input/mlx-vlm/worker.py" "$input/mlx-vlm/encoder.py" "$input/mlx-vlm/requirements-macos-arm64.txt" "$work/stage/bin/mlx-vlm/"
-otool -L "$work/stage/bin/mailcrawl" > "$work/linked.txt"
-awk 'NR > 1 && $1 !~ "^/usr/lib/" && $1 !~ "^/System/Library/" { print "Non-system dependency: " $1 > "/dev/stderr"; bad=1 } END { exit bad }' "$work/linked.txt"
-for item in "$work/stage/bin/mailcrawl" "$work/stage/bin/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib"; do
+for binary in "$work/stage/bin/mailcrawl" "$work/stage/bin/mailcrawl-gmail"; do
+    [[ "$(lipo -archs "$binary")" == arm64 ]] || exit 1
+    otool -L "$binary" > "$work/linked.txt"
+    awk 'NR > 1 && $1 !~ "^/usr/lib/" && $1 !~ "^/System/Library/" { print "Non-system dependency: " $1 > "/dev/stderr"; bad=1 } END { exit bad }' "$work/linked.txt"
+done
+for item in "$work/stage/bin/mailcrawl-gmail" "$work/stage/bin/mailcrawl" "$work/stage/bin/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib"; do
     LC_ALL=C strings "$item" > "$work/strings"
     # This exact path is the documented runtime decoder, not a build input.
     LC_ALL=C sed '\|^/opt/homebrew/bin/ffmpeg$|d' "$work/strings" > "$work/paths"
@@ -52,12 +55,14 @@ for item in "$work/stage/bin/mailcrawl" "$work/stage/bin/mlx-swift_Cmlx.bundle/C
         exit 1
     fi
 done
-if [[ "$identity" == - ]]; then
-    codesign --force --sign "$identity" "$work/stage/bin/mailcrawl"
-else
-    codesign --force --sign "$identity" --options runtime --timestamp "$work/stage/bin/mailcrawl"
-fi
-codesign --verify --strict "$work/stage/bin/mailcrawl"
+for binary in "$work/stage/bin/mailcrawl" "$work/stage/bin/mailcrawl-gmail"; do
+    if [[ "$identity" == - ]]; then
+        codesign --force --sign "$identity" "$binary"
+    else
+        codesign --force --sign "$identity" --options runtime --timestamp "$binary"
+    fi
+    codesign --verify --strict "$binary"
+done
 /usr/bin/env -i HOME="$work/home" PATH=/usr/bin:/bin "$work/stage/bin/mailcrawl" --help > "$work/help.txt"
 [[ -s "$work/help.txt" ]] || { echo 'Empty help output' >&2; exit 1; }
 source_dir="$(cd "$(dirname "$0")/.." && pwd -P)"

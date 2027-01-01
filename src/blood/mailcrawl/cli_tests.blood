@@ -19,7 +19,8 @@ test "all command levels render help without touching files or initializing a mo
             count=count+1
         }
     }
-    assert count==36
+    assert count==44
+    assert cli_help(arguments(["connect","-h"])?).contains("--client-file")
 }
 
 test "invalid syntax prints the relevant usage and keeps operational errors separate" {

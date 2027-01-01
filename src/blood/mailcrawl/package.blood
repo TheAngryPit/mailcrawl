@@ -1,6 +1,6 @@
 Package {
  name: "mailcrawl"
- version: "0.11.0"
+ version: "0.12.0"
  entry: "mailcrawl.main"
  ffi: Ffi {
   symbols: ["sqlite3_*", "pthread_self", "renamex_np", "unorm2_*", "u_strFoldCase", "u_strToLower", "ucol_open", "ucol_strcollUTF8", "ucol_close", "u_isalnum", "u_charType", "ucnv_convert", "setrlimit", "getrusage", "sqlite3_vec_init"]

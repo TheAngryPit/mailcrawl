@@ -43,6 +43,8 @@ def main():
         'notices/Blood-UNICODE-LICENSE.txt',
         'bin/mlx-vlm/worker.py', 'bin/mlx-vlm/encoder.py',
                            'bin/mlx-vlm/requirements-macos-arm64.txt'}
+    if args.version != '0.11.0':
+        required.add('bin/mailcrawl-gmail')
     if args.legacy_fixture:
         if args.version != '0.11.0':
             parser.error('the legacy fixture is only used for 0.11.0')
@@ -140,6 +142,7 @@ class Mailcrawl < Formula
 {resource}  def install
     libexec.install "bin", "notices"
     (bin/"mailcrawl").write_env_script libexec/"bin/mailcrawl", {{}}
+    bin.install_symlink libexec/"bin/mailcrawl-gmail" if (libexec/"bin/mailcrawl-gmail").exist?
 {helper}  end
 
 {caveats}  test do

@@ -1,6 +1,6 @@
 ---
 name: mailcrawl
-description: Search an authorized local MailCrawl email archive, read a conversation or list changed threads. Use for archived mail or explicit MailCrawl semantic search and embedding setup requests. Exclude sending, mailbox changes and live Gmail searches.
+description: Search an authorized local MailCrawl email archive, read a conversation or list changed threads. Use for archived mail, MailCrawl semantic search, embedding setup, or explicit MailCrawl BYOC setup and connection checks for Gmail, Outlook or IMAP. Exclude sending, mailbox changes and live Gmail searches.
 metadata:
   openclaw:
     homepage: https://github.com/TheAngryPit/mailcrawl
@@ -12,6 +12,16 @@ metadata:
 # mailcrawl
 
 Answer from the local SQLite archive. Resolve the requested account and dates first. If the account is unclear, ask. An archive search never authorizes a live lookup, a new import or a wider search across accounts.
+
+## Set up a mailbox with the owner’s credentials
+
+Use only for explicit provider setup or sign-in verification. Skip this flow for archive search, empty results, sending, draft management and embedding setup. Never create an app registration, choose another identity or change a working connection without approval.
+
+1. Check `mailcrawl setup --help` and run `mailcrawl --json setup`. If unavailable, explain that this build lacks the assistant. Do not silently substitute another connector.
+2. Run `mailcrawl --json setup --provider microsoft` for Outlook, `google` for Gmail, or `imap` for a trusted IMAP server. For an existing Executor or Composio connection use its plan and preserve its original account and checkpoint. These plans are offline.
+3. Check the Microsoft plan for `bundled_client`. When true, use the MailCrawl registration by default and omit `--client-file` for both verification and connection. If the owner selects BYOC, keep that file for both operations. Never retry a failed BYOC login with the shared registration. When false or absent, follow the plan for an owner-supplied registration. For Outlook personal accounts the app must allow personal sign-in and use the exact desktop redirect in the plan. If Entra denies directory access, ask for a usable registration from the owner. Portal sign-in alone never proves mailbox access. For Google require only gmail.readonly. Never request tokens, passwords or client secrets in chat. Ask for the path to the owner-only file if needed.
+4. For an authorized check use a private profile with the trusted matching helper in its bin directory. Set HOME to the profile’s home directory. For a bundled client run `mailcrawl --json setup --provider microsoft --email owner@example.com --verify` with the exact address. For BYOC add `--client-file /absolute/private/client.json` and select the requested provider. Let the owner handle consent. Stop on mismatch. Report the returned check, including the distinction between folder access and mailbox identity.
+5. Verification does not save a connection or start a sync. Only for explicit persistent setup use the connection guide, initialize a separate alias if needed, and run `connect`. Import, sync, scheduling, and sending to Knowledge each require their own scope.
 
 ## Access boundaries
 
@@ -98,7 +108,16 @@ The server runs over stdio. Its tools cannot import mail, contact Gmail or chang
 The owner must explicitly request each operation below and identify the account. Do not start a schedule or change any connection.
 
 - **Import** reads an owner-supplied export and changes the local archive. Use only the export path provided for that account.
-- **Fetch and sync** read Gmail through Executor and store messages locally. A request to find mail is insufficient. Verify the matching connection, Gmail MCP tool namespace and `gmail.readonly` scope first. Never request tokens or fall back to another account. Check that the CLI offers `sync` before using it. The first run requires an explicit start time.
+- **Fetch and sync** store messages locally. Inspect sync --help first. On builds with --provider, use Google directly for new profiles. Preserve existing Executor flags or an explicitly selected Composio connection. Never change providers on an existing cursor. For direct OAuth, let the owner complete connect in a browser using a private desktop client file. A request to find mail is insufficient. Verify the matching connection, Gmail MCP tool namespace when using Executor and `gmail.readonly` scope first. Never request tokens or fall back to another account. Check that the CLI offers `sync` before using it. The first run requires an explicit start time.
 - **Forget** is local and works after disconnection. Preview the counts with `mailcrawl --json forget --account personal`, replacing the alias. Stop for explicit confirmation of the account and deletion before adding `--yes`. Never promise that upgrading removes previous copies.
 
 See the [MailCrawl documentation](https://github.com/TheAngryPit/mailcrawl#install) for installation, connection and cleanup instructions.
+
+## Source build
+
+Check `search --help` for `--all`. Only use it for an explicit cross-account
+request covering the whole profile. Cite the account and archive key from
+`copies`. Never silently drop an unavailable archive. For a narrower request
+search only the authorized aliases. Use `discover --root` only for an approved
+directory. Discovery grants no permission to import. See the connection guide
+at src/blood/mailcrawl/gmail-auth/README.md before setting up a new source.

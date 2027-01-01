@@ -12,6 +12,15 @@ The local MCP server offers only search and thread reads. CLI commands can chang
 
 ## What can leave the machine
 
-- **Gmail.** Executor handles the Google grant for optional Gmail reads. Revocation does not erase local copies.
+- **Gmail.** New source builds default to Google OAuth with gmail.readonly. A macOS helper stores grants in Keychain and checks mailbox identity. Executor and Composio are explicit alternatives and can see the requests and responses they relay. Verify externally managed grant scopes before use. Revocation does not erase local copies.
 - **Models.** Embedding providers and hosted review tools may receive message content when explicitly configured. Review [optional setup](src/blood/mailcrawl/packaging/OPTIONAL.md) before choosing a provider.
 - **Agents, CrawlBar and Knowledge.** Clients may show snippets, transfer results to another model or retain copies. Review client permissions before connecting. Local cleanup cannot recall copies held by another service.
+
+## Additional sources in the source build
+
+Only connect trusted provider configurations. Microsoft uses a delegated
+read grant and verifies the primary mail address. IMAP is read-only by
+command selection, not necessarily by credential scope. Confirm the login
+and destination before using an app password. Do not use Gmail via IMAP.
+Discovery reveals file names and paths. Unified search reveals snippets
+across one profile. Authorize the entire scope before sharing output.

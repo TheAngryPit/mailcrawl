@@ -14,6 +14,11 @@ unset GH_TOKEN GITHUB_TOKEN JEV_API_KEY TYPESAFE_API_KEY HF_TOKEN MAILCRAWL_HOME
 tar -C "$work/relocated" -xzf "$work/candidate.tar.gz"
 binary="$work/relocated/bin/mailcrawl"
 codesign --verify --strict "$binary"
+codesign --verify --strict "$work/relocated/bin/mailcrawl-gmail"
+test -x "$work/relocated/bin/mailcrawl-gmail"
+python3 -B verify-gmail.py "$binary"
+python3 -B verify-sources.py "$binary"
+python3 -B verify-byoc.py "$binary"
 test -s "$work/relocated/notices/LICENSE-CrawlKit"
 test -s "$work/relocated/bin/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib"
 for file in worker.py encoder.py requirements-macos-arm64.txt; do

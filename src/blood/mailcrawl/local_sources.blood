@@ -1,0 +1,128 @@
+namespace mailcrawl
+
+struct LocalWalk { count:u64=0, files:Vec<str>=[], sources:Vec<str>=[] }
+
+fn local_dir(path:str) -> std.os.DirFd needs {std.os.Libc} fails {Failure} {
+    if path=="" || path.contains("\0") {fail unsafe_input("unsafe local path")}
+    let absolute=path.starts_with("/")
+    let dir=std.os.DirFd.open_dir_nofollow(if absolute {"/"} else {"."}) ?? fail unsafe_input("cannot open local directory")
+    let parts=std.text.split(path,"/")
+    for part in parts {
+        if part=="" || part=="." {continue}
+        if part==".." {std.os.DirFd.close_quiet(move dir);fail unsafe_input("unsafe local path")}
+        let next=try {dir.open_dir_at_nofollow(part)?} catch {
+            std.os.Errno {..}=>{std.os.DirFd.close_quiet(move dir);fail unsafe_input("cannot open local directory")}
+        }
+        std.os.DirFd.close_quiet(move dir)
+        dir=move next
+    }
+    move dir
+}
+
+fn local_source(mut walk:LocalWalk,format:str,path:str) {
+    walk.sources.push(std.text.join(["{\"format\":",std.json.encode(format),",\"path\":",std.json.encode(path),"}"],""))
+}
+
+fn local_leaf(name:str) -> bool {
+    name!="" && name!="." && name!=".." && name.len()<4096 && !name.contains("/") && !name.contains("\\") && !name.contains("\0")
+}
+
+fn open_local(dir:std.os.DirFd,name:str) -> std.os.Fd needs {std.os.Libc,std.sys.Fs} fails {Failure} {
+    if !local_leaf(name) {fail unsafe_input("unsafe local entry")}
+    open_regular(dir,name)?
+}
+
+fn local_walk(dir:std.os.DirFd,path:str,depth:u64,mode:str,mut walk:LocalWalk) needs {std.os.Libc} fails {Failure} {
+    if depth>32 {fail exhausted("local directory depth limit exceeded")}
+    let entries=dir.list_dir() ?? fail unsafe_input("cannot list local directory")
+    let names=std.Map.new<str,bool>()
+    let cur=false
+    let new=false
+    for entry in entries {
+        if entry.kind==.File {names.insert(entry.name.clone(),true)}
+        if entry.kind==.Dir && entry.name=="cur" {cur=true}
+        if entry.kind==.Dir && entry.name=="new" {new=true}
+    }
+    let maildir=cur && new
+    if mode=="maildir" && depth==0 && !maildir {fail invalid("invalid maildir")}
+    if mode=="discover" && maildir {local_source(mut walk,"maildir",path)}
+    for entry in entries {
+        walk.count=walk.count+1
+        if walk.count>100000 {fail exhausted("local directory entry limit exceeded")}
+        if !local_leaf(entry.name) {fail unsafe_input("unsafe local entry")}
+        let child=std.path.join(path,entry.name)
+        if entry.kind==.Dir {
+            if mode=="maildir" && (depth!=0 || entry.name!="cur" && entry.name!="new") {continue}
+            if mode=="discover" && maildir && (entry.name=="cur" || entry.name=="new" || entry.name=="tmp") {continue}
+            if mode=="discover" && entry.name.ends_with(".mbox") {local_source(mut walk,"apple-mail",child)}
+            let sub=dir.open_dir_at_nofollow(entry.name) ?? fail unsafe_input("cannot open local directory")
+            defer std.os.DirFd.close_quiet(move sub)
+            local_walk(sub,child,depth+1,mode,mut walk)?
+        } else if entry.kind==.File {
+            if mode=="discover" {
+                if entry.name.ends_with(".emlx") {local_source(mut walk,"emlx",child)}
+                else if entry.name.ends_with(".eml") {local_source(mut walk,"eml",child)}
+                else if entry.name.ends_with(".mbox") {local_source(mut walk,"mbox",child)}
+                else if names.contains_str(append_suffix(entry.name,".msf")) {local_source(mut walk,"thunderbird",child)}
+            } else if mode=="maildir" && depth==1 || mode=="eml" && entry.name.ends_with(".eml") || (mode=="emlx" || mode=="apple-mail") && entry.name.ends_with(".emlx") {
+                walk.files.push(move child)
+            }
+        } else {fail unsafe_input("unsupported local entry")}
+    }
+}
+
+fn discover_sources(path:str) -> str needs {std.os.Libc,std.sys.Fs} fails {Failure} {
+    let dir=local_dir(path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let walk=LocalWalk {}
+    local_walk(dir,path,0,"discover",mut walk)?
+    walk.sources.sort()
+    std.text.join(["{\"ok\":true,\"sources\":[",std.text.join(walk.sources,","),"]}"],"")
+}
+
+fn local_files(path:str,format:str) -> Vec<str> needs {std.os.Libc,std.sys.Fs} fails {Failure} {
+    if format!="eml" && format!="emlx" && format!="apple-mail" && format!="maildir" {fail invalid("unsupported local format")}
+    let meta=std.sys.Fs.lstat(path) ?? fail absent("local source is missing")
+    if meta.kind==.File {
+        if format=="maildir" || format=="eml" && !path.ends_with(".eml") || (format=="emlx" || format=="apple-mail") && !path.ends_with(".emlx") {fail invalid("local source format mismatch")}
+        let parent=std.path.parent(path) ?? "."
+        let name=std.path.file_name(path) ?? fail unsafe_input("unsafe local file")
+        let dir=local_dir(if parent=="" {"."} else {parent})?
+        defer std.os.DirFd.close_quiet(move dir)
+        let fd=open_local(dir,name)?
+        std.sys.Fs.close_quiet(move fd)
+        return [path.clone()]
+    }
+    if meta.kind!=.Dir {fail unsafe_input("unsafe local source")}
+    let dir=local_dir(path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let walk=LocalWalk {}
+    local_walk(dir,path,0,format,mut walk)?
+    walk.files.sort()
+    move walk.files
+}
+
+fn local_mime(path:str) -> Vec<u8> needs {std.os.Libc,std.sys.Fs} fails {Failure} {
+    let parent=std.path.parent(path) ?? "."
+    let name=std.path.file_name(path) ?? fail unsafe_input("unsafe local file")
+    let dir=local_dir(if parent=="" {"."} else {parent})?
+    defer std.os.DirFd.close_quiet(move dir)
+    let fd=open_local(dir,name)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes=read_fd(fd,33554432)?
+    if !path.ends_with(".emlx") {return move bytes}
+    local_emlx(bytes)?
+}
+
+fn local_emlx(bytes:Vec<u8>) -> Vec<u8> fails {Failure} {
+    let i:u64=0
+    let n:u64=0
+    while i<bytes.len() && bytes[i]!=10 {
+        let c=bytes[i]
+        if c<48 || c>57 || i>=9 {fail bad_record("invalid emlx length")}
+        n=n*10+(c-48).to_u64()
+        i=i+1
+    }
+    if i==0 || i>=bytes.len() || n>bytes.len()-i-1 {fail bad_record("invalid emlx length")}
+    bytes.slice(i+1,i+1+n)
+}

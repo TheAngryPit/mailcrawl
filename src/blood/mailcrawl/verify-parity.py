@@ -186,8 +186,43 @@ def verify(root, binary, tool):
     assert before == digests(), "read comparison changed a synthetic archive"
     flags = [{"args": args} for args in (*parser_cases(_parser()), *invalid_flags())]
     assert len(flags) == 336, "the Python argument surface changed, review the cases"
-    for start in range(0, len(flags), 84):
-        compare(f"flags{start // 84}", flags[start:start+84])
+    from contextlib import chdir
+    from unittest.mock import patch
+    with chdir(root), patch.dict(os.environ, env, clear=True):
+        verify_syntax(binary, root, env, flags, _parser)
+
+
+def verify_syntax(binary, root, env, flags, original):
+    import contextlib
+    import io
+    from gmail_cli_contract import gmail_parser
+    from mailcrawl.cli import main
+
+    def capture(call, args):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                code = call(args)
+            except SystemExit as exc:
+                code = exc.code
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    checked = changed = 0
+    contract = gmail_parser(original)
+    for case in flags:
+        args = case["args"]
+        expected = capture(main, args)
+        if expected[1].startswith("usage:") or expected[2].startswith("usage:"):
+            current = capture(contract.parse_args, args)
+            if current != expected:
+                assert current[0] == expected[0] and current[0] in (0, 2), args
+                changed += 1
+                expected = current
+        result = subprocess.run([binary, *args], cwd=root, env=env, capture_output=True, text=True, timeout=15)
+        assert (result.returncode, result.stdout, result.stderr) == expected, args
+        checked += 1
+    assert (checked, changed) == (336, 82), (checked, changed)
+    print(f"CLI syntax: {checked-changed} historical matches, {changed} revised mail source usage matches", flush=True)
 
 
 if __name__ == "__main__":
